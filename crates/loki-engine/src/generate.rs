@@ -115,6 +115,10 @@ pub struct DeepSeekLoadExtras {
     /// 57344; experts are read via v1 mmap demand paging). GPU: host-RAM LRU
     /// override (`None` uses the RAM-aware default; 0 disables the heap tier).
     pub expert_cache_mib: Option<u64>,
+    /// GPU VRAM routed-expert LRU cache budget in MiB above the active top-k
+    /// wave (`None` uses leftover VRAM headroom up to the backend cap; 0
+    /// disables the VRAM cache).
+    pub vram_expert_cache_mib: Option<u64>,
     /// Disable Engram contributions (degraded zero-contribution text path).
     pub no_engram: bool,
     /// Prefill chunk size in tokens (`None` uses 512).
@@ -3822,6 +3826,13 @@ fn deepseek_v41_backends(
             "deepseek_v41: prefill_chunk must be positive".into(),
         ));
     }
+    if extras.vram_expert_cache_mib.is_some()
+        && (options.device == Device::Cpu || options.gpu_layers == GpuLayers::Fixed(0))
+    {
+        return Err(EngineError::UnsupportedFeature(
+            "deepseek_v41: --vram-expert-cache-mib is only supported by the wgpu hybrid GPU backend".into(),
+        ));
+    }
     let expert_io_threads = extras
         .expert_io_threads
         .unwrap_or(DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS);
@@ -3877,6 +3888,7 @@ fn deepseek_v41_backends(
                 DeepSeekV41GpuOptions {
                     vram_budget_mib: options.vram_budget_mib,
                     host_expert_cache_mib: host_cache_mib,
+                    vram_expert_cache_mib: extras.vram_expert_cache_mib,
                     container_path: container_path.map(|p| p.to_path_buf()),
                 },
             )?;
@@ -3893,12 +3905,14 @@ fn deepseek_v41_backends(
                 )
             });
             label = format!(
-                "gpu (deepseek_v41 hybrid: {} {}; {} GPU layers / 0 CPU layers, dense {:.2} GiB VRAM, experts {}, host cache {} slots / {} MiB, kv f32 latent)",
+                "gpu (deepseek_v41 hybrid: {} {}; {} GPU layers / 0 CPU layers, dense {:.2} GiB VRAM, experts {}, VRAM expert cache {} slots / {} MiB, host cache {} slots / {} MiB, kv f32 latent)",
                 s.adapter,
                 s.api,
                 s.gpu_layers,
                 s.dense_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 s.expert_format,
+                s.vram_expert_cache_slots,
+                s.vram_expert_pool_bytes.saturating_sub(s.active_expert_bytes) / MIB,
                 s.host_expert_cache_slots,
                 s.host_expert_cache_bytes / MIB,
             );
@@ -3908,6 +3922,11 @@ fn deepseek_v41_backends(
                 "deepseek_v41: --device gpu requested but no GPU adapter is available; set LOKI_GPU_ADAPTER or use --device cpu (the wgpu GPU feature must be enabled)".into(),
             ));
         } else {
+            if extras.vram_expert_cache_mib.is_some() {
+                return Err(EngineError::UnsupportedFeature(
+                    "deepseek_v41: --vram-expert-cache-mib is only supported by the wgpu hybrid GPU backend".into(),
+                ));
+            }
             validate_deepseek_v41_auto_cpu_fallback(options)?;
             label = "cpu (deepseek_v41; auto: GPU unavailable)".to_string();
         }
@@ -3923,6 +3942,11 @@ fn deepseek_v41_backends(
         label = "cpu (deepseek_v41; auto: GPU unavailable: gpu feature disabled)".to_string();
     }
     if runners.is_empty() {
+        if extras.vram_expert_cache_mib.is_some() {
+            return Err(EngineError::UnsupportedFeature(
+                "deepseek_v41: --vram-expert-cache-mib is only supported by the wgpu hybrid GPU backend".into(),
+            ));
+        }
         for _ in 0..slots {
             runners.push(RunnerBackend::DeepSeekV41(Box::new(
                 DeepSeekV41Runner::new(

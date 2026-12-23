@@ -146,9 +146,10 @@ struct Cli {
     moe_expert_cache_mib: Option<u64>,
     /// Host-RAM routed-expert LRU cache budget in MiB for the `mimo2`, `deepseek_v41` and
     /// `glm5-next` GPU backends. Omitted derives a safe default from physical RAM (`mimo2` and
-    /// `glm5-next`: min(32 GiB, RAM/8); `deepseek_v41`: min(57344 MiB, RAM/2); both fall back to
-    /// 8192 MiB when RAM is unknown); `Some(0)` disables the host heap tier; explicit positive
-    /// values (up to 1 TiB) are an opt-in override and must fit at least one packed expert slot.
+    /// `glm5-next`: min(32 GiB, RAM/8); `deepseek_v41`: min(57344 MiB, RAM/2), or RAM/4 on hosts
+    /// with <= 16 GiB RAM; fallback 2048 MiB for `deepseek_v41` / 8192 MiB otherwise when RAM is
+    /// unknown); `Some(0)` disables the host heap tier; explicit positive values (up to 1 TiB) are
+    /// an opt-in override and must fit at least one packed expert slot.
     #[arg(
         long = "host-expert-cache-mib",
         global = true,
@@ -242,6 +243,15 @@ struct Cli {
         value_name = "MIB"
     )]
     expert_cache_mib: Option<u64>,
+    /// DeepSeek-V4.1 GPU VRAM routed-expert LRU cache budget in MiB above the active top-k wave (0 disables the VRAM cache; omitted uses leftover VRAM headroom up to the backend cap).
+    #[arg(
+        long = "vram-expert-cache-mib",
+        global = true,
+        env = "LOKI_VRAM_EXPERT_CACHE_MIB",
+        value_parser = parse_moe_expert_cache_mib,
+        value_name = "MIB"
+    )]
+    vram_expert_cache_mib: Option<u64>,
     /// DeepSeek-V4.1 prefill chunk size in tokens.
     #[arg(
         long = "prefill-chunk",
@@ -450,6 +460,7 @@ struct RuntimeFlags {
     deepseek_no_engram: bool,
     deepseek_engram_cache_mib: u64,
     deepseek_expert_cache_mib: Option<u64>,
+    deepseek_vram_expert_cache_mib: Option<u64>,
     deepseek_prefill_chunk: usize,
     deepseek_expert_io_threads: usize,
 }
@@ -498,6 +509,7 @@ impl RuntimeFlags {
             engram_table,
             engram_cache_mib: Some(self.deepseek_engram_cache_mib),
             expert_cache_mib: self.deepseek_expert_cache_mib,
+            vram_expert_cache_mib: self.deepseek_vram_expert_cache_mib,
             no_engram,
             prefill_chunk: Some(self.deepseek_prefill_chunk),
             expert_io_threads: Some(self.deepseek_expert_io_threads),
@@ -2045,6 +2057,7 @@ async fn main() -> Result<()> {
         deepseek_no_engram: cli.no_engram,
         deepseek_engram_cache_mib: cli.engram_cache_mib,
         deepseek_expert_cache_mib: cli.expert_cache_mib,
+        deepseek_vram_expert_cache_mib: cli.vram_expert_cache_mib,
         deepseek_prefill_chunk: cli.prefill_chunk,
         deepseek_expert_io_threads: cli.expert_io_threads,
     };
@@ -2686,6 +2699,7 @@ mod tests {
             deepseek_no_engram: false,
             deepseek_engram_cache_mib: 64,
             deepseek_expert_cache_mib: Some(1024),
+            deepseek_vram_expert_cache_mib: Some(512),
             deepseek_prefill_chunk: 128,
             deepseek_expert_io_threads: 4,
         }
@@ -2809,6 +2823,7 @@ mod tests {
         assert!(extras.no_engram);
         assert_eq!(extras.engram_cache_mib, Some(64));
         assert_eq!(extras.expert_cache_mib, Some(1024));
+        assert_eq!(extras.vram_expert_cache_mib, Some(512));
         assert_eq!(extras.prefill_chunk, Some(128));
         assert_eq!(extras.expert_io_threads, Some(4));
         // The explicit CLI flag takes precedence over the env.
@@ -2837,6 +2852,8 @@ mod tests {
             "64",
             "--expert-cache-mib",
             "1024",
+            "--vram-expert-cache-mib",
+            "512",
             "--prefill-chunk",
             "128",
             "--expert-io-threads",
@@ -2854,8 +2871,29 @@ mod tests {
         assert!(cli.no_engram);
         assert_eq!(cli.engram_cache_mib, 64);
         assert_eq!(cli.expert_cache_mib, Some(1024));
+        assert_eq!(cli.vram_expert_cache_mib, Some(512));
         assert_eq!(cli.prefill_chunk, 128);
         assert_eq!(cli.expert_io_threads, 4);
+        let cli_zero = Cli::try_parse_from([
+            "loki",
+            "serve",
+            "model.ninfer",
+            "--vram-expert-cache-mib",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(cli_zero.vram_expert_cache_mib, Some(0));
+        for bad in ["lots", "-1", "18446744073709551615"] {
+            assert!(
+                Cli::try_parse_from(["loki", "--vram-expert-cache-mib", bad, "run", "m"]).is_err(),
+                "VRAM expert cache value '{bad}' should be rejected"
+            );
+        }
+        let help = {
+            use clap::CommandFactory;
+            Cli::command().render_help().to_string()
+        };
+        assert!(help.contains("--vram-expert-cache-mib"), "{help}");
 
         let defaults =
             Cli::try_parse_from(["loki", "run", "model.ninfer", "--prompt", "hi"]).unwrap();
@@ -2863,6 +2901,7 @@ mod tests {
         assert!(!defaults.no_engram);
         assert_eq!(defaults.engram_cache_mib, 2048);
         assert_eq!(defaults.expert_cache_mib, None);
+        assert_eq!(defaults.vram_expert_cache_mib, None);
         assert_eq!(defaults.prefill_chunk, 512);
         assert_eq!(defaults.expert_io_threads, 8);
     }

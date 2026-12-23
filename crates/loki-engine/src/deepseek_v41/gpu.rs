@@ -36,17 +36,26 @@ use crate::mimo2::host_cache::HostSlotCache;
 use crate::planner::MIB;
 use crate::EngineError;
 
+use super::vram_cache::{VramCacheStats, VramSlotLru};
+
 pub const DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB: u64 = 12_288;
 /// Upper cap for the automatic host-RAM routed-expert LRU cache.
 pub const DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 57_344;
-/// Automatic host-cache default when physical host RAM cannot be queried.
-pub const FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 8_192;
+/// Automatic host-cache default when physical host RAM cannot be queried
+/// (conservative so an unknown 12 GiB machine stays safe).
+pub const FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 2_048;
+/// Default cap for the automatic VRAM routed-expert LRU cache (slots beyond
+/// the active top-k wave) when no explicit `vram_expert_cache_mib` is given.
+/// The actual pool is additionally bounded by the VRAM budget headroom and
+/// by the adapter's storage-buffer binding limit.
+pub const DEFAULT_DEEPSEEK_V41_VRAM_EXPERT_CACHE_MIB: u64 = 5_120;
 
-/// Automatic DeepSeek-V4.1 host-cache budget: at most half of physical host
-/// RAM, capped at [`DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB`], never below
-/// one packed expert slot, with a conservative fallback when RAM is unknown.
-/// Explicit `--host-expert-cache-mib`/`--expert-cache-mib` values remain an
-/// opt-in override (up to the 1 TiB validation maximum).
+/// Automatic DeepSeek-V4.1 host-cache budget: on low-memory hosts
+/// (<= 16 GiB physical RAM) at most one quarter of RAM, otherwise at most
+/// half of physical RAM, capped at [`DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB`],
+/// never below one packed expert slot, with a conservative fallback when RAM
+/// is unknown. Explicit `--host-expert-cache-mib`/`--expert-cache-mib` values
+/// remain an opt-in override (up to the 1 TiB validation maximum).
 pub(crate) fn default_deepseek_v41_host_expert_cache_mib_for_ram(
     physical_ram_bytes: Option<u64>,
     slot_bytes: u64,
@@ -54,7 +63,11 @@ pub(crate) fn default_deepseek_v41_host_expert_cache_mib_for_ram(
     let one_slot_mib = slot_bytes.max(1).div_ceil(MIB).max(1);
     let cap = DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB.max(one_slot_mib);
     match physical_ram_bytes {
-        Some(bytes) if bytes > 0 => ((bytes / 2) / MIB).clamp(one_slot_mib, cap),
+        Some(bytes) if bytes > 0 => {
+            let low_memory = bytes <= 16 * 1024 * 1024 * 1024;
+            let fraction = if low_memory { bytes / 4 } else { bytes / 2 };
+            (fraction / MIB).clamp(one_slot_mib, cap)
+        }
         _ => FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB
             .max(one_slot_mib)
             .min(cap),
@@ -76,9 +89,13 @@ const MAX_HEAD_DIM: usize = 1024;
 const MAX_HC: usize = 4;
 const MAX_TOPK: usize = 16;
 const MAX_INDEX_HEADS: usize = 32;
+/// Maximum prompt tokens processed in one layer-major GPU prefill step.
+pub const MAX_PREFILL_BATCH: usize = 8;
 const REFS_WORD_OFF: u32 = 0;
-const ROUTE_WORD_OFF: u32 = 1024;
-const IDS_WORDS: usize = 1088;
+/// Each batched prompt token gets its own refs slice inside the ids buffer.
+const REFS_TOKEN_STRIDE: u32 = MAX_ATTN_REFS as u32;
+const ROUTE_WORD_OFF: u32 = (MAX_PREFILL_BATCH as u32) * REFS_TOKEN_STRIDE;
+const IDS_WORDS: usize = (MAX_PREFILL_BATCH * MAX_ATTN_REFS) + MAX_PREFILL_BATCH * MAX_TOPK;
 
 static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
@@ -163,9 +180,15 @@ pub fn gpu_available() -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct DeepSeekV41GpuOptions {
     pub vram_budget_mib: Option<u64>,
-    /// `None` uses a RAM-aware default (at most half physical RAM, capped at
-    /// 57,344 MiB, fallback 8,192 MiB); `Some(0)` disables the host heap tier.
+    /// `None` uses a RAM-aware default (at most half physical RAM, one
+    /// quarter on <= 16 GiB hosts, capped at 57,344 MiB, fallback 2,048 MiB);
+    /// `Some(0)` disables the host heap tier.
     pub host_expert_cache_mib: Option<u64>,
+    /// VRAM routed-expert LRU budget in MiB above the active top-k wave.
+    /// `None` uses the leftover VRAM headroom up to
+    /// [`DEFAULT_DEEPSEEK_V41_VRAM_EXPERT_CACHE_MIB`]; `Some(0)` disables the
+    /// VRAM cache (active wave only).
+    pub vram_expert_cache_mib: Option<u64>,
     /// Main container path used for direct positioned reads of routed-expert
     /// slices on host-cache misses (falls back to mmap packing when absent).
     pub container_path: Option<PathBuf>,
@@ -360,6 +383,120 @@ struct ExpertLayerMeta {
     down_file_off: Option<u64>,
 }
 
+struct BatchLayout {
+    stack: u32,
+    xin: u32,
+    qr: u32,
+    q: u32,
+    kv: u32,
+    comp_kv: u32,
+    attn_out: u32,
+    o_concat: u32,
+    a: u32,
+    gate: u32,
+    up: u32,
+    h: u32,
+    router: u32,
+    latent: u32,
+    pooled: u32,
+    comp_tmp: u32,
+    idx_q: u32,
+    idx_k: u32,
+    idx_weights: u32,
+    engram_emb: u32,
+    engram_kv: u32,
+    pre_mix: u32,
+    w_attn_pre: u32,
+    w_attn_post: u32,
+    w_attn_comb: u32,
+    w_ffn_post: u32,
+    w_ffn_comb: u32,
+    hc_proj: u32,
+    weights: u32,
+    total_words: u32,
+}
+
+impl BatchLayout {
+    fn new(cfg: &DeepSeekV41Config) -> Result<Self, EngineError> {
+        let mut cur = 0usize;
+        let mut alloc = |n: usize| -> Result<u32, EngineError> {
+            let off = cur;
+            cur = cur
+                .checked_add(n.max(1))
+                .ok_or_else(|| gpu_err("batch scratch layout overflow"))?;
+            if cur > u32::MAX as usize {
+                return Err(gpu_err("batch scratch layout exceeds u32 words"));
+            }
+            Ok(off as u32)
+        };
+        let b = MAX_PREFILL_BATCH;
+        let hidden = cfg.n_embd;
+        let hc = cfg.hc_mult;
+        let mix = cfg.hc_mix_count();
+        let stack = alloc(b * hc * hidden)?;
+        let xin = alloc(b * hidden)?;
+        let qr = alloc(b * cfg.q_lora_rank)?;
+        let q = alloc(b * cfg.q_dim())?;
+        let kv = alloc(b * cfg.head_dim)?;
+        let comp_kv = alloc(b * cfg.head_dim)?;
+        let attn_out = alloc(b * cfg.q_dim())?;
+        let o_concat = alloc(b * cfg.o_groups * cfg.o_lora_rank)?;
+        let a = alloc(b * hidden)?;
+        let gate = alloc(b * cfg.moe_inter)?;
+        let up = alloc(b * cfg.moe_inter)?;
+        let h = alloc(b * cfg.moe_inter)?;
+        let router = alloc(b * cfg.n_expert)?;
+        let latent = alloc(b * cfg.head_dim)?;
+        let pooled = alloc(b * cfg.head_dim)?;
+        let comp_tmp = alloc(b * cfg.head_dim)?;
+        let idx_q = alloc(b * cfg.index_heads * cfg.index_head_dim)?;
+        let idx_k = alloc(b * cfg.index_head_dim)?;
+        let idx_weights = alloc(b * cfg.index_heads)?;
+        let engram_emb = alloc(b * (cfg.engram_hash_cols() * cfg.engram_head_dim).max(1))?;
+        let engram_kv = alloc(b * (hc + 1) * hidden)?;
+        let pre_mix = alloc(b * hc)?;
+        let w_attn_pre = alloc(b * hc)?;
+        let w_attn_post = alloc(b * hc)?;
+        let w_attn_comb = alloc(b * hc * hc)?;
+        let w_ffn_post = alloc(b * hc)?;
+        let w_ffn_comb = alloc(b * hc * hc)?;
+        let hc_proj = alloc(b * mix)?;
+        let weights = alloc(b * MAX_TOPK)?;
+        Ok(Self {
+            stack,
+            xin,
+            qr,
+            q,
+            kv,
+            comp_kv,
+            attn_out,
+            o_concat,
+            a,
+            gate,
+            up,
+            h,
+            router,
+            latent,
+            pooled,
+            comp_tmp,
+            idx_q,
+            idx_k,
+            idx_weights,
+            engram_emb,
+            engram_kv,
+            pre_mix,
+            w_attn_pre,
+            w_attn_post,
+            w_attn_comb,
+            w_ffn_post,
+            w_ffn_comb,
+            hc_proj,
+            weights,
+            total_words: cur as u32,
+        })
+    }
+}
+
 struct ScratchLayout {
     stack: u32,
     xin: u32,
@@ -370,7 +507,6 @@ struct ScratchLayout {
     attn_out: u32,
     o_concat: u32,
     a: u32,
-    moe_y: u32,
     gate: u32,
     up: u32,
     h: u32,
@@ -392,6 +528,8 @@ struct ScratchLayout {
     w_ffn_comb: u32,
     hc_proj: u32,
     logits: u32,
+    batch_base: u32,
+    batch: BatchLayout,
     total_words: u32,
 }
 
@@ -420,7 +558,6 @@ impl ScratchLayout {
         let attn_out = alloc(cfg.q_dim())?;
         let o_concat = alloc(cfg.o_groups * cfg.o_lora_rank)?;
         let a = alloc(hidden)?;
-        let moe_y = alloc(hidden)?;
         let gate = alloc(cfg.moe_inter)?;
         let up = alloc(cfg.moe_inter)?;
         let h = alloc(cfg.moe_inter)?;
@@ -446,6 +583,14 @@ impl ScratchLayout {
         let w_ffn_comb = alloc(hc * hc)?;
         let hc_proj = alloc(mix)?;
         let logits = alloc(cfg.n_vocab)?;
+        let batch_base = cur;
+        let batch = BatchLayout::new(cfg)?;
+        cur = cur
+            .checked_add(batch.total_words as usize)
+            .ok_or_else(|| gpu_err("scratch layout overflow"))?;
+        if cur > u32::MAX as usize {
+            return Err(gpu_err("scratch layout exceeds u32 words"));
+        }
         Ok(Self {
             stack,
             xin,
@@ -456,7 +601,6 @@ impl ScratchLayout {
             attn_out,
             o_concat,
             a,
-            moe_y,
             gate,
             up,
             h,
@@ -478,6 +622,8 @@ impl ScratchLayout {
             w_ffn_comb,
             hc_proj,
             logits,
+            batch_base: batch_base as u32,
+            batch,
             total_words: cur as u32,
         })
     }
@@ -784,7 +930,7 @@ struct DevParams {
     p5: u32,
 }
 
-const STD_ENTRIES: [&str; 22] = [
+const STD_ENTRIES: [&str; 24] = [
     "gemv_f32",
     "gemv_q8_0",
     "gemv_q5k",
@@ -804,6 +950,8 @@ const STD_ENTRIES: [&str; 22] = [
     "sparse_attn",
     "silu_clamp_mul",
     "combine_moe",
+    "combine_moe_post",
+    "combine_moe_post_batch",
     "experts_f32_gate_up",
     "experts_f32_down",
     "engram_gate",
@@ -1369,6 +1517,8 @@ pub struct DeepSeekV41GpuShared {
     max_expert_slice_bytes: usize,
     slot_words: u32,
     slot_bytes: u64,
+    pool_bytes: u64,
+    pool_slots: u32,
     max_topk: usize,
     exp_tmp_off: u32,
     readback_words: usize,
@@ -1446,14 +1596,16 @@ impl DeepSeekV41GpuShared {
                 .checked_mul(max_topk as u64)
                 .ok_or_else(|| gpu_err("active expert buffer size overflow"))?,
         );
-        let exp_tmp_off = max_topk
-            .checked_mul(cfg.moe_inter)
+        let exp_tmp_off = MAX_PREFILL_BATCH
+            .checked_mul(max_topk)
+            .and_then(|v| v.checked_mul(cfg.moe_inter))
             .ok_or_else(|| gpu_err("expert intermediate offset overflow"))?;
         if exp_tmp_off > u32::MAX as usize {
             return Err(gpu_err("expert intermediate exceeds u32 words"));
         }
-        let exp_act_words = max_topk
-            .checked_mul(cfg.moe_inter.saturating_add(cfg.n_embd))
+        let exp_act_words = MAX_PREFILL_BATCH
+            .checked_mul(max_topk)
+            .and_then(|v| v.checked_mul(cfg.moe_inter.saturating_add(cfg.n_embd)))
             .ok_or_else(|| gpu_err("expert intermediate size overflow"))?;
         let scratch_bytes_per_slot = buffer_size((scratch_layout.total_words as u64) * 4);
         let state_bytes_per_slot = buffer_size((state_layout.total_words as u64) * 4);
@@ -1465,12 +1617,11 @@ impl DeepSeekV41GpuShared {
             .max(capacity.saturating_add(2))
             .max(4);
         let readback_bytes = readback_size(readback_words);
-        let per_slot_vram = state_bytes_per_slot
+        let per_slot_base = state_bytes_per_slot
             .saturating_add(scratch_bytes_per_slot)
             .saturating_add(ids_bytes)
             .saturating_add(exp_act_bytes)
-            .saturating_add(readback_bytes)
-            .saturating_add(active_expert_bytes);
+            .saturating_add(readback_bytes);
 
         let host_cache_mib = options
             .host_expert_cache_mib
@@ -1510,15 +1661,19 @@ impl DeepSeekV41GpuShared {
         let raw_tables_bytes = raw_iq_tables_bytes();
         let dense_plan = build_dense_plan(&gguf, &cfg, &aux_layout)?;
         let dense_budget_bytes = dense_plan.total_bytes;
-        let vram_fixed = dense_budget_bytes
+        let fixed_with_active = dense_budget_bytes
             .saturating_add(aux_bytes)
             .saturating_add(raw_tables_bytes)
             .saturating_add(DUMMY_BYTES)
             .saturating_add(UNIFORM_ARENA_BYTES)
-            .saturating_add(per_slot_vram.saturating_mul(slots as u64));
-        if vram_fixed > vram_budget {
+            .saturating_add(
+                per_slot_base
+                    .saturating_add(active_expert_bytes)
+                    .saturating_mul(slots as u64),
+            );
+        if fixed_with_active > vram_budget {
             return Err(unsupported(format!(
-                "VRAM budget {vram_budget_mib} MiB ({vram_budget} bytes) is too small: dense weights {} MiB + aux table {} MiB + raw expert tables {} KiB + dummy {} B + uniform arena {} MiB + {slots} slot(s) x (state {} MiB + scratch {} MiB + ids {} KiB + expert intermediate {} KiB + readback {} KiB + active experts {} MiB) = {} MiB; raise --vram-budget-mib or lower --ctx-size/slots",
+                "VRAM budget {vram_budget_mib} MiB ({vram_budget} bytes) is too small: dense weights {} MiB + aux table {} MiB + raw expert tables {} KiB + dummy {} B + uniform arena {} MiB + {slots} slot(s) x (state {} MiB + scratch {} MiB + ids {} KiB + expert intermediate {} KiB + readback {} KiB + expert pool {} MiB [active experts {} MiB + VRAM cache 0 MiB]) = {} MiB; raise --vram-budget-mib or lower --ctx-size/slots",
                 dense_budget_bytes / MIB,
                 aux_bytes / MIB,
                 raw_tables_bytes / 1024,
@@ -1530,7 +1685,52 @@ impl DeepSeekV41GpuShared {
                 exp_act_bytes / 1024,
                 readback_bytes / 1024,
                 active_expert_bytes / MIB,
-                vram_fixed / MIB
+                active_expert_bytes / MIB,
+                fixed_with_active / MIB
+            )));
+        }
+        let vram_available_for_cache = vram_budget - fixed_with_active;
+        let max_cache_slots_by_budget = vram_available_for_cache / slot_bytes;
+        let explicit_vram_cache = options.vram_expert_cache_mib.is_some();
+        let requested_cache_slots: u32 = match options.vram_expert_cache_mib {
+            Some(0) => 0,
+            Some(mib) => {
+                let bytes = mib_to_bytes(mib)?;
+                if bytes < slot_bytes {
+                    return Err(unsupported(format!(
+                        "--vram-expert-cache-mib {mib} MiB is smaller than one packed expert slot ({:.2} MiB, {slot_bytes} bytes)",
+                        slot_bytes as f64 / MIB as f64
+                    )));
+                }
+                let want = bytes / slot_bytes;
+                if want > max_cache_slots_by_budget {
+                    return Err(unsupported(format!(
+                        "--vram-expert-cache-mib {mib} MiB needs {want} packed expert slots ({:.2} MiB) but only {max_cache_slots_by_budget} slots ({:.2} MiB) fit in the VRAM budget headroom; lower --vram-expert-cache-mib or raise --vram-budget-mib",
+                        (want * slot_bytes) as f64 / MIB as f64,
+                        (max_cache_slots_by_budget * slot_bytes) as f64 / MIB as f64
+                    )));
+                }
+                want as u32
+            }
+            None => {
+                let cap_bytes = mib_to_bytes(DEFAULT_DEEPSEEK_V41_VRAM_EXPERT_CACHE_MIB)?;
+                (vram_available_for_cache.min(cap_bytes) / slot_bytes) as u32
+            }
+        };
+        let requested_cache_slots = requested_cache_slots
+            .min(total_keys.saturating_sub(max_topk).min(u32::MAX as usize) as u32);
+        let mut pool_slots = (max_topk as u32).saturating_add(requested_cache_slots);
+        let mut pool_bytes = buffer_size(
+            slot_bytes
+                .checked_mul(pool_slots as u64)
+                .ok_or_else(|| gpu_err("expert pool buffer size overflow"))?,
+        );
+        let mut vram_fixed = fixed_with_active
+            .saturating_sub(active_expert_bytes.saturating_mul(slots as u64))
+            .saturating_add(pool_bytes.saturating_mul(slots as u64));
+        if vram_fixed > vram_budget {
+            return Err(unsupported(format!(
+                "VRAM budget {vram_budget_mib} MiB is too small for the expert pool ({pool_bytes} bytes x {slots} slot(s)); raise --vram-budget-mib or lower --ctx-size/slots"
             )));
         }
 
@@ -1546,10 +1746,41 @@ impl DeepSeekV41GpuShared {
         }
         .map_err(|e| gpu_err(e))?;
         let limits = device.limits();
+        // Clamp the automatic VRAM cache to the adapter's largest accessible
+        // buffer (the staged expert pool is bound as one storage buffer).
+        let adapter_pool_limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size as u64);
+        let adapter_max_pool_slots = adapter_pool_limit / slot_bytes;
+        if pool_slots as u64 > adapter_max_pool_slots {
+            if explicit_vram_cache && requested_cache_slots > 0 {
+                return Err(unsupported(format!(
+                    "VRAM expert cache needs a {pool_bytes}-byte expert pool ({pool_slots} slots) above the adapter storage buffer limit {adapter_pool_limit} bytes; lower --vram-expert-cache-mib"
+                )));
+            }
+            let clamped = adapter_max_pool_slots
+                .min(u32::MAX as u64)
+                .max(max_topk as u64) as u32;
+            pool_slots = clamped;
+            pool_bytes = buffer_size(
+                slot_bytes
+                    .checked_mul(pool_slots as u64)
+                    .ok_or_else(|| gpu_err("expert pool buffer size overflow"))?,
+            );
+            vram_fixed = fixed_with_active
+                .saturating_sub(active_expert_bytes.saturating_mul(slots as u64))
+                .saturating_add(pool_bytes.saturating_mul(slots as u64));
+            if vram_fixed > vram_budget {
+                return Err(unsupported(format!(
+                    "VRAM budget {vram_budget_mib} MiB is too small for the expert pool ({pool_bytes} bytes x {slots} slot(s)); raise --vram-budget-mib or lower --ctx-size/slots"
+                )));
+            }
+        }
+        let vram_cache_slots = pool_slots.saturating_sub(max_topk as u32);
         check_storage_limit("uniform arena", UNIFORM_ARENA_BYTES, &limits)?;
         check_storage_limit("state buffer", state_bytes_per_slot, &limits)?;
         check_storage_limit("scratch buffer", scratch_bytes_per_slot, &limits)?;
-        check_storage_limit("active expert buffer", active_expert_bytes, &limits)?;
+        check_storage_limit("expert pool buffer", pool_bytes, &limits)?;
         check_storage_limit("expert intermediate buffer", exp_act_bytes, &limits)?;
         check_storage_limit("ids buffer", ids_bytes, &limits)?;
         check_storage_limit("aux table", aux_bytes, &limits)?;
@@ -1700,7 +1931,9 @@ impl DeepSeekV41GpuShared {
                 }
             }
             format!(
-                "host mmap + host-RAM LRU cache; GPU kernels for {}",
+                "host mmap + host-RAM LRU cache + VRAM expert LRU ({} pool slots, {} cache slots); GPU kernels for {}",
+                pool_slots,
+                vram_cache_slots,
                 kinds.join("/")
             )
         };
@@ -1718,6 +1951,9 @@ impl DeepSeekV41GpuShared {
             expert_slot_words: slot_words,
             expert_slot_bytes: slot_bytes,
             active_expert_bytes,
+            vram_expert_pool_slots: pool_slots,
+            vram_expert_cache_slots: vram_cache_slots,
+            vram_expert_pool_bytes: pool_bytes,
             host_expert_cache_slots: host_slots,
             host_expert_cache_bytes: host_bytes,
             host_expert_cache_slot_bytes: slot_bytes,
@@ -1746,7 +1982,7 @@ impl DeepSeekV41GpuShared {
                 "token embedding row dequantization from the main mmap (5120 values/token); tokenizer/chat/sampling".into(),
                 "router sqrt-softplus/top-k selection and renormalized weights from a compact n_expert logit readback (one per layer)".into(),
                 "indexer candidate-block mask and top-k selection from a compact per-position score readback (index-source layers only), with row-ref list upload".into(),
-                "routed-expert host LRU/mmap staging into a per-layer VRAM active buffer (gate_up + down packed slots; optional host-RAM heap cache)".into(),
+                "routed-expert host LRU/mmap staging into VRAM expert pool slots (gate_up + down packed slots; optional host-RAM heap cache and VRAM LRU cache reusing resident slots without upload)".into(),
                 "Engram n-gram hash row computation + host table row gather/dequantize (24 rows at layers 1 and 14), then upload".into(),
                 "sampling and final logits readback".into(),
             ],
@@ -1775,6 +2011,8 @@ impl DeepSeekV41GpuShared {
             max_expert_slice_bytes,
             slot_words,
             slot_bytes,
+            pool_bytes,
+            pool_slots,
             max_topk,
             exp_tmp_off: exp_tmp_off as u32,
             readback_words,
@@ -1949,12 +2187,12 @@ impl DeepSeekV41GpuShared {
 
 struct RunnerGpuBufs {
     scratch: Arc<wgpu::Buffer>,
-    state: Arc<wgpu::Buffer>,
     ids: Arc<wgpu::Buffer>,
-    exp_pool: Arc<wgpu::Buffer>,
-    exp_act: Arc<wgpu::Buffer>,
     readback: Arc<wgpu::Buffer>,
     raw_bg: Arc<wgpu::BindGroup>,
+    std_bgs: Vec<Arc<wgpu::BindGroup>>,
+    dummy_bg: Arc<wgpu::BindGroup>,
+    exp_pool_bg: Arc<wgpu::BindGroup>,
 }
 
 enum PipeRef {
@@ -1977,14 +2215,12 @@ struct PostCopy {
 
 struct Batch<'a> {
     shared: &'a DeepSeekV41GpuShared,
-    runner_id: u64,
     scratch: &'a wgpu::Buffer,
-    state: &'a wgpu::Buffer,
-    ids: &'a wgpu::Buffer,
-    exp_pool: &'a wgpu::Buffer,
-    exp_act: &'a wgpu::Buffer,
     readback: &'a wgpu::Buffer,
     raw_bg: Arc<wgpu::BindGroup>,
+    std_bgs: &'a [Arc<wgpu::BindGroup>],
+    dummy_bg: Arc<wgpu::BindGroup>,
+    exp_pool_bg: Arc<wgpu::BindGroup>,
     base: u64,
     uniform: Vec<u8>,
     slots: usize,
@@ -2000,18 +2236,16 @@ impl Drop for Batch<'_> {
 }
 
 impl<'a> Batch<'a> {
-    fn new(shared: &'a DeepSeekV41GpuShared, runner_id: u64, bufs: &'a RunnerGpuBufs) -> Self {
+    fn new(shared: &'a DeepSeekV41GpuShared, _runner_id: u64, bufs: &'a RunnerGpuBufs) -> Self {
         let base = shared.reserve_uniform_region();
         Self {
             shared,
-            runner_id,
             scratch: &bufs.scratch,
-            state: &bufs.state,
-            ids: &bufs.ids,
-            exp_pool: &bufs.exp_pool,
-            exp_act: &bufs.exp_act,
             readback: &bufs.readback,
             raw_bg: Arc::clone(&bufs.raw_bg),
+            std_bgs: &bufs.std_bgs,
+            dummy_bg: Arc::clone(&bufs.dummy_bg),
+            exp_pool_bg: Arc::clone(&bufs.exp_pool_bg),
             base,
             uniform: Vec::new(),
             slots: 0,
@@ -2037,13 +2271,11 @@ impl<'a> Batch<'a> {
         }
         let slot = self.slots;
         self.slots += 1;
-        let mut rec = [0u32; PARAM_WORDS];
-        let n = words.len().min(PARAM_WORDS);
-        rec[..n].copy_from_slice(&words[..n]);
-        let mut bytes = vec![0u8; stride];
-        let copy = (PARAM_WORDS * 4).min(stride);
-        bytes[..copy].copy_from_slice(&bytemuck::cast_slice(&rec)[..copy]);
-        self.uniform.extend_from_slice(&bytes);
+        let start = self.uniform.len();
+        self.uniform.resize(start + stride, 0u8);
+        let source = bytemuck::cast_slice(words);
+        let copy = (PARAM_WORDS * 4).min(stride).min(source.len());
+        self.uniform[start..start + copy].copy_from_slice(&source[..copy]);
         Ok(slot as u32)
     }
 
@@ -2051,7 +2283,7 @@ impl<'a> Batch<'a> {
         &mut self,
         pipe: PipeRef,
         words: &[u32],
-        weight: &wgpu::Buffer,
+        bg: Arc<wgpu::BindGroup>,
         grid: (u32, u32, u32),
     ) -> Result<(), EngineError> {
         if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
@@ -2059,23 +2291,6 @@ impl<'a> Batch<'a> {
         }
         let slot = match self.push_uniform(words) {
             Ok(s) => s,
-            Err(e) => {
-                self.set_error(e.to_string());
-                return Ok(());
-            }
-        };
-        let buffers = [
-            weight,
-            self.scratch,
-            self.state,
-            &self.shared.aux,
-            self.ids,
-            self.exp_pool,
-            self.exp_act,
-            &self.shared.dummy,
-        ];
-        let bg = match self.shared.bind_group_for(self.runner_id, buffers) {
-            Ok(bg) => bg,
             Err(e) => {
                 self.set_error(e.to_string());
                 return Ok(());
@@ -2190,10 +2405,10 @@ impl<'a> Batch<'a> {
         &mut self,
         entry: &'static str,
         words: &[u32],
-        weight: &wgpu::Buffer,
+        bg: Arc<wgpu::BindGroup>,
         grid: (u32, u32, u32),
     ) -> Result<(), EngineError> {
-        self.dispatch(PipeRef::Std(entry), words, weight, grid)
+        self.dispatch(PipeRef::Std(entry), words, bg, grid)
     }
 
     fn ops(
@@ -2202,8 +2417,8 @@ impl<'a> Batch<'a> {
         words: &[u32],
         grid: (u32, u32, u32),
     ) -> Result<(), EngineError> {
-        let shared = self.shared;
-        self.dispatch(PipeRef::Std(entry), words, &shared.dummy, grid)
+        let bg = Arc::clone(&self.dummy_bg);
+        self.dispatch(PipeRef::Std(entry), words, bg, grid)
     }
 
     fn gemv(
@@ -2229,8 +2444,63 @@ impl<'a> Batch<'a> {
         p[2] = w_word_off;
         p[3] = x_off;
         p[4] = y_off;
-        let (gx, gy) = row_grid(rows);
-        self.dispatch(PipeRef::Std(w.kind.entry()), &p, &w.buffer, (gx, gy, 1))
+        p[5] = 0;
+        p[6] = 0;
+        p[7] = 1;
+        let groups = rows.div_ceil(8).max(1);
+        let (gx, gy) = (
+            groups.min(65535) as u32,
+            groups.div_ceil(65535).max(1) as u32,
+        );
+        let bg = Arc::clone(&self.std_bgs[id as usize]);
+        self.dispatch(PipeRef::Std(w.kind.entry()), &p, bg, (gx, gy, 1))
+    }
+
+    /// Batched dense GEMV: applies the same dense weight block to up to
+    /// [`MAX_PREFILL_BATCH`] token vectors in one dispatch (x at
+    /// `x_off + t * x_stride`, y at `y_off + t * y_stride`).
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_batch(
+        &mut self,
+        id: u32,
+        rows: usize,
+        cols: usize,
+        w_word_off: u32,
+        x_off: u32,
+        y_off: u32,
+        x_stride: u32,
+        y_stride: u32,
+        batch: usize,
+    ) -> Result<(), EngineError> {
+        let shared = self.shared;
+        let w = &shared.dense[id as usize];
+        if cols != w.cols {
+            return Err(gpu_err(format!(
+                "gemv_batch cols {cols} does not match tensor width {}",
+                w.cols
+            )));
+        }
+        if batch == 0 || batch > MAX_PREFILL_BATCH {
+            return Err(gpu_err(format!(
+                "gemv_batch batch size {batch} outside 1..={MAX_PREFILL_BATCH}"
+            )));
+        }
+        let mut p = [0u32; PARAM_WORDS];
+        p[0] = rows as u32;
+        p[1] = cols as u32;
+        p[2] = w_word_off;
+        p[3] = x_off;
+        p[4] = y_off;
+        p[5] = x_stride;
+        p[6] = y_stride;
+        p[7] = batch as u32;
+        let groups = rows.div_ceil(8).max(1);
+        let (gx, gy) = (
+            groups.min(65535) as u32,
+            groups.div_ceil(65535).max(1) as u32,
+        );
+        let bg = Arc::clone(&self.std_bgs[id as usize]);
+        self.dispatch(PipeRef::Std(w.kind.entry()), &p, bg, (gx, gy, 1))
     }
 
     fn copy_f32(
@@ -2263,14 +2533,6 @@ impl<'a> Batch<'a> {
         p[2] = emb_off;
         p[3] = stack_off;
         self.ops("embed_expand", &p, grid_div(hidden * hc, 256))
-    }
-
-    fn scale_f32(&mut self, off: u32, len: usize, scale: f32) -> Result<(), EngineError> {
-        let mut p = [0u32; PARAM_WORDS];
-        p[0] = off;
-        p[1] = len as u32;
-        p[2] = scale.to_bits();
-        self.ops("scale_f32", &p, grid_div(len, 256))
     }
 
     fn rms_norm(
@@ -2442,6 +2704,7 @@ impl<'a> Batch<'a> {
         q_off: u32,
         k_off: u32,
         w_off: u32,
+        w_scale: f32,
         out_off: u32,
     ) -> Result<(), EngineError> {
         let mut p = [0u32; PARAM_WORDS];
@@ -2452,6 +2715,7 @@ impl<'a> Batch<'a> {
         p[4] = k_off;
         p[5] = w_off;
         p[6] = out_off;
+        p[7] = w_scale.to_bits();
         let grid = row_grid(n_idx.div_ceil(8).max(1));
         self.ops("indexer_scores", &p, (grid.0, grid.1, 1))
     }
@@ -2468,6 +2732,8 @@ impl<'a> Batch<'a> {
         comp_base: u32,
         sinks_off: u32,
         scale: f32,
+        refs_off: u32,
+        grid_y: u32,
     ) -> Result<(), EngineError> {
         let mut p = [0u32; PARAM_WORDS];
         p[0] = n_heads as u32;
@@ -2479,8 +2745,40 @@ impl<'a> Batch<'a> {
         p[6] = comp_base;
         p[7] = sinks_off;
         p[8] = scale.to_bits();
-        p[9] = REFS_WORD_OFF;
-        self.ops("sparse_attn", &p, (n_heads as u32, 1, 1))
+        p[9] = refs_off;
+        self.ops("sparse_attn", &p, (n_heads as u32, grid_y, 1))
+    }
+
+    /// Batched combine + FFN mHC post-update across `batch` tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn combine_moe_post_batch(
+        &mut self,
+        hidden: usize,
+        topk: usize,
+        tmp_off: u32,
+        shared_off: u32,
+        stack_off: u32,
+        post_off: u32,
+        comb_off: u32,
+        weights_off: u32,
+        hc: usize,
+        batch: usize,
+    ) -> Result<(), EngineError> {
+        let mut p = [0u32; PARAM_WORDS];
+        p[0] = hidden as u32;
+        p[1] = topk as u32;
+        p[2] = tmp_off;
+        p[3] = shared_off;
+        p[4] = stack_off;
+        p[5] = post_off;
+        p[6] = comb_off;
+        p[7] = hc as u32;
+        p[8] = weights_off;
+        self.ops(
+            "combine_moe_post_batch",
+            &p,
+            (hidden.div_ceil(256) as u32, batch as u32, 1),
+        )
     }
 
     fn silu_clamp_mul(
@@ -2521,27 +2819,54 @@ impl<'a> Batch<'a> {
         self.ops("engram_gate", &p, (hc as u32, 1, 1))
     }
 
-    fn combine_moe(
+    #[allow(clippy::too_many_arguments)]
+    fn combine_moe_post(
         &mut self,
         hidden: usize,
+        topk: usize,
         weights: &[f32],
         tmp_off: u32,
         shared_off: u32,
-        out_off: u32,
+        stack_off: u32,
+        post_off: u32,
+        comb_off: u32,
+        hc: usize,
     ) -> Result<(), EngineError> {
         let mut p = [0u32; PARAM_WORDS];
         p[0] = hidden as u32;
-        p[1] = weights.len() as u32;
+        p[1] = topk as u32;
         p[2] = tmp_off;
         p[3] = shared_off;
-        p[4] = out_off;
+        p[4] = stack_off;
+        p[5] = post_off;
+        p[6] = comb_off;
+        p[7] = hc as u32;
         for (r, w) in weights.iter().enumerate() {
             p[8 + r] = w.to_bits();
         }
-        self.ops("combine_moe", &p, grid_div(hidden, 256))
+        self.ops("combine_moe_post", &p, grid_div(hidden, 256))
     }
 
-    fn expert_block(
+    /// Shared expert (always active, no routing weight). Submitted separately
+    /// so the GPU computes it while the host stages the routed experts.
+    fn shared_expert(&mut self, layer: usize) -> Result<(), EngineError> {
+        let shared = self.shared;
+        let cfg = &shared.cfg;
+        let sc = &shared.scratch_layout;
+        let lw = &shared.layers[layer];
+        let hidden = cfg.n_embd;
+        let inter = cfg.moe_inter;
+        let lim_s = cfg.swiglu_clamp_shexp[layer];
+        self.gemv(lw.sh_gate, inter, hidden, 0, sc.xin, sc.gate)?;
+        self.gemv(lw.sh_up, inter, hidden, 0, sc.xin, sc.up)?;
+        self.silu_clamp_mul(inter, sc.gate, sc.up, sc.h, lim_s)?;
+        self.gemv(lw.sh_down, hidden, inter, 0, sc.h, sc.a)?;
+        Ok(())
+    }
+
+    /// Routed experts over the staged VRAM pool slots, weighted combine and
+    /// the FFN hyper-connection post-update.
+    fn routed_expert_block(
         &mut self,
         layer: usize,
         selected: &[usize],
@@ -2550,7 +2875,6 @@ impl<'a> Batch<'a> {
         let shared = self.shared;
         let cfg = &shared.cfg;
         let sc = &shared.scratch_layout;
-        let lw = &shared.layers[layer];
         let topk = selected.len();
         if topk == 0 || topk > MAX_TOPK || weights.len() != topk {
             return Err(gpu_err("invalid routed expert selection for combine"));
@@ -2558,13 +2882,7 @@ impl<'a> Batch<'a> {
         let hidden = cfg.n_embd;
         let inter = cfg.moe_inter;
         let lim_r = cfg.swiglu_clamp_exp[layer];
-        let lim_s = cfg.swiglu_clamp_shexp[layer];
-        // Shared expert (always active, no routing weight).
-        self.gemv(lw.sh_gate, inter, hidden, 0, sc.xin, sc.gate)?;
-        self.gemv(lw.sh_up, inter, hidden, 0, sc.xin, sc.up)?;
-        self.silu_clamp_mul(inter, sc.gate, sc.up, sc.h, lim_s)?;
-        self.gemv(lw.sh_down, hidden, inter, 0, sc.h, sc.a)?;
-        // Routed experts over the staged per-layer slots.
+        // Routed experts over the staged expert pool slots.
         let meta = &shared.expert_layers[layer];
         if meta.gate_kind == RawExpertKind::F32 {
             let mut p = [0u32; PARAM_WORDS];
@@ -2577,11 +2895,12 @@ impl<'a> Batch<'a> {
             p[6] = sc.xin;
             p[7] = 0;
             p[8] = lim_r.to_bits();
-            let exp_pool = self.exp_pool;
+            p[9] = ROUTE_WORD_OFF;
+            let bg = Arc::clone(&self.exp_pool_bg);
             self.std(
                 "experts_f32_gate_up",
                 &p,
-                exp_pool,
+                bg,
                 (inter as u32, topk as u32, 1),
             )?;
             let mut pd = [0u32; PARAM_WORDS];
@@ -2592,12 +2911,9 @@ impl<'a> Batch<'a> {
             pd[4] = meta.down_off_words;
             pd[5] = 0;
             pd[6] = shared.exp_tmp_off;
-            self.std(
-                "experts_f32_down",
-                &pd,
-                exp_pool,
-                (hidden as u32, topk as u32, 1),
-            )?;
+            pd[7] = ROUTE_WORD_OFF;
+            let bg = Arc::clone(&self.exp_pool_bg);
+            self.std("experts_f32_down", &pd, bg, (hidden as u32, topk as u32, 1))?;
         } else {
             let params = DevParams {
                 rows: inter as u32,
@@ -2640,14 +2956,16 @@ impl<'a> Batch<'a> {
             let dx = (hidden.div_ceil(8)).max(1) as u32;
             self.dispatch_raw(meta.down_kind, true, &pd, (dx, 1, topk as u32))?;
         }
-        self.combine_moe(hidden, weights, shared.exp_tmp_off, sc.a, sc.moe_y)?;
-        self.hc_post(
+        self.combine_moe_post(
             hidden,
-            cfg.hc_mult,
+            topk,
+            weights,
+            shared.exp_tmp_off,
+            sc.a,
             sc.stack,
-            sc.moe_y,
             sc.w_ffn_post,
             sc.w_ffn_comb,
+            cfg.hc_mult,
         )?;
         Ok(())
     }
@@ -2889,8 +3207,8 @@ fn gpu_state_bytes_at(
 ) -> Result<usize, EngineError> {
     let st = StateLayout::new(&shared.cfg, capacity)?;
     let sc = ScratchLayout::new(&shared.cfg, capacity)?;
-    let exp_act_words = shared
-        .max_topk
+    let exp_act_words = MAX_PREFILL_BATCH
+        .saturating_mul(shared.max_topk)
         .saturating_mul(shared.cfg.moe_inter.saturating_add(shared.cfg.n_embd));
     let readback_words = shared
         .cfg
@@ -2919,12 +3237,14 @@ pub struct DeepSeekV41GpuRunner {
     shared_topk: Vec<i32>,
     shared_candidates: Vec<bool>,
     scratch: Arc<wgpu::Buffer>,
-    state: Arc<wgpu::Buffer>,
     ids: Arc<wgpu::Buffer>,
     exp_pool: Arc<wgpu::Buffer>,
-    exp_act: Arc<wgpu::Buffer>,
     readback: Arc<wgpu::Buffer>,
     raw_bg: Arc<wgpu::BindGroup>,
+    std_bgs: Vec<Arc<wgpu::BindGroup>>,
+    dummy_bg: Arc<wgpu::BindGroup>,
+    exp_pool_bg: Arc<wgpu::BindGroup>,
+    vram_lru: VramSlotLru,
     staging: Vec<u8>,
     read_temps: Vec<u8>,
     logits: Vec<f32>,
@@ -3028,10 +3348,10 @@ impl DeepSeekV41GpuRunner {
         let exp_pool = Arc::new(storage_buffer(
             device,
             "loki-ds41-exp-pool",
-            shared.slot_bytes * shared.max_topk as u64,
+            shared.pool_bytes,
         ));
-        let exp_act_words = shared
-            .max_topk
+        let exp_act_words = MAX_PREFILL_BATCH
+            .saturating_mul(shared.max_topk)
             .saturating_mul(cfg.moe_inter.saturating_add(cfg.n_embd));
         let exp_act = Arc::new(storage_buffer(
             device,
@@ -3049,12 +3369,53 @@ impl DeepSeekV41GpuRunner {
             exp_pool.as_ref(),
             exp_act.as_ref(),
         ));
-        // Fixed route slot ids [0, 1, ..., topk-1] used by the device-addressed
-        // raw/F32 expert kernels (each staged expert lives in its own slot).
-        let mut route_ids = vec![0u32; shared.max_topk];
-        for (i, v) in route_ids.iter_mut().enumerate() {
-            *v = i as u32;
+        // Prebuild every standard bind group once per runner so dispatch
+        // submission needs no per-dispatch lock/hash/validation lookups.
+        let mut std_bgs: Vec<Arc<wgpu::BindGroup>> = Vec::with_capacity(shared.dense.len());
+        for weight in &shared.dense {
+            std_bgs.push(shared.bind_group_for(
+                runner_id,
+                [
+                    &weight.buffer,
+                    scratch.as_ref(),
+                    state.as_ref(),
+                    &shared.aux,
+                    ids.as_ref(),
+                    exp_pool.as_ref(),
+                    exp_act.as_ref(),
+                    &shared.dummy,
+                ],
+            )?);
         }
+        let dummy_bg = shared.bind_group_for(
+            runner_id,
+            [
+                &shared.dummy,
+                scratch.as_ref(),
+                state.as_ref(),
+                &shared.aux,
+                ids.as_ref(),
+                exp_pool.as_ref(),
+                exp_act.as_ref(),
+                &shared.dummy,
+            ],
+        )?;
+        let exp_pool_bg = shared.bind_group_for(
+            runner_id,
+            [
+                exp_pool.as_ref(),
+                scratch.as_ref(),
+                state.as_ref(),
+                &shared.aux,
+                ids.as_ref(),
+                exp_pool.as_ref(),
+                exp_act.as_ref(),
+                &shared.dummy,
+            ],
+        )?;
+        // Initial route ids are overwritten per layer by the staging path;
+        // seed them with the active wave slots for clarity/determinism.
+        let route_ids: Vec<u32> = (0..shared.max_topk as u32).collect();
         shared.queue.write_buffer(
             ids.as_ref(),
             ROUTE_WORD_OFF as u64 * 4,
@@ -3085,6 +3446,7 @@ impl DeepSeekV41GpuRunner {
         let engram_emb = vec![0.0f32; hash_cols * cfg.engram_head_dim];
         let engram_history = [pad_compressed; 3];
         let capacity = shared.capacity;
+        let vram_lru = VramSlotLru::new(shared.pool_slots as usize);
         Ok(Self {
             shared,
             runner_id,
@@ -3098,12 +3460,14 @@ impl DeepSeekV41GpuRunner {
             shared_topk: Vec::new(),
             shared_candidates: Vec::new(),
             scratch,
-            state,
             ids,
             exp_pool,
-            exp_act,
             readback,
             raw_bg,
+            std_bgs,
+            dummy_bg,
+            exp_pool_bg,
+            vram_lru,
             staging,
             read_temps,
             logits,
@@ -3124,6 +3488,10 @@ impl DeepSeekV41GpuRunner {
 
     pub fn config(&self) -> &DeepSeekV41Config {
         &self.shared.cfg
+    }
+
+    pub fn vram_expert_cache_stats(&self) -> VramCacheStats {
+        self.vram_lru.stats()
     }
 
     pub fn reset(&mut self) {
@@ -3243,12 +3611,43 @@ impl DeepSeekV41GpuRunner {
                 return Err(EngineError::InvalidToken(token));
             }
         }
+        // Layer-major batched prefill is used for raw-expert fixtures/models
+        // whenever the chunk setting permits at least two tokens; the F32
+        // synthetic fixture and `--prefill-chunk 1` stay on the exact
+        // token-sequential path.
+        let batched_prefill =
+            self.prefill_chunk > 1
+                && self.shared.expert_layers.iter().all(|m| {
+                    m.gate_kind != RawExpertKind::F32 && m.down_kind != RawExpertKind::F32
+                });
         let mut idx = 0usize;
         while idx < tokens.len() {
             let chunk_end = (idx + self.prefill_chunk).min(tokens.len());
-            for local in idx..chunk_end {
-                let want = need_last_logits && local + 1 == tokens.len();
-                self.forward_inner(tokens[local], start_pos + local, want)?;
+            if batched_prefill {
+                let mut local = idx;
+                while local < chunk_end {
+                    let take = (chunk_end - local).min(MAX_PREFILL_BATCH);
+                    let want = need_last_logits && local + take == tokens.len();
+                    if take == 1 {
+                        self.forward_inner(tokens[local], start_pos + local, want)?;
+                    } else {
+                        let slice = &tokens[local..local + take];
+                        if let Err(error) =
+                            self.forward_prefill_chunk(slice, start_pos + local, want)
+                        {
+                            self.reset();
+                            return Err(error);
+                        }
+                        self.pos = start_pos + local + take;
+                        self.tokens.extend_from_slice(slice);
+                    }
+                    local += take;
+                }
+            } else {
+                for local in idx..chunk_end {
+                    let want = need_last_logits && local + 1 == tokens.len();
+                    self.forward_inner(tokens[local], start_pos + local, want)?;
+                }
             }
             idx = chunk_end;
         }
@@ -3327,12 +3726,15 @@ impl DeepSeekV41GpuRunner {
         self.map_readback(rb, count)
     }
 
-    fn stage_experts(&mut self, layer: usize, selected: &[usize]) -> Result<(), EngineError> {
+    fn stage_expert_keys(&mut self, layer: usize, keys: &[u32]) -> Result<Vec<u32>, EngineError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let shared = Arc::clone(&self.shared);
         let meta = &shared.expert_layers[layer];
         let slot_bytes = shared.slot_bytes as usize;
-        let topk = selected.len();
-        let need = topk
+        let staging_slots = keys.len().min(shared.max_topk).max(1);
+        let need = staging_slots
             .checked_mul(slot_bytes)
             .ok_or_else(|| gpu_err("expert staging size overflow"))?;
         if self.staging.len() < need {
@@ -3341,106 +3743,1062 @@ impl DeepSeekV41GpuRunner {
         let gate_bytes = shared.gguf.tensor_bytes(&meta.gate_tensor)?;
         let down_bytes = shared.gguf.tensor_bytes(&meta.down_tensor)?;
         let mut staging = std::mem::take(&mut self.staging);
-        let mut miss_ranks: Vec<(usize, usize)> = Vec::with_capacity(topk);
-        for (rank, &expert) in selected.iter().enumerate() {
-            let key = (layer * shared.cfg.n_expert + expert) as u32;
-            if let Some(cache) = &shared.host_cache {
-                let uploaded = cache.with_slot(key, |data| {
-                    shared.queue.write_buffer(
-                        self.exp_pool.as_ref(),
-                        (rank * slot_bytes) as u64,
-                        data,
-                    );
-                });
-                if uploaded.is_some() {
+        let mut lru = std::mem::replace(&mut self.vram_lru, VramSlotLru::new(0));
+        let mut slots_by_unique = vec![0u32; keys.len()];
+        let outcome: Result<Vec<u32>, EngineError> = (|| {
+            let mut unique_keys: Vec<u32> = Vec::with_capacity(keys.len());
+            let mut pair_unique: Vec<usize> = Vec::with_capacity(keys.len());
+            for &key in keys {
+                if let Some(pos) = unique_keys.iter().position(|&k| k == key) {
+                    pair_unique.push(pos);
+                } else {
+                    pair_unique.push(unique_keys.len());
+                    unique_keys.push(key);
+                }
+            }
+            slots_by_unique.resize(unique_keys.len(), 0);
+            let mut miss_unique: Vec<usize> = Vec::with_capacity(unique_keys.len());
+            for (ui, &key) in unique_keys.iter().enumerate() {
+                if let Some(slot) = lru.lookup(key) {
+                    slots_by_unique[ui] = slot as u32;
                     continue;
                 }
-                cache.note_miss();
-            }
-            miss_ranks.push((rank, expert));
-        }
-        if !miss_ranks.is_empty() {
-            if let Some(file) = &shared.expert_file {
-                let mut temps = std::mem::take(&mut self.read_temps);
-                let max_slice = shared.max_expert_slice_bytes;
-                if temps.len() < shared.max_topk * max_slice {
-                    temps.resize(shared.max_topk * max_slice, 0);
+                let mut staged_from_host = false;
+                if let Some(cache) = &shared.host_cache {
+                    let exp_pool = self.exp_pool.as_ref();
+                    let queue = shared.queue.as_ref();
+                    staged_from_host = cache
+                        .with_slot(key, |data| {
+                            let (slot, _) = lru.insert(key);
+                            queue.write_buffer(exp_pool, (slot * slot_bytes) as u64, data);
+                            slots_by_unique[ui] = slot as u32;
+                        })
+                        .is_some();
+                    if !staged_from_host {
+                        cache.note_miss();
+                    }
                 }
-                struct ReadPtrs(*mut u8, *mut u8);
-                // SAFETY: each miss rank has a distinct staging slot and a
-                // distinct scratch slice (rank * max_slice) in `read_temps`.
-                unsafe impl Send for ReadPtrs {}
-                unsafe impl Sync for ReadPtrs {}
-                let ptrs = ReadPtrs(staging.as_mut_ptr(), temps.as_mut_ptr());
-                let ptr_ref = &ptrs;
-                let file_ref = file.as_ref();
-                let task = |rank: usize, expert: usize| -> Result<(), EngineError> {
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(ptr_ref.0.add(rank * slot_bytes), slot_bytes)
+                if !staged_from_host {
+                    miss_unique.push(ui);
+                }
+            }
+            let chunk_slots = shared.max_topk.max(1);
+            for chunk in miss_unique.chunks(chunk_slots) {
+                let n = chunk.len();
+                if let Some(file) = &shared.expert_file {
+                    let mut temps = std::mem::take(&mut self.read_temps);
+                    let max_slice = shared.max_expert_slice_bytes;
+                    if temps.len() < n * max_slice {
+                        temps.resize(n * max_slice, 0);
+                    }
+                    struct ReadPtrs(*mut u8, *mut u8);
+                    // SAFETY: each miss in the chunk has a distinct staging
+                    // slot and a distinct scratch slice in `read_temps`.
+                    unsafe impl Send for ReadPtrs {}
+                    unsafe impl Sync for ReadPtrs {}
+                    let ptrs = ReadPtrs(staging.as_mut_ptr(), temps.as_mut_ptr());
+                    let ptr_ref = &ptrs;
+                    let file_ref = file.as_ref();
+                    let task = |ci: usize, expert: usize| -> Result<(), EngineError> {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                ptr_ref.0.add(ci * slot_bytes),
+                                slot_bytes,
+                            )
+                        };
+                        let tmp = unsafe {
+                            std::slice::from_raw_parts_mut(ptr_ref.1.add(ci * max_slice), max_slice)
+                        };
+                        read_expert_slice(dst, tmp, meta, expert, file_ref)
                     };
-                    let tmp = unsafe {
-                        std::slice::from_raw_parts_mut(ptr_ref.1.add(rank * max_slice), max_slice)
-                    };
-                    read_expert_slice(dst, tmp, meta, expert, file_ref)
-                };
-                if miss_ranks.len() > 1 {
+                    if n > 1 {
+                        use rayon::prelude::*;
+                        let results: Vec<Result<(), EngineError>> = chunk
+                            .par_iter()
+                            .enumerate()
+                            .map(|(ci, &ui)| {
+                                let expert =
+                                    (unique_keys[ui] % shared.cfg.n_expert as u32) as usize;
+                                task(ci, expert)
+                            })
+                            .collect();
+                        for res in results {
+                            res?;
+                        }
+                    } else {
+                        let expert = (unique_keys[chunk[0]] % shared.cfg.n_expert as u32) as usize;
+                        task(0, expert)?;
+                    }
+                    self.read_temps = temps;
+                } else if n > 1 {
+                    struct StagingPtr(*mut u8);
+                    // SAFETY: each chunk entry has a distinct staging slot.
+                    unsafe impl Send for StagingPtr {}
+                    unsafe impl Sync for StagingPtr {}
+                    let ptr = StagingPtr(staging.as_mut_ptr());
                     use rayon::prelude::*;
-                    let results: Vec<Result<(), EngineError>> = miss_ranks
+                    let ptr_ref = &ptr;
+                    let results: Vec<Result<(), EngineError>> = chunk
                         .par_iter()
-                        .map(|&(rank, expert)| task(rank, expert))
+                        .enumerate()
+                        .map(|(ci, &ui)| {
+                            let expert = (unique_keys[ui] % shared.cfg.n_expert as u32) as usize;
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    ptr_ref.0.add(ci * slot_bytes),
+                                    slot_bytes,
+                                )
+                            };
+                            pack_expert_slot(dst, meta, expert, gate_bytes, down_bytes)
+                        })
                         .collect();
                     for res in results {
                         res?;
                     }
                 } else {
-                    let (rank, expert) = miss_ranks[0];
-                    task(rank, expert)?;
+                    let expert = (unique_keys[chunk[0]] % shared.cfg.n_expert as u32) as usize;
+                    let dst = &mut staging[..slot_bytes];
+                    pack_expert_slot(dst, meta, expert, gate_bytes, down_bytes)?;
                 }
-                self.read_temps = temps;
-            } else if miss_ranks.len() > 1 {
-                struct StagingPtr(*mut u8);
-                // SAFETY: every (rank, expert) pair is unique and the staging
-                // buffer is sized for max_topk slots, so the disjoint slices
-                // created below never overlap.
-                unsafe impl Send for StagingPtr {}
-                unsafe impl Sync for StagingPtr {}
-                let ptr = StagingPtr(staging.as_mut_ptr());
-                use rayon::prelude::*;
-                let ptr_ref = &ptr;
-                let results: Vec<Result<(), EngineError>> = miss_ranks
-                    .par_iter()
-                    .map(|&(rank, expert)| {
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                ptr_ref.0.add(rank * slot_bytes),
-                                slot_bytes,
-                            )
-                        };
-                        pack_expert_slot(dst, meta, expert, gate_bytes, down_bytes)
-                    })
-                    .collect();
-                for res in results {
-                    res?;
+                for (ci, &ui) in chunk.iter().enumerate() {
+                    let key = unique_keys[ui];
+                    let chunk_bytes = &staging[ci * slot_bytes..(ci + 1) * slot_bytes];
+                    let (slot, _evicted) = lru.insert(key);
+                    shared.queue.write_buffer(
+                        self.exp_pool.as_ref(),
+                        (slot * slot_bytes) as u64,
+                        chunk_bytes,
+                    );
+                    if let Some(cache) = &shared.host_cache {
+                        cache.insert(key, chunk_bytes);
+                    }
+                    slots_by_unique[ui] = slot as u32;
                 }
-            } else {
-                let (rank, expert) = miss_ranks[0];
-                let dst = &mut staging[rank * slot_bytes..(rank + 1) * slot_bytes];
-                pack_expert_slot(dst, meta, expert, gate_bytes, down_bytes)?;
             }
-            for &(rank, expert) in &miss_ranks {
-                let chunk = &staging[rank * slot_bytes..(rank + 1) * slot_bytes];
-                shared.queue.write_buffer(
-                    self.exp_pool.as_ref(),
-                    (rank * slot_bytes) as u64,
-                    chunk,
-                );
-                if let Some(cache) = &shared.host_cache {
-                    let key = (layer * shared.cfg.n_expert + expert) as u32;
-                    cache.insert(key, chunk);
+            Ok(pair_unique.iter().map(|&ui| slots_by_unique[ui]).collect())
+        })();
+        self.vram_lru = lru;
+        self.staging = staging;
+        outcome
+    }
+
+    fn stage_experts(&mut self, layer: usize, selected: &[usize]) -> Result<(), EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let n_expert = shared.cfg.n_expert;
+        let keys: Vec<u32> = selected
+            .iter()
+            .map(|&expert| (layer * n_expert + expert) as u32)
+            .collect();
+        let route = self.stage_expert_keys(layer, &keys)?;
+        shared.queue.write_buffer(
+            self.ids.as_ref(),
+            ROUTE_WORD_OFF as u64 * 4,
+            bytemuck::cast_slice(&route),
+        );
+        Ok(())
+    }
+
+    /// Layer-major batched prompt prefill for 2..=`MAX_PREFILL_BATCH` tokens.
+    /// Every token keeps its sequential state semantics (window ring, compressor
+    /// partial groups, index cache, candidate mask); dense projections, shared
+    /// and routed expert weights are applied to all tokens of the batch in one
+    /// dispatch so each weight block is decoded/uploaded once per batch.
+    fn forward_prefill_chunk(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+    ) -> Result<(), EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let cfg = &shared.cfg;
+        let sc = &shared.scratch_layout;
+        let bl = &sc.batch;
+        let st = &shared.state_layout;
+        let runner_id = self.runner_id;
+        let bufs = RunnerGpuBufs {
+            scratch: Arc::clone(&self.scratch),
+            ids: Arc::clone(&self.ids),
+            readback: Arc::clone(&self.readback),
+            raw_bg: Arc::clone(&self.raw_bg),
+            std_bgs: self.std_bgs.clone(),
+            dummy_bg: Arc::clone(&self.dummy_bg),
+            exp_pool_bg: Arc::clone(&self.exp_pool_bg),
+        };
+        let batch_size = tokens.len();
+        if batch_size < 2 || batch_size > MAX_PREFILL_BATCH {
+            return Err(gpu_err(format!(
+                "batched prefill size {batch_size} outside 2..={MAX_PREFILL_BATCH}"
+            )));
+        }
+        let end_pos = start_pos
+            .checked_add(batch_size)
+            .ok_or_else(|| gpu_err("prefill position overflow"))?;
+        if end_pos > self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end_pos,
+                capacity: self.capacity,
+            });
+        }
+        let hidden = cfg.n_embd;
+        let hc = cfg.hc_mult;
+        let hd = cfg.head_dim;
+        let rd = cfg.rope_dim;
+        let eps = cfg.rms_eps;
+        let q_dim = cfg.q_dim();
+        let group_dim = cfg.output_group_dim();
+        let o_groups = cfg.o_groups;
+        let o_lora = cfg.o_lora_rank;
+        let window = cfg.window;
+        let ih = cfg.index_heads;
+        let id = cfg.index_head_dim;
+        let mix = cfg.hc_mix_count();
+        let max_ngram = cfg.engram_max_ngram;
+        let n_expert = cfg.n_expert;
+        let topk = cfg.n_expert_used.min(n_expert);
+        let inv_sqrt_hidden = 1.0 / (hidden as f32).sqrt();
+
+        let b_stack = sc.batch_base + bl.stack;
+        let b_xin = sc.batch_base + bl.xin;
+        let b_qr = sc.batch_base + bl.qr;
+        let b_q = sc.batch_base + bl.q;
+        let b_kv = sc.batch_base + bl.kv;
+        let b_comp_kv = sc.batch_base + bl.comp_kv;
+        let b_attn_out = sc.batch_base + bl.attn_out;
+        let b_o_concat = sc.batch_base + bl.o_concat;
+        let b_a = sc.batch_base + bl.a;
+        let b_gate = sc.batch_base + bl.gate;
+        let b_up = sc.batch_base + bl.up;
+        let b_h = sc.batch_base + bl.h;
+        let b_router = sc.batch_base + bl.router;
+        let b_latent = sc.batch_base + bl.latent;
+        let b_pooled = sc.batch_base + bl.pooled;
+        let b_comp_tmp = sc.batch_base + bl.comp_tmp;
+        let b_idx_q = sc.batch_base + bl.idx_q;
+        let b_idx_k = sc.batch_base + bl.idx_k;
+        let b_idx_weights = sc.batch_base + bl.idx_weights;
+        let b_engram_emb = sc.batch_base + bl.engram_emb;
+        let b_engram_kv = sc.batch_base + bl.engram_kv;
+        let b_pre_mix = sc.batch_base + bl.pre_mix;
+        let b_w_attn_pre = sc.batch_base + bl.w_attn_pre;
+        let b_w_attn_post = sc.batch_base + bl.w_attn_post;
+        let b_w_attn_comb = sc.batch_base + bl.w_attn_comb;
+        let b_w_ffn_post = sc.batch_base + bl.w_ffn_post;
+        let b_w_ffn_comb = sc.batch_base + bl.w_ffn_comb;
+        let b_hc_proj = sc.batch_base + bl.hc_proj;
+        let b_weights = sc.batch_base + bl.weights;
+        let stack_stride = hc * hidden;
+        let q_dim_stride = q_dim;
+        let o_concat_stride = o_groups * o_lora;
+        let idx_q_stride = ih * id;
+        let engram_cols = cfg.engram_hash_cols();
+        let engram_emb_stride = engram_cols * cfg.engram_head_dim;
+        let engram_kv_stride = (hc + 1) * hidden;
+        let tok = |base: u32, t: usize, stride: usize| -> u32 { base + (t * stride) as u32 };
+
+        // Token embeddings (host dequantized once per token).
+        {
+            let view = mat_view(&shared.gguf, "token_embd.weight")?;
+            for (t, &token) in tokens.iter().enumerate() {
+                if token as usize >= view.rows {
+                    return Err(EngineError::InvalidToken(token));
                 }
+                let start = token as usize * view.row_bytes;
+                let row = view
+                    .bytes
+                    .get(start..start + view.row_bytes)
+                    .ok_or_else(|| gpu_err("embedding row out of range"))?;
+                dequantize_row(view.ty, row, &mut self.host_emb)?;
+                shared.queue.write_buffer(
+                    bufs.scratch.as_ref(),
+                    tok(b_xin, t, hidden) as u64 * 4,
+                    bytemuck::cast_slice(&self.host_emb),
+                );
             }
         }
-        self.staging = staging;
+        // Engram compressed-token history table for every token in the batch,
+        // advancing the same 3-token history as the sequential path.
+        let mut cvals_table = vec![[self.pad_compressed; 8]; batch_size];
+        let mut hist_tokens = self.engram_history;
+        if !self.token_map.is_empty() {
+            for (t, &token) in tokens.iter().enumerate() {
+                let c_new = self.token_map[token as usize];
+                cvals_table[t][0] = c_new;
+                for i in 1..max_ngram.min(8) {
+                    cvals_table[t][i] = hist_tokens[i - 1];
+                }
+                hist_tokens = [c_new, hist_tokens[0], hist_tokens[1]];
+            }
+        }
+        let mut token_topk: Vec<Vec<i32>> = vec![Vec::new(); batch_size];
+        let mut token_candidates: Vec<Vec<bool>> = vec![Vec::new(); batch_size];
+
+        for layer in 0..cfg.n_layer {
+            let lw = &shared.layers[layer];
+            let ratio = cfg.compress_ratios[layer] as usize;
+            let is_src = cfg.is_kv_source(layer);
+            let is_idx_src = cfg.is_index_source(layer);
+            let owns_key = cfg.owns_index_key(layer);
+            let engram_idx = cfg.engram_layer_index(layer);
+            let mut batch = Batch::new(&shared, runner_id, &bufs);
+            if layer == 0 {
+                for t in 0..batch_size {
+                    batch.copy_f32(
+                        2,
+                        shared.aux_layout.identity_pre,
+                        0,
+                        tok(b_pre_mix, t, hc),
+                        hc as u32,
+                    )?;
+                    batch.embed_expand(
+                        hidden,
+                        hc,
+                        tok(b_xin, t, hidden),
+                        tok(b_stack, t, stack_stride),
+                    )?;
+                }
+            }
+            if let Some(li) = engram_idx {
+                if let Some(table) = &self.engram {
+                    let layer_base: u64 = cfg.engram_num_embeddings[..li].iter().sum();
+                    let m_start = li * max_ngram;
+                    let p_start = li * engram_cols;
+                    for t in 0..batch_size {
+                        engram_hash_rows(
+                            layer_base,
+                            &cvals_table[t][..max_ngram],
+                            &cfg.engram_multipliers[m_start..m_start + max_ngram],
+                            &cfg.engram_primes[p_start..p_start + engram_cols],
+                            &cfg.engram_offsets[p_start..p_start + engram_cols],
+                            cfg.engram_n_heads,
+                            max_ngram,
+                            &mut self.engram_rows,
+                        );
+                        table.lookup(&self.engram_rows, &mut self.engram_emb)?;
+                        shared.queue.write_buffer(
+                            bufs.scratch.as_ref(),
+                            tok(b_engram_emb, t, engram_emb_stride) as u64 * 4,
+                            bytemuck::cast_slice(&self.engram_emb),
+                        );
+                    }
+                    let kv_id = lw
+                        .engram_kv
+                        .ok_or_else(|| gpu_err("missing Engram projection tensor"))?;
+                    batch.gemv_batch(
+                        kv_id,
+                        (hc + 1) * hidden,
+                        engram_emb_stride,
+                        0,
+                        b_engram_emb,
+                        b_engram_kv,
+                        engram_emb_stride as u32,
+                        engram_kv_stride as u32,
+                        batch_size,
+                    )?;
+                    let gate_off = lw
+                        .engram_gate
+                        .ok_or_else(|| gpu_err("missing Engram gate weights"))?;
+                    for t in 0..batch_size {
+                        batch.engram_gate(
+                            hidden,
+                            hc,
+                            tok(b_stack, t, stack_stride),
+                            tok(b_engram_kv, t, engram_kv_stride),
+                            gate_off,
+                            eps,
+                            inv_sqrt_hidden,
+                        )?;
+                    }
+                }
+            }
+            // Attention sub-block: batched dense projections.
+            batch.gemv_batch(
+                lw.hc_attn_fn,
+                mix,
+                stack_stride,
+                0,
+                b_stack,
+                b_hc_proj,
+                stack_stride as u32,
+                mix as u32,
+                batch_size,
+            )?;
+            for t in 0..batch_size {
+                batch.hc_mixes(
+                    hc,
+                    hidden,
+                    tok(b_stack, t, stack_stride),
+                    tok(b_hc_proj, t, mix),
+                    lw.hc_attn_base,
+                    lw.hc_attn_scale,
+                    cfg.hc_iters,
+                    cfg.hc_eps,
+                    eps,
+                    tok(b_w_attn_pre, t, hc),
+                    tok(b_w_attn_post, t, hc),
+                    tok(b_w_attn_comb, t, hc * hc),
+                )?;
+                batch.hc_pre_norm(
+                    hidden,
+                    hc,
+                    tok(b_stack, t, stack_stride),
+                    tok(b_pre_mix, t, hc),
+                    lw.attn_norm,
+                    eps,
+                    tok(b_xin, t, hidden),
+                )?;
+            }
+            batch.gemv_batch(
+                lw.q_a,
+                cfg.q_lora_rank,
+                hidden,
+                0,
+                b_xin,
+                b_qr,
+                hidden as u32,
+                cfg.q_lora_rank as u32,
+                batch_size,
+            )?;
+            for t in 0..batch_size {
+                batch.rms_norm(
+                    cfg.q_lora_rank,
+                    tok(b_qr, t, cfg.q_lora_rank),
+                    lw.q_a_norm,
+                    eps,
+                    tok(b_qr, t, cfg.q_lora_rank),
+                )?;
+            }
+            batch.gemv_batch(
+                lw.q_b,
+                q_dim,
+                cfg.q_lora_rank,
+                0,
+                b_qr,
+                b_q,
+                cfg.q_lora_rank as u32,
+                q_dim as u32,
+                batch_size,
+            )?;
+            for t in 0..batch_size {
+                batch.rope(
+                    tok(b_q, t, q_dim),
+                    cfg.n_head,
+                    hd,
+                    rd,
+                    start_pos + t,
+                    lw.inv_freq,
+                    false,
+                )?;
+            }
+            batch.gemv_batch(
+                lw.kv,
+                hd,
+                hidden,
+                0,
+                b_xin,
+                b_kv,
+                hidden as u32,
+                hd as u32,
+                batch_size,
+            )?;
+            for t in 0..batch_size {
+                let pos = start_pos + t;
+                batch.rms_norm(hd, tok(b_kv, t, hd), lw.kv_norm, eps, tok(b_kv, t, hd))?;
+                batch.rope(tok(b_kv, t, hd), 1, hd, rd, pos, lw.inv_freq, false)?;
+                batch.qd_fp8_32(tok(b_kv, t, hd), hd)?;
+            }
+            if ratio > 0 && is_src {
+                let ck = lw
+                    .comp_kv
+                    .ok_or_else(|| gpu_err("missing compressor kv tensor"))?;
+                if ratio == 1 {
+                    batch.gemv_batch(
+                        ck,
+                        hd,
+                        hidden,
+                        0,
+                        b_xin,
+                        b_latent,
+                        hidden as u32,
+                        hd as u32,
+                        batch_size,
+                    )?;
+                } else {
+                    let cg = lw
+                        .comp_gate
+                        .ok_or_else(|| gpu_err("missing compressor gate tensor"))?;
+                    batch.gemv_batch(
+                        ck,
+                        hd,
+                        hidden,
+                        0,
+                        b_xin,
+                        b_comp_kv,
+                        hidden as u32,
+                        hd as u32,
+                        batch_size,
+                    )?;
+                    batch.gemv_batch(
+                        cg,
+                        hd,
+                        hidden,
+                        0,
+                        b_xin,
+                        b_pooled,
+                        hidden as u32,
+                        hd as u32,
+                        batch_size,
+                    )?;
+                }
+            }
+            let mut latent_ready = [false; MAX_PREFILL_BATCH];
+            if ratio > 0 {
+                for t in 0..batch_size {
+                    let pos = start_pos + t;
+                    if is_src {
+                        let cn = lw
+                            .comp_norm
+                            .ok_or_else(|| gpu_err("missing compressor norm weights"))?;
+                        if ratio == 1 {
+                            batch.rms_norm(
+                                hd,
+                                tok(b_latent, t, hd),
+                                cn,
+                                eps,
+                                tok(b_latent, t, hd),
+                            )?;
+                            latent_ready[t] = true;
+                        } else {
+                            let slot = pos % ratio;
+                            let pk = st.partial_kv[layer]
+                                .ok_or_else(|| gpu_err("missing compressor kv state"))?;
+                            let ps = st.partial_score[layer]
+                                .ok_or_else(|| gpu_err("missing compressor score state"))?;
+                            batch.copy_f32(
+                                0,
+                                tok(b_comp_kv, t, hd),
+                                1,
+                                pk + (slot * hd) as u32,
+                                hd as u32,
+                            )?;
+                            batch.copy_f32(
+                                0,
+                                tok(b_pooled, t, hd),
+                                1,
+                                ps + (slot * hd) as u32,
+                                hd as u32,
+                            )?;
+                            if (pos + 1) % ratio == 0 {
+                                batch.compressor_pool_norm(
+                                    ratio,
+                                    hd,
+                                    pk,
+                                    ps,
+                                    cn,
+                                    eps,
+                                    tok(b_latent, t, hd),
+                                    tok(b_comp_tmp, t, hd),
+                                )?;
+                                latent_ready[t] = true;
+                            }
+                        }
+                    }
+                    if latent_ready[t] && owns_key {
+                        let ik = lw
+                            .idx_k
+                            .ok_or_else(|| gpu_err("missing indexer key tensor"))?;
+                        let kn = lw
+                            .idx_knorm
+                            .ok_or_else(|| gpu_err("missing indexer key norm weights"))?;
+                        batch.gemv(ik, id, hd, 0, tok(b_latent, t, hd), tok(b_idx_k, t, id))?;
+                        batch.rms_norm(id, tok(b_idx_k, t, id), kn, eps, tok(b_idx_k, t, id))?;
+                        let group_pos = pos + 1 - ratio;
+                        batch.rope(
+                            tok(b_idx_k, t, id),
+                            1,
+                            id,
+                            rd,
+                            group_pos,
+                            lw.inv_freq,
+                            false,
+                        )?;
+                        batch.qd_fp4_32_e8m0(tok(b_idx_k, t, id), id)?;
+                        let off = st.index[layer]
+                            .ok_or_else(|| gpu_err("missing index key cache state"))?;
+                        let row_j = (pos + 1) / ratio - 1;
+                        batch.copy_f32(
+                            0,
+                            tok(b_idx_k, t, id),
+                            1,
+                            off + (row_j * id) as u32,
+                            id as u32,
+                        )?;
+                    }
+                    if latent_ready[t] {
+                        let group_pos = pos + 1 - ratio;
+                        batch.rope(
+                            tok(b_latent, t, hd),
+                            1,
+                            hd,
+                            rd,
+                            group_pos,
+                            lw.inv_freq,
+                            false,
+                        )?;
+                        batch.qd_fp4_16_e4m3(tok(b_latent, t, hd), hd)?;
+                        let coff = st.compress[layer]
+                            .ok_or_else(|| gpu_err("missing compressed kv cache state"))?;
+                        let row_j = (pos + 1) / ratio - 1;
+                        batch.copy_f32(
+                            0,
+                            tok(b_latent, t, hd),
+                            1,
+                            coff + (row_j * hd) as u32,
+                            hd as u32,
+                        )?;
+                    }
+                }
+            }
+            if is_idx_src {
+                let iqb = lw
+                    .idx_q_b
+                    .ok_or_else(|| gpu_err("missing indexer query tensor"))?;
+                let ipr = lw
+                    .idx_proj
+                    .ok_or_else(|| gpu_err("missing indexer projection tensor"))?;
+                batch.gemv_batch(
+                    iqb,
+                    ih * id,
+                    cfg.q_lora_rank,
+                    0,
+                    b_qr,
+                    b_idx_q,
+                    cfg.q_lora_rank as u32,
+                    idx_q_stride as u32,
+                    batch_size,
+                )?;
+                batch.gemv_batch(
+                    ipr,
+                    ih,
+                    hidden,
+                    0,
+                    b_xin,
+                    b_idx_weights,
+                    hidden as u32,
+                    ih as u32,
+                    batch_size,
+                )?;
+                for t in 0..batch_size {
+                    let pos = start_pos + t;
+                    batch.rope(
+                        tok(b_idx_q, t, idx_q_stride),
+                        ih,
+                        id,
+                        rd,
+                        pos,
+                        lw.inv_freq,
+                        false,
+                    )?;
+                    batch.qd_fp4_32_e8m0(tok(b_idx_q, t, idx_q_stride), ih * id)?;
+                }
+            }
+            batch.submit()?;
+
+            let candidate_enabled = cfg.candidate_topk_blocks > 0
+                && cfg
+                    .index_source_layers
+                    .contains(&cfg.candidate_source_layer);
+            if is_idx_src {
+                let owner = cfg
+                    .index_key_owner(layer)
+                    .ok_or_else(|| gpu_err(format!("layer {layer} has no index key owner")))?;
+                let owner_ratio = cfg.compress_ratios[owner] as usize;
+                let koff =
+                    st.index[owner].ok_or_else(|| gpu_err("missing index key cache state"))?;
+                let w_scale = (id as f32).sqrt().recip() * (ih as f32).sqrt().recip();
+                for t in 0..batch_size {
+                    let pos = start_pos + t;
+                    let n_idx = if owner_ratio > 0 {
+                        (pos + 1) / owner_ratio
+                    } else {
+                        0
+                    };
+                    token_topk[t].clear();
+                    if n_idx == 0 {
+                        continue;
+                    }
+                    let mut sbatch = Batch::new(&shared, runner_id, &bufs);
+                    sbatch.indexer_scores(
+                        n_idx,
+                        ih,
+                        id,
+                        tok(b_idx_q, t, idx_q_stride),
+                        koff,
+                        tok(b_idx_weights, t, ih),
+                        w_scale,
+                        sc.idx_scores,
+                    )?;
+                    sbatch.copy_to_readback(sc.idx_scores, 0, n_idx as u32);
+                    sbatch.submit()?;
+                    let mut scores = self.read_f32(&bufs.readback, n_idx)?;
+                    if candidate_enabled && layer == cfg.candidate_source_layer {
+                        let mut mask = vec![false; n_idx];
+                        select_candidate_mask(
+                            &scores,
+                            n_idx,
+                            cfg.candidate_topk_blocks,
+                            cfg.candidate_block_size,
+                            &mut mask,
+                        );
+                        token_candidates[t] = mask;
+                    } else if candidate_enabled && layer > cfg.candidate_source_layer {
+                        for (ti, score) in scores.iter_mut().enumerate() {
+                            let keep = token_candidates[t].get(ti).copied().unwrap_or(false);
+                            if !keep {
+                                *score = f32::NEG_INFINITY;
+                            }
+                        }
+                    }
+                    let reveal = cfg.index_topk.min(n_idx);
+                    let picked = topk_sorted_indices(&scores, reveal);
+                    token_topk[t].reserve(picked.len());
+                    for idx in picked {
+                        token_topk[t].push((idx + window) as i32);
+                    }
+                }
+            }
+
+            let src_for_layer = cfg.kv_source_for(layer);
+            let comp_base = if ratio > 0 {
+                src_for_layer.and_then(|s| st.compress[s]).unwrap_or(0)
+            } else {
+                0
+            };
+            let window_base = st.window_base + ((layer * window * hd) as u32);
+            let mut refs_counts = vec![0usize; batch_size];
+            for t in 0..batch_size {
+                let pos = start_pos + t;
+                let mut refs: Vec<u32> = Vec::with_capacity(window + cfg.index_topk);
+                let window_rows = (pos + 1).min(window);
+                let oldest = if pos + 1 >= window {
+                    (pos + 1) % window
+                } else {
+                    0
+                };
+                for i in 0..window_rows {
+                    refs.push(((oldest + i) % window) as u32);
+                }
+                if ratio > 0 {
+                    let src = src_for_layer
+                        .ok_or_else(|| gpu_err(format!("no kv source for layer {layer}")))?;
+                    let src_ratio = cfg.compress_ratios[src] as usize;
+                    let count = if src_ratio > 0 {
+                        (pos + 1) / src_ratio
+                    } else {
+                        0
+                    };
+                    let max_rows = st.compress_rows[src];
+                    for &idx in &token_topk[t] {
+                        if idx < 0 {
+                            continue;
+                        }
+                        let iu = idx as usize;
+                        if iu < window {
+                            continue;
+                        }
+                        let tt = iu - window;
+                        if tt < count && tt < max_rows {
+                            refs.push(0x8000_0000u32 | (tt as u32));
+                        }
+                    }
+                }
+                if refs.len() > MAX_ATTN_REFS {
+                    return Err(gpu_err(format!(
+                        "attention ref list has {} entries, max {MAX_ATTN_REFS}",
+                        refs.len()
+                    )));
+                }
+                if !refs.is_empty() {
+                    shared.queue.write_buffer(
+                        bufs.ids.as_ref(),
+                        (t as u32 * REFS_TOKEN_STRIDE) as u64 * 4,
+                        bytemuck::cast_slice(&refs),
+                    );
+                }
+                refs_counts[t] = refs.len();
+            }
+
+            // Sparse attention, output projections, FFN mixes and router.
+            let mut abatch = Batch::new(&shared, runner_id, &bufs);
+            for t in 0..batch_size {
+                let pos = start_pos + t;
+                // Write this token's window KV only immediately before its
+                // own attention so later tokens in the batch cannot overwrite
+                // ring slots still visible to earlier tokens.
+                let win_slot = pos % window;
+                let win_dst = st.window_base + ((layer * window + win_slot) * hd) as u32;
+                abatch.copy_f32(0, tok(b_kv, t, hd), 1, win_dst, hd as u32)?;
+                abatch.sparse_attn(
+                    cfg.n_head,
+                    hd,
+                    refs_counts[t],
+                    tok(b_q, t, q_dim),
+                    tok(b_attn_out, t, q_dim),
+                    window_base,
+                    comp_base,
+                    lw.sinks,
+                    (hd as f32).sqrt().recip(),
+                    (t as u32) * REFS_TOKEN_STRIDE,
+                    1,
+                )?;
+                abatch.rope(
+                    tok(b_attn_out, t, q_dim),
+                    cfg.n_head,
+                    hd,
+                    rd,
+                    pos,
+                    lw.inv_freq,
+                    true,
+                )?;
+                abatch.qd_fp8_32(tok(b_attn_out, t, q_dim), q_dim)?;
+            }
+            let oa_kind = shared.dense[lw.o_a as usize].kind;
+            let oa_rw = oa_kind.row_words(group_dim)?;
+            for g in 0..o_groups {
+                let w_off = ((g * o_lora) as u32)
+                    .checked_mul(oa_rw)
+                    .ok_or_else(|| gpu_err("output_a row offset overflow"))?;
+                abatch.gemv_batch(
+                    lw.o_a,
+                    o_lora,
+                    group_dim,
+                    w_off,
+                    b_attn_out + (g * group_dim) as u32,
+                    b_o_concat + (g * o_lora) as u32,
+                    q_dim_stride as u32,
+                    o_concat_stride as u32,
+                    batch_size,
+                )?;
+            }
+            abatch.gemv_batch(
+                lw.o_b,
+                hidden,
+                o_groups * o_lora,
+                0,
+                b_o_concat,
+                b_a,
+                o_concat_stride as u32,
+                hidden as u32,
+                batch_size,
+            )?;
+            for t in 0..batch_size {
+                abatch.hc_post(
+                    hidden,
+                    hc,
+                    tok(b_stack, t, stack_stride),
+                    tok(b_a, t, hidden),
+                    tok(b_w_attn_post, t, hc),
+                    tok(b_w_attn_comb, t, hc * hc),
+                )?;
+            }
+            abatch.gemv_batch(
+                lw.hc_ffn_fn,
+                mix,
+                stack_stride,
+                0,
+                b_stack,
+                b_hc_proj,
+                stack_stride as u32,
+                mix as u32,
+                batch_size,
+            )?;
+            for t in 0..batch_size {
+                abatch.hc_mixes(
+                    hc,
+                    hidden,
+                    tok(b_stack, t, stack_stride),
+                    tok(b_hc_proj, t, mix),
+                    lw.hc_ffn_base,
+                    lw.hc_ffn_scale,
+                    cfg.hc_iters,
+                    cfg.hc_eps,
+                    eps,
+                    tok(b_pre_mix, t, hc),
+                    tok(b_w_ffn_post, t, hc),
+                    tok(b_w_ffn_comb, t, hc * hc),
+                )?;
+                abatch.hc_pre_norm(
+                    hidden,
+                    hc,
+                    tok(b_stack, t, stack_stride),
+                    tok(b_w_attn_pre, t, hc),
+                    lw.ffn_norm,
+                    eps,
+                    tok(b_xin, t, hidden),
+                )?;
+            }
+            abatch.gemv_batch(
+                lw.router,
+                n_expert,
+                hidden,
+                0,
+                b_xin,
+                b_router,
+                hidden as u32,
+                n_expert as u32,
+                batch_size,
+            )?;
+            abatch.copy_to_readback(b_router, 0, (batch_size * n_expert) as u32);
+            abatch.submit()?;
+            let router_flat = self.read_f32(&bufs.readback, batch_size * n_expert)?;
+            let bias_start = lw.router_bias as usize;
+            let bias = shared
+                .aux_layout
+                .values
+                .get(bias_start..bias_start + n_expert)
+                .ok_or_else(|| gpu_err("router bias slice out of range"))?;
+            let mut keys_pairs: Vec<u32> = Vec::with_capacity(batch_size * topk);
+            let mut weights_slab = vec![0.0f32; batch_size * MAX_TOPK];
+            let mut scores = vec![0.0f32; n_expert];
+            for t in 0..batch_size {
+                let router = &router_flat[t * n_expert..(t + 1) * n_expert];
+                sqrt_softplus_scores(router, &mut scores);
+                let selected = select_experts(&scores, bias, topk);
+                let weights = route_weights(&scores, &selected, cfg.routed_scale);
+                for (r, &expert) in selected.iter().enumerate() {
+                    keys_pairs.push((layer * n_expert + expert) as u32);
+                    weights_slab[t * MAX_TOPK + r] = weights[r];
+                }
+            }
+            let route = self.stage_expert_keys(layer, &keys_pairs)?;
+            shared.queue.write_buffer(
+                bufs.ids.as_ref(),
+                ROUTE_WORD_OFF as u64 * 4,
+                bytemuck::cast_slice(&route),
+            );
+            shared.queue.write_buffer(
+                bufs.scratch.as_ref(),
+                b_weights as u64 * 4,
+                bytemuck::cast_slice(&weights_slab),
+            );
+
+            let mut ebatch = Batch::new(&shared, runner_id, &bufs);
+            let lim_s = cfg.swiglu_clamp_shexp[layer];
+            let lim_r = cfg.swiglu_clamp_exp[layer];
+            ebatch.gemv_batch(
+                lw.sh_gate,
+                cfg.moe_inter,
+                hidden,
+                0,
+                b_xin,
+                b_gate,
+                hidden as u32,
+                cfg.moe_inter as u32,
+                batch_size,
+            )?;
+            ebatch.gemv_batch(
+                lw.sh_up,
+                cfg.moe_inter,
+                hidden,
+                0,
+                b_xin,
+                b_up,
+                hidden as u32,
+                cfg.moe_inter as u32,
+                batch_size,
+            )?;
+            ebatch.silu_clamp_mul(batch_size * cfg.moe_inter, b_gate, b_up, b_h, lim_s)?;
+            ebatch.gemv_batch(
+                lw.sh_down,
+                hidden,
+                cfg.moe_inter,
+                0,
+                b_h,
+                b_a,
+                cfg.moe_inter as u32,
+                hidden as u32,
+                batch_size,
+            )?;
+            let meta = &shared.expert_layers[layer];
+            let pairs = batch_size * topk;
+            let params = DevParams {
+                rows: cfg.moe_inter as u32,
+                cols: hidden as u32,
+                in_off: b_xin,
+                out_off: 0,
+                experts_off: ROUTE_WORD_OFF,
+                slot_words: shared.slot_words,
+                layer_base_word: 0,
+                mat_off_words: 0,
+                row_words: meta.gate_row_words,
+                topk: topk as u32,
+                p0: lim_r.to_bits(),
+                p1: 0,
+                p2: 0,
+                p3: 0,
+                p4: 0,
+                p5: 0,
+            };
+            let gx = cfg.moe_inter.div_ceil(8).max(1) as u32;
+            ebatch.dispatch_raw(meta.gate_kind, false, &params, (gx, 1, pairs as u32))?;
+            let pd = DevParams {
+                rows: hidden as u32,
+                cols: cfg.moe_inter as u32,
+                in_off: 0,
+                out_off: shared.exp_tmp_off,
+                experts_off: ROUTE_WORD_OFF,
+                slot_words: shared.slot_words,
+                layer_base_word: 0,
+                mat_off_words: meta.down_off_words,
+                row_words: meta.down_row_words,
+                topk: topk as u32,
+                p0: 0,
+                p1: 0,
+                p2: 0,
+                p3: 0,
+                p4: 0,
+                p5: 0,
+            };
+            let dx = hidden.div_ceil(8).max(1) as u32;
+            ebatch.dispatch_raw(meta.down_kind, true, &pd, (dx, 1, pairs as u32))?;
+            ebatch.combine_moe_post_batch(
+                hidden,
+                topk,
+                shared.exp_tmp_off,
+                b_a,
+                b_stack,
+                b_w_ffn_post,
+                b_w_ffn_comb,
+                b_weights,
+                hc,
+                batch_size,
+            )?;
+            ebatch.submit()?;
+        }
+
+        let last = batch_size - 1;
+        let mut fbatch = Batch::new(&shared, runner_id, &bufs);
+        fbatch.hc_pre_norm(
+            hidden,
+            hc,
+            tok(b_stack, last, stack_stride),
+            tok(b_pre_mix, last, hc),
+            shared.aux_layout.output_norm,
+            eps,
+            sc.xin2,
+        )?;
+        if need_last_logits {
+            fbatch.gemv(shared.output, cfg.n_vocab, hidden, 0, sc.xin2, sc.logits)?;
+            fbatch.copy_to_readback(sc.logits, 0, cfg.n_vocab as u32);
+        }
+        fbatch.submit()?;
+        if need_last_logits {
+            self.logits = self.read_f32(&bufs.readback, cfg.n_vocab)?;
+        }
+        self.shared_topk = token_topk[last].clone();
+        self.shared_candidates = token_candidates[last].clone();
+        if !cfg.engram_layers.is_empty() && max_ngram > 1 {
+            self.engram_history = hist_tokens;
+        }
         Ok(())
     }
 
@@ -3457,12 +4815,12 @@ impl DeepSeekV41GpuRunner {
         let runner_id = self.runner_id;
         let bufs = RunnerGpuBufs {
             scratch: Arc::clone(&self.scratch),
-            state: Arc::clone(&self.state),
             ids: Arc::clone(&self.ids),
-            exp_pool: Arc::clone(&self.exp_pool),
-            exp_act: Arc::clone(&self.exp_act),
             readback: Arc::clone(&self.readback),
             raw_bg: Arc::clone(&self.raw_bg),
+            std_bgs: self.std_bgs.clone(),
+            dummy_bg: Arc::clone(&self.dummy_bg),
+            exp_pool_bg: Arc::clone(&self.exp_pool_bg),
         };
         let hidden = cfg.n_embd;
         let hc = cfg.hc_mult;
@@ -3521,7 +4879,7 @@ impl DeepSeekV41GpuRunner {
             let engram_idx = cfg.engram_layer_index(layer);
             let mut batch = Batch::new(&shared, runner_id, &bufs);
             if let Some((pl, sel, w)) = prev_route.take() {
-                batch.expert_block(pl, &sel, &w)?;
+                batch.routed_expert_block(pl, &sel, &w)?;
             }
             if layer == 0 {
                 batch.copy_f32(2, shared.aux_layout.identity_pre, 0, sc.pre_mix, hc as u32)?;
@@ -3693,7 +5051,6 @@ impl DeepSeekV41GpuRunner {
                         batch.qd_fp4_32_e8m0(sc.idx_q, ih * id)?;
                         batch.gemv(ipr, ih, hidden, 0, sc.xin, sc.idx_weights)?;
                         let w_scale = (id as f32).sqrt().recip() * (ih as f32).sqrt().recip();
-                        batch.scale_f32(sc.idx_weights, ih, w_scale)?;
                         let koff = st.index[owner]
                             .ok_or_else(|| gpu_err("missing index key cache state"))?;
                         batch.indexer_scores(
@@ -3703,6 +5060,7 @@ impl DeepSeekV41GpuRunner {
                             sc.idx_q,
                             koff,
                             sc.idx_weights,
+                            w_scale,
                             sc.idx_scores,
                         )?;
                         batch.copy_to_readback(sc.idx_scores, 0, n_idx as u32);
@@ -3803,6 +5161,8 @@ impl DeepSeekV41GpuRunner {
                 comp_base,
                 lw.sinks,
                 (hd as f32).sqrt().recip(),
+                REFS_WORD_OFF,
+                1,
             )?;
             batch.rope(sc.attn_out, cfg.n_head, hd, rd, pos, lw.inv_freq, true)?;
             batch.qd_fp8_32(sc.attn_out, q_dim)?;
@@ -3862,13 +5222,18 @@ impl DeepSeekV41GpuRunner {
                 .ok_or_else(|| gpu_err("router bias slice out of range"))?;
             let selected = select_experts(&scores, bias, cfg.n_expert_used);
             let weights = route_weights(&scores, &selected, cfg.routed_scale);
+            // Launch the routing-independent shared expert first; the GPU
+            // executes it while the host stages the routed experts.
+            let mut shared_batch = Batch::new(&shared, runner_id, &bufs);
+            shared_batch.shared_expert(layer)?;
+            shared_batch.submit()?;
             self.stage_experts(layer, &selected)?;
             prev_route = Some((layer, selected, weights));
         }
 
         let mut batch = Batch::new(&shared, runner_id, &bufs);
         if let Some((pl, sel, w)) = prev_route.take() {
-            batch.expert_block(pl, &sel, &w)?;
+            batch.routed_expert_block(pl, &sel, &w)?;
         }
         batch.hc_pre_norm(
             hidden,
@@ -3983,12 +5348,12 @@ mod tests {
     fn bufs_of(r: &DeepSeekV41GpuRunner) -> RunnerGpuBufs {
         RunnerGpuBufs {
             scratch: Arc::clone(&r.scratch),
-            state: Arc::clone(&r.state),
             ids: Arc::clone(&r.ids),
-            exp_pool: Arc::clone(&r.exp_pool),
-            exp_act: Arc::clone(&r.exp_act),
             readback: Arc::clone(&r.readback),
             raw_bg: Arc::clone(&r.raw_bg),
+            std_bgs: r.std_bgs.clone(),
+            dummy_bg: Arc::clone(&r.dummy_bg),
+            exp_pool_bg: Arc::clone(&r.exp_pool_bg),
         }
     }
 
@@ -4010,7 +5375,15 @@ mod tests {
         );
         assert_eq!(
             default_deepseek_v41_host_expert_cache_mib_for_ram(Some(16 * GIB), slot),
-            8_192
+            4_096
+        );
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(12 * GIB), slot),
+            3_072
+        );
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(8 * GIB), slot),
+            2_048
         );
         assert_eq!(
             default_deepseek_v41_host_expert_cache_mib_for_ram(Some(512 * GIB), slot),
@@ -4059,6 +5432,7 @@ mod tests {
             DeepSeekV41GpuOptions {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
+                vram_expert_cache_mib: None,
                 container_path: None,
             },
         )
@@ -4153,6 +5527,7 @@ mod tests {
             DeepSeekV41GpuOptions {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
+                vram_expert_cache_mib: None,
                 container_path: None,
             },
         )
@@ -4372,6 +5747,7 @@ mod tests {
         p[4] = 0;
         p[5] = w_off as u32;
         p[6] = out_off as u32;
+        p[7] = 1.0f32.to_bits();
         let mut uniform_bytes = vec![0u8; shared.uniform_stride as usize];
         uniform_bytes[..PARAM_WORDS * 4].copy_from_slice(bytemuck::cast_slice(&p));
         queue.write_buffer(&uniform_buf, 0, &uniform_bytes);
@@ -4470,6 +5846,7 @@ mod tests {
             DeepSeekV41GpuOptions {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(256),
+                vram_expert_cache_mib: None,
                 container_path: None,
             },
         )
@@ -4482,10 +5859,24 @@ mod tests {
             DeepSeekV41GpuOptions {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
+                vram_expert_cache_mib: Some(0),
                 container_path: None,
             },
         )
         .expect("gpu shared quant nocache");
+        let shared_hostonly = DeepSeekV41GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            1,
+            DeepSeekV41GpuOptions {
+                vram_budget_mib: None,
+                host_expert_cache_mib: Some(256),
+                vram_expert_cache_mib: Some(0),
+                container_path: None,
+            },
+        )
+        .expect("gpu shared quant host-only cache");
         let mut cpu = DeepSeekV41Runner::new(
             Arc::clone(&gguf),
             cfg.clone(),
@@ -4592,11 +5983,29 @@ mod tests {
             max_diff < 1e-4,
             "quant decode max logit diff {max_diff} (previously measured ~6.1e-5)"
         );
-        // Host cache stats should show hits after the prompt repeat.
-        let stats = shared.host_cache_stats().unwrap();
-        assert!(stats.hits > 0, "host cache had no hits: {stats:?}");
-        assert!(stats.misses > 0);
-        // Rewind replay parity.
+        // Host cache stats should show hits after the prompt repeat on the
+        // host-only tier; the default shared runner keeps resident experts in
+        // its VRAM LRU and reports VRAM hits on replay instead.
+        {
+            let mut host_gpu = shared_hostonly
+                .create_runner(Some(Arc::clone(&table)), 2)
+                .unwrap();
+            for _round in 0..2 {
+                for (i, &tok) in prompt.iter().enumerate() {
+                    let logits = host_gpu.forward_token(tok, i).unwrap().to_vec();
+                    assert!(logits.iter().all(|v| v.is_finite()));
+                }
+                host_gpu.reset();
+            }
+            let stats = shared_hostonly.host_cache_stats().unwrap();
+            assert!(stats.hits > 0, "host-only cache had no hits: {stats:?}");
+            assert!(stats.misses > 0);
+            assert_eq!(host_gpu.vram_expert_cache_stats().hits, 0);
+        }
+        // Rewind replay parity (also exercises VRAM LRU hits on replay).
+        let vram_before = gpu.vram_expert_cache_stats();
+        assert!(vram_before.capacity_slots >= 2);
+        assert!(vram_before.hits > 0, "no VRAM expert hits: {vram_before:?}");
         gpu.rewind(2).unwrap();
         cpu.rewind(2).unwrap();
         let tail = [2u32, 9, 21];
@@ -4608,6 +6017,76 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(diff < 1e-4, "quant rewind diff {diff}");
+        let vram_after = gpu.vram_expert_cache_stats();
+        assert!(vram_after.hits > vram_before.hits);
+    }
+
+    #[test]
+    fn gpu_batched_prefill_chunk_sizes_match_sequential() {
+        if !gpu_available() {
+            eprintln!("skipping gpu_batched_prefill_chunk_sizes_match_sequential: no GPU adapter");
+            return;
+        }
+        let gguf = Arc::new(crate::deepseek_v41::test_fixture::gpu_quant_gguf());
+        let cfg = DeepSeekV41Config::from_gguf(&gguf).expect("quant fixture config");
+        let table = Arc::new(EngramTable::new(Arc::clone(&gguf), &cfg, 0, None).unwrap());
+        let shared = DeepSeekV41GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            1,
+            DeepSeekV41GpuOptions {
+                vram_budget_mib: None,
+                host_expert_cache_mib: Some(256),
+                vram_expert_cache_mib: None,
+                container_path: None,
+            },
+        )
+        .expect("gpu shared");
+        let prompt = [3u32, 7, 11, 5, 9, 2, 13, 6, 1];
+        let mut seq = shared.create_runner(Some(Arc::clone(&table)), 1).unwrap();
+        let seq_logits = seq.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+        for chunk in [2usize, 3, 7, 8] {
+            let mut seq_chunk = shared.create_runner(Some(Arc::clone(&table)), 1).unwrap();
+            let seq_chunk_logits = seq_chunk.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+            assert_eq!(seq_chunk_logits, seq_logits);
+            let mut batched = shared
+                .create_runner(Some(Arc::clone(&table)), chunk)
+                .unwrap();
+            let logits = batched.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+            let diff = seq_logits
+                .iter()
+                .zip(logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff < 1e-5,
+                "chunk {chunk} prefill max logit diff {diff} (seq argmax {}, batched argmax {})",
+                argmax(&seq_logits),
+                argmax(&logits)
+            );
+            assert_eq!(argmax(&seq_logits), argmax(&logits), "chunk {chunk} argmax");
+            let stats = batched.vram_expert_cache_stats();
+            assert!(stats.capacity_slots >= cfg.n_expert_used as u32);
+            // Decode two tokens after the batched prefill and compare to the
+            // sequential runner.
+            let mut tok_seq = argmax(&seq_logits);
+            let mut tok_batched = argmax(&logits);
+            for step in 0..2 {
+                let pos = prompt.len() + step;
+                let ls = seq_chunk.forward_token(tok_seq, pos).unwrap().to_vec();
+                let lb = batched.forward_token(tok_batched, pos).unwrap().to_vec();
+                let d = ls
+                    .iter()
+                    .zip(lb.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(d < 1e-5, "chunk {chunk} decode step {step} diff {d}");
+                assert_eq!(argmax(&ls), argmax(&lb), "chunk {chunk} decode argmax");
+                tok_seq = argmax(&ls);
+                tok_batched = argmax(&lb);
+            }
+        }
     }
 
     #[test]
@@ -4627,6 +6106,7 @@ mod tests {
             DeepSeekV41GpuOptions {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
+                vram_expert_cache_mib: None,
                 container_path: None,
             },
         )
@@ -4757,8 +6237,16 @@ mod tests {
         let opts = |vram: Option<u64>, host: Option<u64>| DeepSeekV41GpuOptions {
             vram_budget_mib: vram,
             host_expert_cache_mib: host,
+            vram_expert_cache_mib: None,
             container_path: None,
         };
+        let opts_cache =
+            |vram: Option<u64>, host: Option<u64>, cache: Option<u64>| DeepSeekV41GpuOptions {
+                vram_budget_mib: vram,
+                host_expert_cache_mib: host,
+                vram_expert_cache_mib: cache,
+                container_path: None,
+            };
         let err = match DeepSeekV41GpuShared::new(
             Arc::clone(&gguf),
             cfg.clone(),
@@ -4780,10 +6268,59 @@ mod tests {
                 && err.contains("uniform arena"),
             "budget error must account for all preflight buffers: {err}"
         );
-        let shared0 =
-            DeepSeekV41GpuShared::new(Arc::clone(&gguf), cfg.clone(), 16, 1, opts(None, Some(0)))
-                .expect("zero host cache");
+        let shared0 = DeepSeekV41GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            1,
+            opts_cache(None, Some(0), Some(0)),
+        )
+        .expect("zero host cache");
         let summary0 = shared0.summary().clone();
+        assert_eq!(summary0.vram_expert_cache_slots, 0);
+        assert_eq!(
+            summary0.vram_expert_pool_slots as usize,
+            summary0
+                .vram_expert_pool_bytes
+                .div_ceil(summary0.expert_slot_bytes)
+                .max(1) as usize,
+            "no-cache pool must hold only the active wave"
+        );
+        let shared_auto =
+            DeepSeekV41GpuShared::new(Arc::clone(&gguf), cfg.clone(), 16, 1, opts(None, Some(0)))
+                .expect("automatic VRAM cache");
+        let auto_summary = shared_auto.summary().clone();
+        assert!(auto_summary.vram_expert_cache_slots > 0);
+        assert!(auto_summary.vram_expert_pool_slots >= summary0.vram_expert_pool_slots);
+        if let Some(mib) = summary0.expert_slot_bytes.checked_div(MIB) {
+            if mib >= 1 && summary0.expert_slot_bytes > MIB {
+                let err = match DeepSeekV41GpuShared::new(
+                    Arc::clone(&gguf),
+                    cfg.clone(),
+                    16,
+                    1,
+                    opts_cache(None, Some(0), Some(1)),
+                ) {
+                    Ok(_) => panic!("VRAM cache smaller than one slot must be rejected"),
+                    Err(e) => e.to_string(),
+                };
+                assert!(err.contains("smaller than one packed expert slot"), "{err}");
+            }
+        }
+        let err = match DeepSeekV41GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            1,
+            opts_cache(None, Some(0), Some(1_048_576)),
+        ) {
+            Ok(_) => panic!("oversized VRAM cache must be rejected"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("VRAM budget headroom") || err.contains("storage buffer limit"),
+            "{err}"
+        );
         // Explicitly requesting a budget smaller than one packed expert slot
         // is rejected; exercise this when the fixture slot exceeds 1 MiB.
         if summary0.expert_slot_bytes > MIB {
@@ -4809,7 +6346,7 @@ mod tests {
             cfg.clone(),
             16,
             1,
-            opts(Some(below_mib), Some(0)),
+            opts_cache(Some(below_mib), Some(0), Some(0)),
         ) {
             Ok(_) => panic!("budget {below_mib} MiB must be rejected as too small"),
             Err(e) => e.to_string(),
@@ -4824,7 +6361,7 @@ mod tests {
             cfg.clone(),
             16,
             1,
-            opts(Some(exact_mib), Some(0)),
+            opts_cache(Some(exact_mib), Some(0), Some(0)),
         )
         .expect("ceiling-MiB budget must cover vram_fixed");
         assert_eq!(shared_exact.summary().vram_fixed_bytes, fixed);
@@ -4847,7 +6384,11 @@ mod tests {
             cfg.clone(),
             16,
             1,
-            opts(None, Some(MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB + 1)),
+            opts_cache(
+                None,
+                Some(MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB + 1),
+                Some(0),
+            ),
         ) {
             Ok(_) => panic!("oversized host cache must be rejected"),
             Err(e) => e.to_string(),
@@ -4878,6 +6419,7 @@ mod tests {
             DeepSeekV41GpuOptions {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
+                vram_expert_cache_mib: None,
                 container_path: None,
             },
         )
@@ -4896,9 +6438,8 @@ mod tests {
         // configured capacity layout.
         let st16 = StateLayout::new(&cfg, 16).unwrap();
         let sc16 = ScratchLayout::new(&cfg, 16).unwrap();
-        let exp_act_words = cfg
-            .n_expert_used
-            .min(cfg.n_expert)
+        let exp_act_words = MAX_PREFILL_BATCH
+            .saturating_mul(cfg.n_expert_used.min(cfg.n_expert))
             .saturating_mul(cfg.moe_inter.saturating_add(cfg.n_embd));
         let rb16 = cfg
             .n_vocab

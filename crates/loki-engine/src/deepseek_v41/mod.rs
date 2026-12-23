@@ -18,6 +18,8 @@ pub mod runner;
 pub mod state;
 #[cfg(test)]
 mod test_fixture;
+#[cfg(feature = "gpu")]
+pub mod vram_cache;
 
 pub use config::{DSparkConfig, DeepSeekV41Config, DeepSeekV41Summary};
 pub use engram::{EngramCacheStats, EngramTable};
@@ -58,6 +60,12 @@ pub struct DeepSeekV41GpuSummary {
     pub expert_slot_words: u32,
     pub expert_slot_bytes: u64,
     pub active_expert_bytes: u64,
+    /// Total staged expert pool slots (active wave top-k + VRAM LRU cache).
+    pub vram_expert_pool_slots: u32,
+    /// Extra VRAM-resident routed-expert LRU slots beyond the active wave.
+    pub vram_expert_cache_slots: u32,
+    /// Size of the staged expert pool buffer in bytes.
+    pub vram_expert_pool_bytes: u64,
     pub host_expert_cache_slots: u32,
     pub host_expert_cache_bytes: u64,
     pub host_expert_cache_slot_bytes: u64,

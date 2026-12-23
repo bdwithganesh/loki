@@ -140,60 +140,110 @@ fn warp_reduce_pair_store(g: f32, u: f32, lane: u32, dst: u32) {
     }
 }
 
-// ---- Q8_0 (34-byte blocks: f16 scale + 32 signed i8) ----
-fn q8_0_dot_block(rb: u32, bo: u32, xb: u32) -> f32 {
-    let d = f16_at1(rb, bo);
-    var acc: f32 = 0.0;
-    for (var g: u32 = 0u; g < 8u; g = g + 1u) {
-        let w = u32_at1(rb, bo + 2u + g * 4u);
-        for (var k: u32 = 0u; k < 4u; k = k + 1u) {
-            let q = signed_i8((w >> (k * 8u)) & 0xffu);
-            acc = acc + f32(q) * f2(xb + g * 4u + k);
-        }
-    }
-    return acc * d;
-}
-
-@compute @workgroup_size(32)
-fn gemv_q8_0(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) lane: u32,
-) {
-    let rows = P.p0;
-    let cols = P.p1;
-    let row = wg.x + wg.y * 65535u;
-    if (row >= rows) {
-        return;
-    }
-    let nblocks = cols >> 5u;
-    let rb = P.p2 + (row * nblocks * 34u) / 4u;
-    let xb = P.p3;
-    var sum: f32 = 0.0;
-    for (var b: u32 = lane; b < nblocks; b = b + 32u) {
-        sum = sum + q8_0_dot_block(rb, b * 34u, xb + b * 32u);
-    }
-    warp_reduce_store(sum, lane, P.p4 + row);
-}
+// Batch-aware dense GEMV kernels: one 256-thread workgroup computes 8 rows
+// (one warp per row). Params p0..p4 are rows, cols, weight word offset, x word
+// offset, y word offset; p5/p6 are the x/y per-token strides and p7 is the
+// batch size (1..=8, `1` with zero strides is the single-token decode path).
+// Each weight block is decoded once and applied to all tokens in the batch;
+// per-token accumulation keeps the single-token operation order.
 
 // ---- F32 dense weights ----
-@compute @workgroup_size(32)
+@compute @workgroup_size(256)
 fn gemv_f32(
     @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) lane: u32,
+    @builtin(local_invocation_index) lid: u32,
 ) {
     let rows = P.p0;
     let cols = P.p1;
-    let row = wg.x + wg.y * 65535u;
-    if (row >= rows) {
-        return;
+    let nbatch = max(1u, min(P.p7, 8u));
+    let r = lid >> 5u;
+    let lane = lid & 31u;
+    let row = (wg.x + wg.y * 65535u) * 8u + r;
+    var sums: array<f32, 8>;
+    for (var t: u32 = 0u; t < 8u; t = t + 1u) {
+        sums[t] = 0.0;
     }
-    let rb = P.p2 + row * cols;
-    let xb = P.p3;
-    var sum: f32 = 0.0;
-    for (var k: u32 = lane; k < cols; k = k + 32u) {
-        sum = sum + f1(rb + k) * f2(xb + k);
+    if (row < rows) {
+        let rb = P.p2 + row * cols;
+        for (var k: u32 = lane; k < cols; k = k + 32u) {
+            let w = f1(rb + k);
+            for (var t: u32 = 0u; t < nbatch; t = t + 1u) {
+                sums[t] = sums[t] + w * f2(P.p3 + t * P.p5 + k);
+            }
+        }
     }
-    warp_reduce_store(sum, lane, P.p4 + row);
+    for (var t: u32 = 0u; t < nbatch; t = t + 1u) {
+        red[lid] = sums[t];
+        workgroupBarrier();
+        for (var stride: u32 = 16u; stride > 0u; stride = stride >> 1u) {
+            if (lane < stride) {
+                let idx = r * 32u + lane;
+                red[idx] = red[idx] + red[idx + stride];
+            }
+            workgroupBarrier();
+        }
+        if (lane == 0u && row < rows) {
+            w2(P.p4 + t * P.p6 + row, red[r * 32u]);
+        }
+        workgroupBarrier();
+    }
+}
+
+// ---- Q8_0 (34-byte blocks: f16 scale + 32 signed i8) ----
+@compute @workgroup_size(256)
+fn gemv_q8_0(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let rows = P.p0;
+    let cols = P.p1;
+    let nbatch = max(1u, min(P.p7, 8u));
+    let r = lid >> 5u;
+    let lane = lid & 31u;
+    let row = (wg.x + wg.y * 65535u) * 8u + r;
+    var sums: array<f32, 8>;
+    for (var t: u32 = 0u; t < 8u; t = t + 1u) {
+        sums[t] = 0.0;
+    }
+    if (row < rows) {
+        let nblocks = cols >> 5u;
+        let rb = P.p2 + (row * nblocks * 34u) / 4u;
+        for (var b: u32 = lane; b < nblocks; b = b + 32u) {
+            let bo = b * 34u;
+            let d = f16_at1(rb, bo);
+            var words: array<u32, 8>;
+            for (var g: u32 = 0u; g < 8u; g = g + 1u) {
+                words[g] = u32_at1(rb, bo + 2u + g * 4u);
+            }
+            for (var t: u32 = 0u; t < nbatch; t = t + 1u) {
+                let xb = P.p3 + t * P.p5 + b * 32u;
+                var acc: f32 = 0.0;
+                for (var g: u32 = 0u; g < 8u; g = g + 1u) {
+                    let w = words[g];
+                    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+                        let q = signed_i8((w >> (k * 8u)) & 0xffu);
+                        acc = acc + f32(q) * f2(xb + g * 4u + k);
+                    }
+                }
+                sums[t] = sums[t] + acc * d;
+            }
+        }
+    }
+    for (var t: u32 = 0u; t < nbatch; t = t + 1u) {
+        red[lid] = sums[t];
+        workgroupBarrier();
+        for (var stride: u32 = 16u; stride > 0u; stride = stride >> 1u) {
+            if (lane < stride) {
+                let idx = r * 32u + lane;
+                red[idx] = red[idx] + red[idx + stride];
+            }
+            workgroupBarrier();
+        }
+        if (lane == 0u && row < rows) {
+            w2(P.p4 + t * P.p6 + row, red[r * 32u]);
+        }
+        workgroupBarrier();
+    }
 }
 
 // ---- Q5_K (176-byte super-block = 44 words) ----
@@ -239,25 +289,74 @@ fn q5k_dot8(rb: u32, b: u32, lane: u32, xb: u32) -> f32 {
     return sum;
 }
 
-@compute @workgroup_size(32)
+@compute @workgroup_size(256)
 fn gemv_q5k(
     @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) lane: u32,
+    @builtin(local_invocation_index) lid: u32,
 ) {
     let rows = P.p0;
     let cols = P.p1;
-    let row = wg.x + wg.y * 65535u;
-    if (row >= rows) {
-        return;
+    let nbatch = max(1u, min(P.p7, 8u));
+    let r = lid >> 5u;
+    let lane = lid & 31u;
+    let row = (wg.x + wg.y * 65535u) * 8u + r;
+    var sums: array<f32, 8>;
+    for (var t: u32 = 0u; t < 8u; t = t + 1u) {
+        sums[t] = 0.0;
     }
-    let chunks = cols >> 8u;
-    let rb = P.p2 + row * chunks * 44u;
-    let xb = P.p3;
-    var sum: f32 = 0.0;
-    for (var b: u32 = 0u; b < chunks; b = b + 1u) {
-        sum = sum + q5k_dot8(rb, b, lane, xb + b * 256u + lane * 8u);
+    if (row < rows) {
+        let chunks = cols >> 8u;
+        let rb = P.p2 + row * chunks * 44u;
+        let j = lane >> 2u;
+        let lpos = (lane & 3u) * 8u;
+        let shift = (j & 1u) * 4u;
+        let qh_off = 16u + lpos;
+        let qs_off = 48u + (j >> 1u) * 32u + lpos;
+        for (var b: u32 = 0u; b < chunks; b = b + 1u) {
+            let bb = rb + b * 44u;
+            let dm = unpack2x16float(B1[bb]);
+            let sc = scale_min_k4(bb, j);
+            let dsc = dm.x * sc.x;
+            let dmn = dm.y * sc.y;
+            let q0 = B1[bb + (qh_off >> 2u)];
+            let q1 = B1[bb + (qh_off >> 2u) + 1u];
+            let w0 = B1[bb + (qs_off >> 2u)];
+            let w1 = B1[bb + (qs_off >> 2u) + 1u];
+            var wv: array<f32, 8>;
+            for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+                let q_sel = select(q1, q0, k < 4u);
+                let w_sel = select(w1, w0, k < 4u);
+                let qbyte = (q_sel >> ((k & 3u) * 8u)) & 0xffu;
+                let wbyte = (w_sel >> ((k & 3u) * 8u)) & 0xffu;
+                let nib = (wbyte >> shift) & 0xfu;
+                let hi = (qbyte >> j) & 1u;
+                wv[k] = dsc * f32(nib | (hi << 4u)) - dmn;
+            }
+            for (var t: u32 = 0u; t < nbatch; t = t + 1u) {
+                let xb = P.p3 + t * P.p5 + b * 256u + lane * 8u;
+                var c: f32 = 0.0;
+                for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+                    c = c + wv[k] * f2(xb + k);
+                }
+                sums[t] = sums[t] + c;
+            }
+        }
     }
-    warp_reduce_store(sum, lane, P.p4 + row);
+    for (var t: u32 = 0u; t < nbatch; t = t + 1u) {
+        red[lid] = sums[t];
+        workgroupBarrier();
+        for (var stride: u32 = 16u; stride > 0u; stride = stride >> 1u) {
+            if (lane < stride) {
+                let idx = r * 32u + lane;
+                red[idx] = red[idx] + red[idx + stride];
+            }
+            workgroupBarrier();
+        }
+        if (lane == 0u && row < rows) {
+            w2(P.p4 + t * P.p6 + row, red[r * 32u]);
+        }
+        workgroupBarrier();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -729,7 +828,7 @@ fn compressor_pool_norm(@builtin(local_invocation_index) tid: u32) {
 }
 
 // Indexer score: one warp per compressed position t;
-// score[t] = sum_h relu(dot(q_h, k_t)) * w[h].
+// score[t] = sum_h relu(dot(q_h, k_t)) * (w[h] * scale).
 @compute @workgroup_size(256)
 fn indexer_scores(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -742,6 +841,7 @@ fn indexer_scores(
     let k_off = P.p4;
     let w_off = P.p5;
     let out_off = P.p6;
+    let w_scale = bitcast<f32>(P.p7);
     let warp = tid >> 5u;
     let lane = tid & 31u;
     let row = (wg.x + wg.y * 65535u) * 8u + warp;
@@ -754,7 +854,8 @@ fn indexer_scores(
             dot = dot + f2(qb + d) * f3(kb + d);
         }
         if (dot > 0.0) {
-            total = dot * f2(w_off + lane);
+            let ws = f2(w_off + lane) * w_scale;
+            total = dot * ws;
         }
     }
     red[tid] = total;
@@ -773,7 +874,7 @@ fn indexer_scores(
 
 // Sparse attention over window-ring and selected-compressed rows with sinks.
 // One workgroup of 128 threads per head.
-@compute @workgroup_size(128)
+@compute @workgroup_size(256)
 fn sparse_attn(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
@@ -794,16 +895,16 @@ fn sparse_attn(
     }
     let out_base = out_off + head * hd;
     if (n_refs == 0u) {
-        for (var d: u32 = tid; d < hd; d = d + 128u) {
+        for (var d: u32 = tid; d < hd; d = d + 256u) {
             w2(out_base + d, 0.0);
         }
         return;
     }
-    for (var d: u32 = tid; d < hd; d = d + 128u) {
+    for (var d: u32 = tid; d < hd; d = d + 256u) {
         sh_q[d] = f2(q_off + head * hd + d);
     }
     workgroupBarrier();
-    for (var idx: u32 = tid; idx < n_refs; idx = idx + 128u) {
+    for (var idx: u32 = tid; idx < n_refs; idx = idx + 256u) {
         let rref = B5[refs_off + idx];
         var addr: u32;
         if ((rref & 0x80000000u) != 0u) {
@@ -819,12 +920,12 @@ fn sparse_attn(
     }
     workgroupBarrier();
     var lmax: f32 = -3.4028234e38;
-    for (var idx: u32 = tid; idx < n_refs; idx = idx + 128u) {
+    for (var idx: u32 = tid; idx < n_refs; idx = idx + 256u) {
         lmax = max(lmax, sh_sc[idx]);
     }
     red[tid] = lmax;
     workgroupBarrier();
-    for (var stride: u32 = 64u; stride > 0u; stride = stride >> 1u) {
+    for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {
         if (tid < stride) {
             red[tid] = max(red[tid], red[tid + stride]);
         }
@@ -832,21 +933,21 @@ fn sparse_attn(
     }
     let mx = red[0];
     if ((mx - mx) != 0.0) {
-        for (var d: u32 = tid; d < hd; d = d + 128u) {
+        for (var d: u32 = tid; d < hd; d = d + 256u) {
             w2(out_base + d, 0.0);
         }
         return;
     }
     let sink_w = exp(f4(sinks_off + head) - mx);
     var lsum: f32 = 0.0;
-    for (var idx: u32 = tid; idx < n_refs; idx = idx + 128u) {
+    for (var idx: u32 = tid; idx < n_refs; idx = idx + 256u) {
         let e = exp(sh_sc[idx] - mx);
         sh_sc[idx] = e;
         lsum = lsum + e;
     }
     red[tid] = lsum;
     workgroupBarrier();
-    for (var stride: u32 = 64u; stride > 0u; stride = stride >> 1u) {
+    for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {
         if (tid < stride) {
             red[tid] = red[tid] + red[tid + stride];
         }
@@ -854,17 +955,17 @@ fn sparse_attn(
     }
     let denom = red[0] + sink_w;
     if ((denom - denom) != 0.0 || denom <= 0.0) {
-        for (var d: u32 = tid; d < hd; d = d + 128u) {
+        for (var d: u32 = tid; d < hd; d = d + 256u) {
             w2(out_base + d, 0.0);
         }
         return;
     }
     let inv = 1.0 / denom;
-    for (var idx: u32 = tid; idx < n_refs; idx = idx + 128u) {
+    for (var idx: u32 = tid; idx < n_refs; idx = idx + 256u) {
         sh_sc[idx] = sh_sc[idx] * inv;
     }
     workgroupBarrier();
-    for (var d: u32 = tid; d < hd; d = d + 128u) {
+    for (var d: u32 = tid; d < hd; d = d + 256u) {
         var acc: f32 = 0.0;
         for (var idx: u32 = 0u; idx < n_refs; idx = idx + 1u) {
             let w = sh_sc[idx];
@@ -936,6 +1037,86 @@ fn combine_moe(@builtin(global_invocation_id) gid: vec3<u32>) {
     w2(out_off + d, y);
 }
 
+// Fused MoE combine + FFN mHC post-update:
+// y = shared + sum_r w[r] * expert_tmp[r];
+// stack[s] = post[s] * y + sum_k comb[s][k] * stack_old[k].
+@compute @workgroup_size(256)
+fn combine_moe_post(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let d = gid.x;
+    let hidden = P.p0;
+    if (d >= hidden) {
+        return;
+    }
+    let topk = P.p1;
+    let tmp_off = P.p2;
+    let shared_off = P.p3;
+    let stack_off = P.p4;
+    let post_off = P.p5;
+    let comb_off = P.p6;
+    let hc = P.p7;
+    var y = f2(shared_off + d);
+    for (var r: u32 = 0u; r < topk; r = r + 1u) {
+        let w = moe_weight(r);
+        y = y + w * f7(tmp_off + r * hidden + d);
+    }
+    var old: array<f32, 4>;
+    for (var k: u32 = 0u; k < hc; k = k + 1u) {
+        old[k] = f2(stack_off + k * hidden + d);
+    }
+    for (var s: u32 = 0u; s < hc; s = s + 1u) {
+        var acc = f2(post_off + s) * y;
+        for (var k: u32 = 0u; k < hc; k = k + 1u) {
+            acc = acc + f2(comb_off + s * hc + k) * old[k];
+        }
+        w2(stack_off + s * hidden + d, acc);
+    }
+}
+
+// Batched prompt combine + FFN mHC post-update: one workgroup per output
+// chunk, grid.y selects the token in the chunk. Weights live in the batch
+// weights area (16 words per token) in the scratch buffer.
+@compute @workgroup_size(256)
+fn combine_moe_post_batch(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let hidden = P.p0;
+    let d = wg.x * 256u + tid;
+    let tok = wg.y;
+    if (d >= hidden) {
+        return;
+    }
+    let topk = P.p1;
+    let tmp_off = P.p2;
+    let shared_off = P.p3;
+    let stack_off = P.p4;
+    let post_off = P.p5;
+    let comb_off = P.p6;
+    let hc = P.p7;
+    let weights_off = P.p8;
+    let pair_base = tok * topk;
+    let tmp_base = tmp_off + pair_base * hidden;
+    var y = f2(shared_off + tok * hidden + d);
+    for (var r: u32 = 0u; r < topk; r = r + 1u) {
+        let w = f2(weights_off + tok * 16u + r);
+        y = y + w * f7(tmp_base + r * hidden + d);
+    }
+    let stack_tok = stack_off + tok * hc * hidden;
+    var old: array<f32, 4>;
+    for (var k: u32 = 0u; k < hc; k = k + 1u) {
+        old[k] = f2(stack_tok + k * hidden + d);
+    }
+    let post_tok = post_off + tok * hc;
+    let comb_tok = comb_off + tok * hc * hc;
+    for (var s: u32 = 0u; s < hc; s = s + 1u) {
+        var acc = f2(post_tok + s) * y;
+        for (var k: u32 = 0u; k < hc; k = k + 1u) {
+            acc = acc + f2(comb_tok + s * hc + k) * old[k];
+        }
+        w2(stack_tok + s * hidden + d, acc);
+    }
+}
+
 // F32 routed experts (synthetic fixtures): gate_up pairs then down.
 @compute @workgroup_size(32)
 fn experts_f32_gate_up(
@@ -951,13 +1132,15 @@ fn experts_f32_gate_up(
     let in_off = P.p6;
     let out_off = P.p7;
     let lim = bitcast<f32>(P.p8);
+    let route_off = P.p9;
     let row = wg.x;
     let rank = wg.y;
     var g: f32 = 0.0;
     var u: f32 = 0.0;
     if (row < rows && rank < topk) {
-        let gbase = gate_off + rank * slot_words + row * cols;
-        let ubase = up_off + rank * slot_words + row * cols;
+        let slot = B5[route_off + rank];
+        let gbase = gate_off + slot * slot_words + row * cols;
+        let ubase = up_off + slot * slot_words + row * cols;
         for (var k: u32 = lane; k < cols; k = k + 32u) {
             let x = f2(in_off + k);
             g = g + bitcast<f32>(B1[gbase + k]) * x;
@@ -993,11 +1176,13 @@ fn experts_f32_down(
     let down_off = P.p4;
     let in_off = P.p5;
     let out_off = P.p6;
+    let route_off = P.p7;
     let row = wg.x;
     let rank = wg.y;
     var sum: f32 = 0.0;
     if (row < rows && rank < topk) {
-        let base = down_off + rank * slot_words + row * cols;
+        let slot = B5[route_off + rank];
+        let base = down_off + slot * slot_words + row * cols;
         for (var k: u32 = lane; k < cols; k = k + 32u) {
             sum = sum + bitcast<f32>(B1[base + k]) * f7(in_off + rank * cols + k);
         }

@@ -1180,6 +1180,17 @@ fn real_deepseek_v41_gpu_greedy_and_speed() {
     assert_eq!(layout.configured_capacity, 64);
     assert!(layout.dense_weight_bytes > 6_000_000_000);
     assert!(layout.host_expert_cache_slots > 0);
+    assert!(layout.vram_expert_cache_slots > 0);
+    let mib = 1024 * 1024u64;
+    eprintln!(
+        "real deepseek_v41 gpu layout: vram_pool_slots={} vram_cache_slots={} pool_mib={} fixed_mib={} headroom_mib={} host_cache_slots={}",
+        layout.vram_expert_pool_slots,
+        layout.vram_expert_cache_slots,
+        layout.vram_expert_pool_bytes / mib,
+        layout.vram_fixed_bytes / mib,
+        layout.vram_headroom_bytes / mib,
+        layout.host_expert_cache_slots,
+    );
     assert_eq!(
         info.kv_cache_bytes,
         engine.kv_cache_bytes_at(64, KvCacheType::F16).unwrap()
