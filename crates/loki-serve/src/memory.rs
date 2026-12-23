@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 
 use crate::state::ServerConfig;
 
-/// Default engine context cap when `--ctx-size` is omitted.
+/// Context that every model gets at least when `--ctx-size` is omitted, if it was
+/// trained for that much. Longer ones only take spare memory.
 pub const DEFAULT_CONTEXT_CAP: usize = 8192;
 /// Refuse per-slot KV footprints above this share of physical RAM.
 pub const MEMORY_REJECT_PERCENT: u64 = 85;

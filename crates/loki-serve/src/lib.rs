@@ -338,7 +338,8 @@ pub async fn start_server(
 }
 
 /// Load a model synchronously (for one-shot CLI commands) with the default
-/// capacity rule (`min(context_length, 8192)` unless `context_size` is set).
+/// capacity rule: the context the model was trained for where its memory can grow,
+/// else what fits into spare memory, unless `context_size` is set.
 pub fn load_engine(
     path: PathBuf,
     context_size: Option<usize>,

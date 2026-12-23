@@ -645,7 +645,6 @@ fn forward_gpu(
             // The disk works while the attention runs.
             tier.prefetch_scan(layer, needed);
         }
-        let t = std::time::Instant::now();
         let predict = tier.filter(|tier| !long && tier.wants_prefetch());
         if let Some(cache) = &state.gpu {
             if cfg.is_dense_layer(layer) {
@@ -670,15 +669,12 @@ fn forward_gpu(
             }
             pass.feed_forward(layer, &attention, predict.is_some(), &mut experts)?;
         }
-        crate::host_experts::tic(5, t);
         if let Some(tier) = predict.filter(|_| !experts.predicted.is_empty()) {
             prefetch_routed(model, tier, layer + 1, &experts.predicted)?;
         }
         let routes = route_tokens(model, layer, &experts.router)?;
         if let Some(tier) = tier {
-            let t = std::time::Instant::now();
             if let Some(count) = pass.run_routed(tier, layer, &experts.x, &routes)? {
-                crate::host_experts::tic(4, t);
                 needed = count;
                 continue;
             }
@@ -691,13 +687,6 @@ fn forward_gpu(
         pass.logits(logits)?;
     }
     pass.finish()?;
-    if long {
-        eprintln!(
-            "TIC {tokens} tokens: [attend, wait, visit, project, experts, ffn] {:?} {:?}",
-            crate::host_experts::tics(),
-            tier.map(|t| t.stats())
-        );
-    }
     Ok(true)
 }
 

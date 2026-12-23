@@ -1232,7 +1232,7 @@ fn build_synthetic_gguf(s: &SyntheticSpec, quantized: bool) -> GgufFile {
 }
 
 #[test]
-fn quantized_kquants_match_f32_reference_and_cache_is_exact() {
+fn quantized_kquants_match_f32_reference_with_and_without_cache() {
     let f32_gguf = Arc::new(build_synthetic_gguf(&QUANT_SPEC, false));
     let q_gguf = Arc::new(build_synthetic_gguf(&QUANT_SPEC, true));
     let f32_cfg = MinimaxM3Config::from_gguf(&f32_gguf).unwrap();
@@ -1290,8 +1290,8 @@ fn quantized_kquants_match_f32_reference_and_cache_is_exact() {
         "quantized logits diverged too far: {max_diff} vs {max_abs_ref}"
     );
 
-    // Cached expert slices (mat_view_from_bytes over raw K-quants) must be
-    // bit-identical to the uncached mmap path.
+    // Experts in main memory give the same as those in the mapped file, up to the
+    // order in which their kernel for several tokens adds the products.
     let q_cached_model = Arc::new(MinimaxM3Model::new(Arc::clone(&q_gguf), q_cfg, 1).unwrap());
     assert!(q_cached_model.expert_cache_enabled());
     let mut r_q_cached = MinimaxM3Runner::new(q_cached_model, 64).unwrap();
@@ -1300,7 +1300,12 @@ fn quantized_kquants_match_f32_reference_and_cache_is_exact() {
         .prefill_batch(&ids[split..], split, true)
         .unwrap()
         .unwrap();
-    assert_eq!(l_q_cached, l_q, "expert cache must be bit-exact");
+    for (cached, mapped) in l_q_cached.iter().zip(&l_q) {
+        assert!(
+            (cached - mapped).abs() <= 1e-6 * max_abs_ref,
+            "{cached} from the cache instead of {mapped}"
+        );
+    }
     let stats = r_q_cached.expert_cache_stats();
     assert!(stats.hits + stats.misses > 0, "{stats:?}");
 }

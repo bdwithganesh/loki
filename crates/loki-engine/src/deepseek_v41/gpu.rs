@@ -40,6 +40,7 @@ use crate::gpu_awake::GpuKeepAwake;
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_memory::WeightBuffer;
+use crate::gpu_stream::OnDemand;
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertMatrix, ExpertView, HostExperts, RoutedExpert, VramExperts,
@@ -1581,7 +1582,7 @@ pub struct DeepSeekV41GpuShared {
     /// Bridges the CPU phases of host-tier passes.
     awake: Option<GpuKeepAwake>,
     /// For long prompts, if the kernels handle the shapes of the model.
-    long_chunk: Mutex<prefill::LongState>,
+    long_chunk: Mutex<OnDemand<prefill::LongChunk>>,
     reads_chunks: bool,
     summary: DeepSeekV41GpuSummary,
     uniform_arena: wgpu::Buffer,

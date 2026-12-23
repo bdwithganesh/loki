@@ -6475,6 +6475,9 @@ impl Engine {
         let opened_companion = opened.engram_companion.clone();
         let container = opened.format == loki_formats::ModelFormat::LegacyV3;
         let gguf = Arc::new(opened.gguf);
+        if let Some(reason) = loki_formats::draft_only(&gguf) {
+            return Err(EngineError::UnsupportedFeature(reason));
+        }
         let mut tokenizer = Tokenizer::from_gguf(&gguf)?;
         let qwen4exp = gguf.architecture() == Some(QWEN4EXP_ARCH);
         let muse_glimmer = !qwen4exp && gguf.architecture() == Some(MUSE_GLIMMER_ARCH);
@@ -15837,7 +15840,7 @@ mod moe_raw_audit_tests {
         o.device = Device::Gpu;
         o.host_expert_cache_mib = Some(crate::mimo2::MAX_HOST_EXPERT_CACHE_MIB + 1);
         reject(o, "host expert cache budget");
-        for bad in [0usize, 33] {
+        for bad in [0usize, MAX_MIMO2_PREFILL_CHUNK + 1] {
             let mut o = base.clone();
             o.device = Device::Gpu;
             o.mimo2_prefill_chunk = Some(bad);

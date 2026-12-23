@@ -28,7 +28,7 @@ use crate::gpu_awake::GpuKeepAwake;
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_memory::WeightBuffer;
-use crate::gpu_stream::ExpertStream;
+use crate::gpu_stream::{ExpertStream, OnDemand};
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertView, HostExperts, RoutedExpert, VramExperts,
@@ -1385,7 +1385,7 @@ enum GemvKind {
 }
 
 /// Smaller matrices do not fill the GPU with the workgroups of `gemm_q8_0.wgsl`.
-const GEMM_MIN_ROWS: u32 = 2048;
+const GEMM_MIN_ROWS: u32 = 256;
 
 /// Workgroup widths of the four-row Q8_0 kernel.
 const GEMV4_LANES: [u32; 3] = [32, 64, 128];
@@ -2020,11 +2020,15 @@ struct GpuExecState {
     /// Weighted CPU expert outputs, `[tokens, n_embd]`.
     cpu_out: Vec<f32>,
     eval_scratch: EvalScratch,
-    long: Option<LongChunk>,
+    long: OnDemand<LongChunk>,
 }
+
+/// Tokens per [`LongChunk`] worth a try when there is no memory for more.
+const FEWEST_LONG_TOKENS: usize = 128;
 
 /// Buffers for the prompt tokens of one pass over all layers.
 struct LongChunk {
+    tokens: usize,
     /// Residuals, `[tokens, n_embd]`.
     hidden: wgpu::Buffer,
     /// Runs the experts, on the CPU and the GPU at the same time.
@@ -2050,6 +2054,7 @@ impl LongChunk {
             mapped_at_creation: false,
         });
         Ok(Self {
+            tokens,
             hidden: resize.allocate("mimo2-long-hidden", hidden, Placement::Vram)?,
             stream,
             readback,
@@ -3920,7 +3925,7 @@ impl Mimo2GpuShared {
                 cpu_experts: Vec::new(),
                 cpu_out: Vec::new(),
                 eval_scratch: EvalScratch::default(),
-                long: None,
+                long: OnDemand::default(),
             }),
             awake,
             host,
@@ -4534,7 +4539,9 @@ impl Mimo2GpuRunner {
             });
         }
         if self.shared.batch.is_some() && tokens.len() > 1 {
-            let long = self.long_chunk_tokens();
+            let long = self
+                .long_chunk_tokens()
+                .and_then(|_| self.long_chunk_fits());
             let chunk_size = long.unwrap_or_else(|| self.batch_tokens());
             let mut offset = 0usize;
             let mut last_logits = None;
@@ -4978,6 +4985,18 @@ impl Mimo2GpuRunner {
         whole.then(|| host.prompt_chunk_tokens())
     }
 
+    /// Tokens per [`Self::execute_long_chunk`] that there is memory for.
+    fn long_chunk_fits(&self) -> Option<usize> {
+        let shared = &self.shared;
+        let host = shared.host.as_ref()?;
+        let mut exec = shared.exec.lock().unwrap_or_else(|p| p.into_inner());
+        let new = |tokens| LongChunk::new(shared, host, tokens);
+        let long = exec
+            .long
+            .get(FEWEST_LONG_TOKENS, host.prompt_chunk_tokens(), new)?;
+        Some(long.tokens)
+    }
+
     /// Keep a copy of the state at `pos` when the next prompt passes it, as
     /// [`Self::checkpoint`] does at the current position. Returns whether the
     /// runner is able to.
@@ -5007,9 +5026,8 @@ impl Mimo2GpuRunner {
             return Err(gpu_err("long prefill chunks need the host expert tier"));
         };
         let mut exec = shared.exec.lock().unwrap_or_else(|p| p.into_inner());
-        let mut long = match exec.long.take() {
-            Some(long) => long,
-            None => LongChunk::new(&shared, host, host.prompt_chunk_tokens())?,
+        let OnDemand::Ready(mut long) = std::mem::take(&mut exec.long) else {
+            return Err(gpu_err("no buffers for long prefill chunks"));
         };
         let _awake = shared.awake.as_ref().map(GpuKeepAwake::hold);
         host.begin_scan();
@@ -5103,7 +5121,7 @@ impl Mimo2GpuRunner {
                 // Sliding windows have lost what the chunk has overwritten.
                 checkpoints.forget_after(start_pos);
                 self.checkpoints = checkpoints;
-                exec.long = Some(long);
+                exec.long = OnDemand::Ready(long);
                 drop(exec);
                 self.pos = start_pos + tokens.len();
                 self.tokens.extend_from_slice(tokens);
@@ -5149,21 +5167,11 @@ impl Mimo2GpuRunner {
             }
             sums = moe;
             if moe {
-                let t = std::time::Instant::now();
                 let inputs = map_routed_inputs(&shared, &long.readback, layer, tokens.len())?;
-                crate::host_experts::tic(if layer % 6 == 5 || layer == 0 { 5 } else { 3 }, t);
-                let t = std::time::Instant::now();
                 let routes = inputs.routes(cfg.n_expert_used);
                 needed = long.stream.evaluate(host, layer, &inputs.x, &routes)?;
-                crate::host_experts::tic(4, t);
             }
         }
-        eprintln!(
-            "TIC {} tokens: [_, wait, visit, gpu, eval] {:?} {:?}",
-            tokens.len(),
-            crate::host_experts::tics(),
-            host.stats()
-        );
         let logits = if want_last_logits {
             // Only the last token matters now.
             let last = tokens.len() - 1;
@@ -5175,7 +5183,7 @@ impl Mimo2GpuRunner {
             None
         };
         long.stream.shrink();
-        exec.long = Some(long);
+        exec.long = OnDemand::Ready(long);
         self.checkpoints = checkpoints;
         self.pos = start_pos + tokens.len();
         self.tokens.extend_from_slice(tokens);
@@ -7749,7 +7757,7 @@ mod tests {
             err.to_string().contains("no raw-cached MoE experts"),
             "{err}"
         );
-        for bad in [0usize, 33] {
+        for bad in [0usize, MAX_MIMO2_PREFILL_CHUNK + 1] {
             let err = Mimo2GpuRunner::new_with_options(
                 Arc::clone(&gguf),
                 cfg.clone(),

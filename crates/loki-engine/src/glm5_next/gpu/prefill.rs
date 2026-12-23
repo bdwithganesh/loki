@@ -12,8 +12,12 @@ pub(super) const MIN_TOKENS: usize = 4;
 /// Tokens per batch on the GPU.
 const BATCH_TOKENS: usize = 128;
 
+/// Tokens per chunk worth a try when there is no memory for more.
+const FEWEST_TOKENS: usize = 128;
+
 /// Buffers for the prompt tokens of one pass over all layers.
 pub(super) struct LongChunk {
+    tokens: usize,
     /// Scratch arena of a batch.
     scratch: wgpu::Buffer,
     /// What the tokens keep between the batches, see [`Kept`].
@@ -71,6 +75,7 @@ impl LongChunk {
         let resize = Resize::begin(&shared.device, &shared.queue);
         let near = Placement::Vram;
         Ok(Self {
+            tokens,
             stream,
             scratch: resize.allocate("loki-glm5-batch-scratch", arena, near)?,
             kept: resize.allocate("loki-glm5-long-kept", kept * count, near)?,
@@ -118,22 +123,28 @@ impl Glm5NextGpuRunner {
     }
 
     /// Append `tokens` to the sequence. When the request is cancelled midway, the
-    /// position stays behind the end and there are no logits.
+    /// position stays behind the end and there are no logits. `None` if there is no
+    /// memory for the buffers.
     pub(super) fn prefill_long(
         &mut self,
         tokens: &[u32],
         want_logits: bool,
-    ) -> Result<Option<Vec<f32>>, EngineError> {
-        match self.run_chunks(tokens, want_logits)? {
+    ) -> Option<Result<Option<Vec<f32>>, EngineError>> {
+        let outcome = self.run_chunks(tokens, want_logits).transpose()?;
+        Some(outcome.and_then(|outcome| match outcome {
             Outcome::Done(logits) => Ok(logits),
             Outcome::Cancelled(start) => {
                 self.wind_back(start)?;
                 Ok(None)
             }
-        }
+        }))
     }
 
-    fn run_chunks(&mut self, tokens: &[u32], want_logits: bool) -> Result<Outcome, EngineError> {
+    fn run_chunks(
+        &mut self,
+        tokens: &[u32],
+        want_logits: bool,
+    ) -> Result<Option<Outcome>, EngineError> {
         let shared = Arc::clone(&self.shared);
         let vocab = shared.cfg.n_vocab;
         if let Some(&token) = tokens.iter().find(|&&token| token as usize >= vocab) {
@@ -152,16 +163,14 @@ impl Glm5NextGpuRunner {
             .long_chunk
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if long.is_none() {
-            *long = Some(LongChunk::new(&shared, host, most)?);
-        }
-        let Some(long) = long.as_mut() else {
-            return Ok(Outcome::Done(None));
+        let new = |tokens| LongChunk::new(&shared, host, tokens);
+        let Some(long) = long.get(FEWEST_TOKENS, most, new) else {
+            return Ok(None);
         };
         let _awake = shared.awake.as_ref().map(GpuKeepAwake::hold);
         let end = self.pos + tokens.len();
         let mut logits = None;
-        for chunk in tokens.chunks(most) {
+        for chunk in tokens.chunks(long.tokens) {
             let next = self.pos + chunk.len();
             let scopes = DeviceErrorScopes::new(&shared.device);
             let result = self.run_chunk(&shared, host, long, chunk, want_logits && next == end);
@@ -170,11 +179,11 @@ impl Glm5NextGpuRunner {
             scoped.map_err(|errors| scope_failure(errors, "GPU prefill"))?;
             match outcome {
                 Outcome::Done(last) => logits = last,
-                cancelled => return Ok(cancelled),
+                cancelled => return Ok(Some(cancelled)),
             }
         }
         long.stream.shrink();
-        Ok(Outcome::Done(logits))
+        Ok(Some(Outcome::Done(logits)))
     }
 
     fn run_chunk(
@@ -272,23 +281,6 @@ impl Glm5NextGpuRunner {
                 needed = long_experts(shared, host, long, layer, moe, count)?;
             }
         }
-        eprintln!(
-            "TIC {count} tokens: [_, wait, visit, gpu, eval] {:?} {:?}",
-            crate::host_experts::tics(),
-            host.stats()
-        );
-        {
-            let mut p = PROF.lock().unwrap();
-            let mut l: Vec<_> = p
-                .iter()
-                .map(|(k, v)| (v.0 - 50e-6 * v.1 as f64, v.1, *k))
-                .collect();
-            l.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (t, n, k) in l.iter().take(45) {
-                eprintln!("PROF {:8.1} ms {n:6} x {k:?}", t * 1e3);
-            }
-            p.clear();
-        }
         let last = Part {
             at: count - 1,
             len: 1,
@@ -339,13 +331,10 @@ fn long_experts(
     let cfg = &shared.cfg;
     let logits = field_words(shared, shared.scratch.router_logits) as usize;
     let bytes = (count * (logits + cfg.n_embd) * 4) as u64;
-    let t = std::time::Instant::now();
     let words = map_read_u32(&shared.device, &long.readback, bytes)?;
-    crate::host_experts::tic(if shared.cfg.is_mla(layer) { 5 } else { 3 }, t);
     let (logits_of, x) = bytemuck::cast_slice::<u32, f32>(&words).split_at(count * logits);
     let used = cfg.moe.used.max(1);
     let mut routes = Vec::with_capacity(count * used);
-    let t = std::time::Instant::now();
     for (token, logits) in logits_of.chunks_exact(logits).enumerate() {
         let (experts, weights) = moe_route(
             &logits[..cfg.moe.experts],
@@ -365,9 +354,7 @@ fn long_experts(
                 }),
         );
     }
-    let different = long.stream.evaluate(host, layer, x, &routes);
-    crate::host_experts::tic(4, t);
-    different
+    long.stream.evaluate(host, layer, x, &routes)
 }
 
 /// Copy the first `fields` of [`Kept`] out of the scratch arena after the batch.

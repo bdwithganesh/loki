@@ -9,8 +9,6 @@
 //
 // Rows are a multiple of 4, columns a multiple of 64, offsets and `out_step`, the
 // distance between the results of two tokens, of 4.
-//
-// `gemm_q8_source` puts other bindings in front of the kernel.
 
 struct GemvParams {
     rows: u32,

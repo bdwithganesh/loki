@@ -335,11 +335,13 @@ mod tests {
     fn budgets_follow_the_video_memory() {
         // The card of the defaults.
         assert_eq!(scaled(12_288, TUNED_MIB), 12_288);
-        assert_eq!(scaled(15_360, TUNED_MIB), 15_360);
+        assert_eq!(scaled(14_336, TUNED_MIB), 14_336);
         // Larger and smaller ones, and one that another program uses too.
         assert_eq!(scaled(12_288, TUNED_MIB + 8192), 12_288 + 8192);
-        assert_eq!(scaled(12_288, 11_264), 7952);
+        assert_eq!(scaled(12_288, 11_264), 8272);
         assert_eq!(scaled(12_288, 3584), 1792);
+        // More than there is.
+        assert_eq!(scaled(20_480, TUNED_MIB), TUNED_MIB);
         assert_eq!(scaled(15_360, 0), 1);
     }
 

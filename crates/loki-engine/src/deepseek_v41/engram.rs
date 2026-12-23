@@ -269,13 +269,25 @@ impl EngramTable {
                 self.rows
             )));
         }
-        let mut rows = vec![0u8; row_ids.len() * rb];
+        // Every row once: n-grams repeat within a text.
+        let mut places: HashMap<u32, usize> = HashMap::with_capacity(row_ids.len());
+        let mut ids: Vec<u32> = Vec::with_capacity(row_ids.len());
+        let place_of: Vec<usize> = row_ids
+            .iter()
+            .map(|&id| {
+                *places.entry(id as u32).or_insert_with(|| {
+                    ids.push(id as u32);
+                    ids.len() - 1
+                })
+            })
+            .collect();
+        let mut rows = vec![0u8; ids.len() * rb];
         let mut missing: Vec<(u32, &mut [u8])> = Vec::new();
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        for (&id, row) in row_ids.iter().zip(rows.chunks_exact_mut(rb)) {
-            match cache.get(id as u32) {
+        for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(rb)) {
+            match cache.get(id) {
                 Some(raw) => row.copy_from_slice(raw),
-                None => missing.push((id as u32, row)),
+                None => missing.push((id, row)),
             }
         }
         drop(cache);
@@ -299,9 +311,11 @@ impl EngramTable {
         drop(cache);
         drop(missing);
         out.par_chunks_exact_mut(hd)
-            .zip(rows.par_chunks_exact(rb))
+            .zip(&place_of)
             .with_min_len(64)
-            .try_for_each(|(out, row)| dequantize_row(self.ty, row, out))?;
+            .try_for_each(|(out, &place)| {
+                dequantize_row(self.ty, &rows[place * rb..][..rb], out)
+            })?;
         if hits > 0 {
             self.hits.fetch_add(hits, Ordering::Relaxed);
         }

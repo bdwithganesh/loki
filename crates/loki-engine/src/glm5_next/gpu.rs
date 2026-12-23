@@ -47,6 +47,7 @@ use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_gemm::{self, DenseParams};
 use crate::gpu_memory::WeightBuffer;
+use crate::gpu_stream::OnDemand;
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertView, HostExperts, RoutedExpert, VramExperts,
@@ -1470,10 +1471,6 @@ const GEMM_BINDINGS: &str = "
 @group(0) @binding(4) var<storage, read_write> TABLES: array<u32>;
 ";
 
-type ProfKey = (&'static str, (u32, u32, u32));
-pub(super) static PROF: Mutex<std::collections::BTreeMap<ProfKey, (f64, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
-
 struct DispatchRec {
     entry: &'static str,
     bg: Arc<wgpu::BindGroup>,
@@ -2559,41 +2556,7 @@ impl<'a> Batch<'a> {
                 self.shared
                     .queue
                     .write_buffer(&self.shared.uniform_arena, base, &self.uniform);
-                let slow = std::env::var("LOKI_PROF").is_ok() && self.len > 1;
-                if slow {
-                    let enc = std::mem::replace(
-                        &mut self.encoder,
-                        self.shared
-                            .device
-                            .create_command_encoder(&Default::default()),
-                    );
-                    self.shared.queue.submit(Some(enc.finish()));
-                    self.shared.device.poll(wgpu::Maintain::Wait);
-                    for rec in &self.records {
-                        let mut e = self
-                            .shared
-                            .device
-                            .create_command_encoder(&Default::default());
-                        {
-                            let mut pass = e.begin_compute_pass(&Default::default());
-                            pass.set_pipeline(&self.shared.pipes[rec.entry]);
-                            pass.set_bind_group(
-                                0,
-                                rec.bg.as_ref(),
-                                &[(base + rec.offset as u64) as u32],
-                            );
-                            pass.dispatch_workgroups(rec.grid.0, rec.grid.1, rec.grid.2);
-                        }
-                        let t = std::time::Instant::now();
-                        self.shared.queue.submit(Some(e.finish()));
-                        self.shared.device.poll(wgpu::Maintain::Wait);
-                        let mut prof = PROF.lock().unwrap();
-                        let e = prof.entry((rec.entry, rec.grid)).or_insert((0.0, 0));
-                        e.0 += t.elapsed().as_secs_f64();
-                        e.1 += 1;
-                    }
-                }
-                if !slow {
+                {
                     let mut pass = self
                         .encoder
                         .begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -3050,7 +3013,7 @@ pub struct Glm5NextGpuShared {
     scratch: ScratchOffsets,
     scratch_fields: Vec<ScratchField>,
     /// Buffers of [`prefill`], made for the first long prompt.
-    long_chunk: Mutex<Option<prefill::LongChunk>>,
+    long_chunk: Mutex<OnDemand<prefill::LongChunk>>,
     slot_bytes: usize,
     slot_words: u32,
     cache: Mutex<ExpertCache>,
@@ -3903,7 +3866,7 @@ impl Glm5NextGpuShared {
             state_words: est.state_words,
             scratch,
             scratch_fields,
-            long_chunk: Mutex::new(None),
+            long_chunk: Mutex::default(),
             slot_bytes,
             slot_words,
             cache: Mutex::new(cache),
@@ -4926,11 +4889,12 @@ impl Glm5NextGpuRunner {
             });
         }
         if tokens.len() >= prefill::MIN_TOKENS && self.long_chunk_tokens().is_some() {
-            let result = self.prefill_long(tokens, need_last_logits);
-            if result.is_err() {
-                self.reset();
+            if let Some(result) = self.prefill_long(tokens, need_last_logits) {
+                if result.is_err() {
+                    self.reset();
+                }
+                return result;
             }
-            return result;
         }
         for (i, &token) in tokens.iter().enumerate() {
             let want = need_last_logits && i + 1 == tokens.len();

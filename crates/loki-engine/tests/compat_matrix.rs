@@ -353,7 +353,7 @@ fn dedicated_option_validators_accept_defaults_and_reject_deferred_features() {
         (|o: &mut EngineOptions| o.moe_expert_format = MoeExpertFormat::F16)
             as fn(&mut EngineOptions),
         |o| o.mimo2_prefill_chunk = Some(0),
-        |o| o.mimo2_prefill_chunk = Some(33),
+        |o| o.mimo2_prefill_chunk = Some(loki_engine::mimo2::MAX_MIMO2_PREFILL_CHUNK + 1),
         |o| o.gpu_layers = GpuLayers::Fixed(49),
     ] {
         let mut o2 = o.clone();

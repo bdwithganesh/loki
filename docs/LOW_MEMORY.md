@@ -37,10 +37,10 @@ pure functions of an injectable `HostMemory` for tests.
 | Host-RAM routed-expert tiers (`mimo2`, `glm5-next`, `deepseek_v41`, `minimaxm31_sakura`) | available RAM minus one sixth of the installed RAM (at least 8 GiB); allocated as experts are loaded | `min(1 GiB, RAM / 8)` | **1024 MiB** | about 70 GiB when idle | 8192 MiB (512 MiB low-memory) |
 | DeepSeek-V4.1 Engram hot-row cache | `min(2048 MiB, RAM / 16)` | capped at 256 MiB (`RAM / 32`) | **256 MiB** | **2048 MiB** | 512 MiB (256 MiB low-memory) |
 | Load/convert materialization (`--max-materialize-mib`, SafeTensors/PyTorch gathers/deflated storage) | `min(16 GiB, RAM / 4)` | `min(1 GiB, RAM / 8)` | **1024 MiB** | **16,384 MiB** | 1 GiB (512 MiB low-memory) |
-| Default VRAM budget (`--vram-budget-mib` omitted) | per-backend default (12,288 MiB; `deepseek_v41` 14,336 MiB; `qwen4exp` and `muse-glimmer` 15,360 MiB) | capped at 8 GiB | **8192 MiB** | 12,288 – 15,360 MiB | per-backend default |
+| Default VRAM budget (`--vram-budget-mib` omitted) | what is free for the process, less a reserve: on a 16 GB card 12,288 MiB, `deepseek_v41` 14,336 MiB, `qwen4exp` and `muse-glimmer` 15,280 MiB; less on smaller or busier cards | capped at 8 GiB | **8192 MiB** | 12,288 – 15,280 MiB | the values for 16 GB |
 | Safe anonymous host-state guard (KV/recurrent state per slot × slots) | `min(total/3, 3/4 available)` | `min(total/4, 3/4 available)` | **3 GiB** | 32 GiB | no guard (try-reserve errors still apply) |
 | DeepSeek prefill chunk | 512 tokens | 128 tokens | **128** | 512 | 512 |
-| MiMo2 batched prefill chunk | 16 tokens | 4 tokens | **4** | 16 | 16 |
+| MiMo2 batched prefill chunk | 64 tokens | 4 tokens | **4** | 64 | 64 |
 
 Notes:
 

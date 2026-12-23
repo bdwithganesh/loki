@@ -314,7 +314,9 @@ place (no unused free list). Eager seeding at load is capped at the
 the hottest rows are spread uniformly over the 110 GB table and faulting
 millions of pages at load would take minutes; the rest of the budget fills
 lazily on lookups (FIFO eviction once full). `--no-engram` skips lookups
-entirely. The default context capacity is `min(context_length, 8192)`.
+entirely. The default context is the full `context_length` (1M tokens): memory for
+8192 positions is reserved, the rest is taken when a conversation needs it
+([LONG_CONTEXT.md](LONG_CONTEXT.md)).
 
 ## Engine and CLI integration
 

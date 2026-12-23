@@ -277,16 +277,6 @@ pub(super) fn vram_bytes(cfg: &DeepSeekV41Config, expert_bytes: u64) -> u64 {
         + ExpertStream::vram_bytes(cfg.n_embd, cfg.moe_inter, expert_bytes, tokens)
 }
 
-/// Made for the first long prompt.
-#[derive(Default)]
-pub(super) enum LongState {
-    #[default]
-    Unused,
-    Ready(Box<LongChunk>),
-    /// There is no memory for it.
-    Failed,
-}
-
 impl DenseKind {
     fn ty(self) -> GgmlType {
         match self {
@@ -350,18 +340,6 @@ pub(super) fn supported(shared: &DeepSeekV41GpuShared) -> bool {
 }
 
 impl LongChunk {
-    /// For as many tokens as there is memory for.
-    fn largest(shared: &DeepSeekV41GpuShared, host: &HostExperts) -> LongState {
-        let mut tokens = host.prompt_chunk_tokens();
-        while tokens >= FEWEST_TOKENS {
-            match Self::new(shared, host, tokens) {
-                Ok(long) => return LongState::Ready(Box::new(long)),
-                Err(_) => tokens /= 4,
-            }
-        }
-        LongState::Failed
-    }
-
     fn new(
         shared: &DeepSeekV41GpuShared,
         host: &HostExperts,
@@ -1187,12 +1165,9 @@ impl DeepSeekV41GpuRunner {
             .long_chunk
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if matches!(*long, LongState::Unused) {
-            *long = LongChunk::largest(&shared, host);
-        }
-        let LongState::Ready(long) = &mut *long else {
-            return None;
-        };
+        let most = host.prompt_chunk_tokens();
+        let new = |tokens| LongChunk::new(&shared, host, tokens);
+        let long = long.get(FEWEST_TOKENS, most, new)?;
         let _awake = shared.awake.as_ref().map(GpuKeepAwake::hold);
         let end = self.pos + tokens.len();
         for chunk in tokens.chunks(long.tokens) {
@@ -1618,7 +1593,7 @@ mod tests {
             }
             assert!(matches!(
                 *gpu.shared.long_chunk.lock().unwrap(),
-                LongState::Ready(_)
+                OnDemand::Ready(_)
             ));
             // The state serves single tokens as well.
             while pos < text.len() {

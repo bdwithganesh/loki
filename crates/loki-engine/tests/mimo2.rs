@@ -461,8 +461,8 @@ fn mimo2_gpu_batched_prefill_chunks_ring_cache_and_options() {
         }
     }
 
-    // The host tier evaluates routed experts on the CPU, so it matches GPU
-    // streaming up to rounding and does not depend on what is resident.
+    // The host tier shares the routed experts among CPU and GPU so that both are
+    // done early, which changes no more than the rounding.
     let mut no_host = Mimo2GpuRunner::new_with_options(
         Arc::clone(&gguf),
         cfg.clone(),
@@ -507,10 +507,8 @@ fn mimo2_gpu_batched_prefill_chunks_ring_cache_and_options() {
     assert!(st1.host_hits + st1.host_misses > 0, "{st1:?}");
     with_host.reset();
     let out_second = with_host.prefill_batch(&tokens, 0, true).unwrap().unwrap();
-    assert_eq!(
-        out_second.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        out_first.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-    );
+    let diff = max_abs_diff(&out_second, &out_first);
+    assert!(diff < 1e-6, "second pass diff {diff}");
     let st2 = with_host.expert_cache_stats();
     assert!(
         st2.host_hits > 0,
@@ -778,7 +776,7 @@ fn mimo2_gpu_prefill_chunk_edges_multiwave_and_fallbacks() {
     assert_eq!(st.uploaded_bytes, st.misses * st.slot_bytes, "{st:?}");
 
     // Invalid chunk sizes are rejected by both the runner and option validation.
-    for bad in [0usize, 33] {
+    for bad in [0usize, loki_engine::mimo2::MAX_MIMO2_PREFILL_CHUNK + 1] {
         assert!(Mimo2GpuRunner::new_with_options(
             Arc::clone(&gguf),
             cfg.clone(),
@@ -872,7 +870,10 @@ fn mimo2_gpu_budget_fallback_disables_batching_when_batch_scratch_does_not_fit()
     ) else {
         return;
     };
-    assert_eq!(probe.summary().prefill_chunk, 16);
+    assert_eq!(
+        probe.summary().prefill_chunk,
+        loki_engine::mimo2::DEFAULT_MIMO2_PREFILL_CHUNK
+    );
     drop(probe);
     let mut fallback: Option<Mimo2GpuRunner> = None;
     let mut saw_batched = false;
@@ -923,7 +924,10 @@ fn mimo2_gpu_budget_fallback_disables_batching_when_batch_scratch_does_not_fit()
         },
     );
     if let Ok(batched) = batched {
-        assert_eq!(batched.summary().prefill_chunk, 16);
+        assert_eq!(
+            batched.summary().prefill_chunk,
+            loki_engine::mimo2::DEFAULT_MIMO2_PREFILL_CHUNK
+        );
         saw_batched = true;
     }
     assert!(saw_batched, "larger budget should enable batched prefill");

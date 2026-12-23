@@ -169,6 +169,39 @@ struct Gpu {
     rates: Option<Rates>,
 }
 
+/// Buffers that only long prompts need, made for the first one.
+#[derive(Default)]
+pub(crate) enum OnDemand<T> {
+    #[default]
+    Unused,
+    Ready(Box<T>),
+    /// There is no memory for them.
+    Failed,
+}
+
+impl<T> OnDemand<T> {
+    /// The buffers: for `most` tokens or, if they do not fit into the memory, for
+    /// fewer, but for no fewer than `fewest`.
+    pub(crate) fn get(
+        &mut self,
+        fewest: usize,
+        most: usize,
+        new: impl Fn(usize) -> Result<T, EngineError>,
+    ) -> Option<&mut T> {
+        if matches!(self, Self::Unused) {
+            let sizes = std::iter::successors(Some(most), |tokens| Some(tokens / 4));
+            let made = sizes
+                .take_while(|&tokens| tokens >= fewest.max(1))
+                .find_map(|tokens| new(tokens).ok());
+            *self = made.map_or(Self::Failed, |made| Self::Ready(Box::new(made)));
+        }
+        match self {
+            Self::Ready(made) => Some(made),
+            _ => None,
+        }
+    }
+}
+
 /// Evaluates the experts of a layer for all tokens of a prompt chunk.
 pub(crate) struct ExpertStream {
     device: Arc<wgpu::Device>,
@@ -365,12 +398,6 @@ impl ExpertStream {
         self.queue.submit(Some(encoder.finish()));
         rates.learn((cpu_time, cpu_expected), (gpu_time, gpu_expected));
         gpu.rates = Some(rates);
-        if std::env::var("HIST").is_ok() {
-            eprintln!(
-                "layer {layer}: gpu {taken}/{} experts, {}/{} routes, {:.0} ms, expected {:.0?} (bus {:.1} GB/s, {:.2} T/s), cpu {:.0} ms ({:.0} G/s)",
-                works.len(), tokens[..taken].iter().sum::<usize>(), routes.len(), gpu_time * 1e3, gpu_expected.map(|s| s * 1e3), 1e-9 / rates.bus, 1e-12 / rates.gpu, cpu_time * 1e3, 1e-9 / rates.cpu
-            );
-        }
         Ok(works.len())
     }
 }
@@ -1135,6 +1162,28 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn buffers_shrink_until_they_fit() {
+        let room = |most: usize| {
+            move |tokens: usize| match tokens {
+                _ if tokens <= most => Ok(tokens),
+                _ => Err(stream_err("no memory")),
+            }
+        };
+        let get = |most: usize| OnDemand::default().get(128, 2048, room(most)).copied();
+        assert_eq!(get(4096), Some(2048));
+        assert_eq!(get(2047), Some(512));
+        assert_eq!(get(128), Some(128));
+        assert_eq!(get(127), None);
+        // Neither success nor failure is tried twice.
+        let mut made = OnDemand::default();
+        assert!(made.get(128, 2048, room(0)).is_none());
+        assert!(made.get(128, 2048, room(4096)).is_none());
+        let mut made = OnDemand::default();
+        assert_eq!(made.get(128, 2048, room(600)), Some(&mut 512));
+        assert_eq!(made.get(128, 2048, room(4096)), Some(&mut 512));
     }
 
     /// Speeds of the parts for experts of the size that large models have.

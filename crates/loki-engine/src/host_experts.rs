@@ -902,12 +902,10 @@ impl HostExperts {
                     if !ready.is_empty() {
                         break;
                     }
-                    let t = std::time::Instant::now();
                     dir = shared
                         .changed
                         .wait(dir)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    tic(1, t);
                 }
                 for &(index, slot) in &ready {
                     let buf = dir.slots[slot]
@@ -921,9 +919,7 @@ impl HostExperts {
                     }));
                 }
             }
-            let t = std::time::Instant::now();
             visit(&views)?;
-            tic(2, t);
             drop(views);
             let mut dir = shared.lock_dir();
             pinned.slots.retain(|entry| {
@@ -1024,7 +1020,6 @@ impl HostExperts {
         Ok(())
     }
 
-    /// TEMP
     /// `out[t] = sum over routes of t: weight * expert(x[t])`.
     ///
     /// `x` and `out` are `[tokens, n_embd]`; routes are combined in slice
@@ -1100,20 +1095,6 @@ impl HostExperts {
         let act_of = |route: usize| unsafe {
             std::slice::from_raw_parts(act_ptr.get().add(route * n_ff), n_ff)
         };
-        if std::env::var("HIST").is_ok() {
-            let mut sizes: Vec<usize> = (0..experts.len())
-                .map(|g| starts[g + 1] - starts[g])
-                .collect();
-            sizes.sort_unstable();
-            eprintln!(
-                "layer {layer}: {} experts, sizes {:?}",
-                sizes.len(),
-                sizes
-                    .iter()
-                    .step_by((sizes.len() / 16).max(1))
-                    .collect::<Vec<_>>()
-            );
-        }
         self.for_each_ready(layer, &experts, |ready| {
             let failed: Mutex<Option<EngineError>> = Mutex::new(None);
             let record = |error: EngineError| {
@@ -1122,7 +1103,6 @@ impl HostExperts {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get_or_insert(error);
             };
-            let t = std::time::Instant::now();
             let routed = |index: usize| members(ready[index].0).len();
             let pieces = split_rows(ready.len(), n_ff, 2 * n_embd, routed);
             parallel_chunks(pieces.len(), 1, |piece| {
@@ -1180,8 +1160,6 @@ impl HostExperts {
                     }
                 }
             });
-            tic(6, t);
-            let t = std::time::Instant::now();
             let shared_routes: Vec<usize> = ready
                 .iter()
                 .filter(|(group, _)| shares(*group))
@@ -1192,8 +1170,6 @@ impl HostExperts {
                 // SAFETY: every task writes its own vector.
                 unsafe { acts.set(route, act_of(route)) }
             });
-            tic(0, t);
-            let t = std::time::Instant::now();
             let pieces = split_rows(ready.len(), n_embd, n_ff, routed);
             parallel_chunks(pieces.len(), 1, |piece| {
                 let (index, rows) = pieces[piece].clone();
@@ -1239,7 +1215,6 @@ impl HostExperts {
                     }
                 }
             });
-            tic(7, t);
             match failed
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1309,20 +1284,6 @@ fn with_batch_scratch<R>(
         static SCRATCH: RefCell<(BatchScratch, Vec<[f32; BATCH_ROWS]>)> = RefCell::default();
     }
     SCRATCH.with_borrow_mut(|(scratch, values)| run(scratch, values))
-}
-
-pub(crate) static TICS: [std::sync::atomic::AtomicU64; 8] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-pub(crate) fn tic(i: usize, t: std::time::Instant) {
-    TICS[i].fetch_add(
-        t.elapsed().as_micros() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-}
-pub(crate) fn tics() -> Vec<u64> {
-    TICS.iter()
-        .map(|t| t.swap(0, std::sync::atomic::Ordering::Relaxed) / 1000)
-        .collect()
 }
 
 impl Drop for HostExperts {

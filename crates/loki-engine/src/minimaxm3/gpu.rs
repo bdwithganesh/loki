@@ -23,7 +23,7 @@ use crate::gpu::{
 use crate::gpu_awake::{Awake, GpuKeepAwake};
 use crate::gpu_gemm::{self, DenseParams};
 use crate::gpu_memory::WeightBuffer;
-use crate::gpu_stream::ExpertStream;
+use crate::gpu_stream::{ExpertStream, OnDemand};
 use crate::host_experts::{HostExperts, RoutedExpert, MAX_PROMPT_CHUNK};
 use crate::minimaxm3::config::MinimaxM3Config;
 use crate::minimaxm3::runner::{Projections, PREFILL_CHUNK};
@@ -247,16 +247,7 @@ pub(crate) struct DenseGpu {
     /// Plan of the last pass; the lock is held while a pass runs.
     plan: Mutex<Option<Plan>>,
     /// Runs the routed experts of long chunks; made for the first one.
-    stream: Mutex<Stream>,
-}
-
-#[derive(Default)]
-enum Stream {
-    #[default]
-    Unused,
-    Ready(Box<ExpertStream>),
-    /// There is no room for it.
-    Failed,
+    stream: Mutex<OnDemand<ExpertStream>>,
 }
 
 /// Pipelines of `minimaxm3_ops.wgsl`; they come first in `DenseGpu::pipelines`.
@@ -746,7 +737,7 @@ impl DenseGpu {
             weight_bytes,
             chunk,
             plan: Mutex::new(None),
-            stream: Mutex::new(Stream::Unused),
+            stream: Mutex::default(),
         })
     }
 
@@ -794,10 +785,8 @@ impl DenseGpu {
         }
         let stream = host.filter(|_| tokens > STREAM_MIN_TOKENS).map(|host| {
             let mut stream = self.stream.lock().unwrap_or_else(|p| p.into_inner());
-            if matches!(*stream, Stream::Unused) {
-                let made = ExpertStream::new(&self.device, &self.queue, host, self.chunk);
-                *stream = made.map_or(Stream::Failed, |made| Stream::Ready(Box::new(made)));
-            }
+            let new = |tokens| ExpertStream::new(&self.device, &self.queue, host, tokens);
+            stream.get(self.chunk, self.chunk, new);
             stream
         });
         let pass = DensePass {
@@ -1024,7 +1013,7 @@ pub(crate) struct DensePass<'a> {
     gpu: &'a DenseGpu,
     scope: ErrorScope<'a>,
     plan: MutexGuard<'a, Option<Plan>>,
-    stream: Option<MutexGuard<'a, Stream>>,
+    stream: Option<MutexGuard<'a, OnDemand<ExpertStream>>>,
     _awake: Option<Awake<'a>>,
 }
 
@@ -1046,7 +1035,7 @@ impl DensePass<'_> {
 
     fn stream(&self) -> Option<&ExpertStream> {
         match &**self.stream.as_ref()? {
-            Stream::Ready(stream) => Some(stream),
+            OnDemand::Ready(stream) => Some(stream),
             _ => None,
         }
     }
@@ -1234,7 +1223,7 @@ impl DensePass<'_> {
         x: &[f32],
         routes: &[RoutedExpert],
     ) -> Result<Option<usize>, EngineError> {
-        let Some(Stream::Ready(stream)) = self.stream.as_deref_mut() else {
+        let Some(OnDemand::Ready(stream)) = self.stream.as_deref_mut() else {
             return Ok(None);
         };
         let experts = stream.evaluate(host, layer, x, routes)?;
@@ -1268,7 +1257,7 @@ impl DensePass<'_> {
 
     /// End the pass and report errors of its commands.
     pub(crate) fn finish(mut self) -> Result<(), EngineError> {
-        if let Some(Stream::Ready(stream)) = self.stream.as_deref_mut() {
+        if let Some(OnDemand::Ready(stream)) = self.stream.as_deref_mut() {
             stream.shrink();
         }
         self.scope.finish()

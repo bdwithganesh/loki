@@ -36,7 +36,7 @@ command and HTTP endpoint in Loki. It mirrors the code-level validators (`loki i
 
 | Architecture | `inspect [--json]` | `info` (CPU validation) | `tokenize` | `run` (`--messages` / `--prompt`) | `bench` | `serve` (`/health`, `/props`, `/v1/models`, `/apply-template`, chat/completions) | `convert` / `quantize` |
 |---|---|---|---|---|---|---|---|
-| `llama`, `mistral`, `qwen2`, `qwen3` | Yes | Yes (reports default `min(ctx, 8192)` capacity + KV bytes) | Yes | Yes (CPU + GPU/hybrid when available) | Yes (CPU/GPU, JSON) | Yes | `convert` yes; `quantize` yes |
+| `llama`, `mistral`, `qwen2`, `qwen3` | Yes | Yes (reports the default context and its KV bytes) | Yes | Yes (CPU + GPU/hybrid when available) | Yes (CPU/GPU, JSON) | Yes | `convert` yes; `quantize` yes |
 | `qwen3moe`, `mixtral` | Yes | Yes | Yes | Yes | Yes | Yes | `convert` yes; `quantize` yes |
 | `qwen4exp` | Yes | Yes (CPU validation; GPU-only flags ignored by `info`) | Yes | Yes (CPU/hybrid; partial layer offload rejected) | Yes | Yes (summaries attached under `qwen4exp` / `qwen4exp.gpu`) | `.ninfer` convert; `quantize` on GGUF |
 | `mimo2` | Yes | Yes (CPU validation) | Yes | Yes (CPU/GPU/hybrid; `mimo2_prefill_chunk` only on GPU) | Yes | Yes (`mimo2` + `mimo2_gpu`) | No convert; `quantize` on GGUF |

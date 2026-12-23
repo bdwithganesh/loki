@@ -149,6 +149,15 @@ const GGUF_SUPPORTED_ARCHS: &[&str] = &[
     "muse-glimmer",
 ];
 
+/// Why `gguf` is no model on its own, if it only holds the layers that a model uses
+/// for guessing the next tokens. Their metadata is that of the whole model.
+pub fn draft_only(gguf: &GgufFile) -> Option<String> {
+    let has = |prefix: &str| gguf.tensors().iter().any(|t| t.name.starts_with(prefix));
+    (has("blk.") && !has("blk.0.")).then(|| {
+        "this file holds only the draft layers of a model (MTP), which do not run on their own; load the file with the whole model".to_string()
+    })
+}
+
 fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
     let gguf = GgufFile::open(path)?;
     let architecture = gguf.architecture().map(str::to_string);
@@ -232,6 +241,10 @@ fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
             });
         }
         Some(_) => {}
+    }
+    if let Some(reason) = draft_only(&gguf) {
+        loadable = false;
+        hint.get_or_insert(reason);
     }
     if architecture.as_deref() != Some("clip") && gguf.get("tokenizer.ggml.tokens").is_none() {
         loadable = false;
@@ -949,4 +962,27 @@ fn inspect_known_nonloadable(path: &Path) -> Result<Option<ModelReport>, FormatE
         )],
         vision: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loki_gguf::{GgmlType, GgufBuilder, Value};
+
+    #[test]
+    fn a_file_with_only_draft_layers_is_no_model() {
+        let with_layer = |layer: usize| {
+            let mut builder = GgufBuilder::new();
+            builder.add_metadata("general.architecture", Value::String("llama".into()));
+            builder.add_f32_tensor(
+                format!("blk.{layer}.attn_norm.weight"),
+                &[1],
+                GgmlType::F32,
+                &[1.0],
+            );
+            GgufFile::from_bytes(builder.build().unwrap()).unwrap()
+        };
+        assert!(draft_only(&with_layer(40)).is_some());
+        assert!(draft_only(&with_layer(0)).is_none());
+    }
 }

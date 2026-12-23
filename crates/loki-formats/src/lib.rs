@@ -46,7 +46,7 @@ use loki_gguf::GgufFile;
 pub use convert::{convert_to_gguf, ConvertFallback, ConvertOptions, ConvertQuant, ConvertReport};
 pub use detect::{detect_format, Detection, ModelFormat};
 pub use error::FormatError;
-pub use inspect::{inspect, inspect_model, ModelReport, ModelSummary, ShardInfo};
+pub use inspect::{draft_only, inspect, inspect_model, ModelReport, ModelSummary, ShardInfo};
 pub use legacy_v3::LegacyV3File;
 pub use safetensors::{SafeDType, SafeTensorsFile, SafeTensorsModel};
 pub use torch_bin::{TorchBinModel, TorchBinTensor, TorchShardFile};

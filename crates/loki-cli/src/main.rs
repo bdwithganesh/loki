@@ -1,7 +1,5 @@
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -14,6 +12,9 @@ use loki::engine::{
 use loki::gguf::{quantize_gguf, GgmlType, QuantRecipe, QuantTarget, QuantizeOptions};
 use loki::registry;
 use loki::serve::{self, ServerConfig};
+
+mod doctor;
+mod download;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -61,7 +62,7 @@ struct Cli {
         default_value = "f16"
     )]
     kv_type: CliKvType,
-    /// VRAM budget in MiB used by the automatic GPU layer planner (default 12288; qwen4exp and muse-glimmer: 15360 on 16 GB cards; the low-memory profile caps the default at 8192; override for your GPU/VRAM budget).
+    /// VRAM in MiB that a model may use. The default follows the video memory that is free for this process (12 to 15 GiB of a 16 GB card, depending on the model); the low-memory profile caps it at 8192.
     #[arg(
         long = "vram-budget-mib",
         global = true,
@@ -714,8 +715,10 @@ enum Commands {
     Devices(DevicesArgs),
     /// Start the OpenAI/Anthropic/llama.cpp-compatible HTTP server.
     Serve(ServeArgs),
-    /// Download a catalog model or an arbitrary GGUF from Hugging Face.
-    Download(DownloadArgs),
+    /// Download a model from Hugging Face: `loki download owner/name:Q4_K_M`.
+    Download(download::DownloadArgs),
+    /// Show what this computer has to offer and which of your models run on it.
+    Doctor(doctor::DoctorArgs),
     /// List the built-in model catalog.
     Models(ModelsArgs),
     /// Print model metadata as JSON after loading/validating the model.
@@ -826,7 +829,9 @@ struct RunArgs {
     /// Override the embedded chat template with a Jinja file.
     #[arg(long = "chat-template", alias = "template")]
     chat_template: Option<PathBuf>,
-    /// KV-cache capacity in tokens (default: min(model ctx, 8192)).
+    /// Longest context in tokens. Default: all that the model was trained for (up to
+    /// 1M) where the memory for it can grow with the conversation, else as much as
+    /// fits into spare memory, at least 8192. See docs/LONG_CONTEXT.md.
     #[arg(long = "ctx-size", alias = "max-context")]
     ctx_size: Option<usize>,
     /// Disable thinking mode for chat templates that support it.
@@ -854,7 +859,9 @@ struct ServeArgs {
     host: String,
     #[arg(long, default_value_t = 8080)]
     port: u16,
-    /// KV-cache capacity in tokens (default: min(model ctx, 8192)).
+    /// Longest context in tokens. Default: all that the model was trained for (up to
+    /// 1M) where the memory for it can grow with the conversation, else as much as
+    /// fits into spare memory, at least 8192. See docs/LONG_CONTEXT.md.
     #[arg(long = "ctx-size", alias = "max-context")]
     ctx_size: Option<usize>,
     /// Require this API key (Authorization: Bearer / x-api-key).
@@ -884,27 +891,6 @@ struct ServeArgs {
     /// Host names that browsers may use to reach the server without an API key, separated by commas. Addresses and local names always work; `*` allows any.
     #[arg(long, value_name = "NAMES", value_delimiter = ',')]
     allowed_hosts: Vec<String>,
-}
-
-#[derive(Args, Debug)]
-struct DownloadArgs {
-    /// Catalog model id (see `loki models`).
-    id: Option<String>,
-    /// Hugging Face repository (owner/name) for a custom model.
-    #[arg(long)]
-    repo: Option<String>,
-    /// File name inside the repository for a custom model.
-    #[arg(long)]
-    file: Option<String>,
-    /// Git revision/branch for custom downloads.
-    #[arg(long)]
-    revision: Option<String>,
-    /// Re-download even if the destination exists.
-    #[arg(long)]
-    force: bool,
-    /// Explicit destination file path (only with --repo/--file).
-    #[arg(long)]
-    output: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -1158,8 +1144,14 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     if in_dir.is_file() || in_dir.is_dir() {
         return Ok(in_dir);
     }
+    if let Some(spec) = registry::hub::RepoSpec::parse(arg) {
+        if let Some(path) = registry::hub::find_local(&spec, models_dir) {
+            return Ok(path);
+        }
+        bail!("{spec} is not downloaded yet; run `loki download {spec}`");
+    }
     bail!(
-        "model '{arg}' not found: not an existing model file or Hugging Face model directory, and not a known catalog id (run `loki models`)"
+        "model '{arg}' not found: it is neither a file or folder, nor a repository like owner/name, nor an id from `loki models`"
     )
 }
 
@@ -1462,82 +1454,6 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         open_browser: args.open,
     };
     serve::serve(config).await
-}
-
-async fn cmd_download(args: DownloadArgs, models_dir: &Path) -> Result<()> {
-    let last = Arc::new(AtomicU64::new(u64::MAX));
-    let last2 = Arc::clone(&last);
-    let progress: registry::ProgressCallback = Arc::new(move |p: registry::DownloadProgress| {
-        let percent = p.fraction().map(|f| (f * 100.0) as u64);
-        if let Some(pc) = percent {
-            if last2.swap(pc, Ordering::Relaxed) == pc {
-                return;
-            }
-        }
-        let mut stderr = io::stderr();
-        match (p.fraction(), p.total) {
-            (Some(f), Some(total)) => {
-                let _ = write!(
-                    stderr,
-                    "\rDownloading {:5.1}%  ({} / {})   ",
-                    f * 100.0,
-                    registry::format_bytes(p.downloaded),
-                    registry::format_bytes(total)
-                );
-            }
-            _ => {
-                let _ = write!(
-                    stderr,
-                    "\rDownloading {}   ",
-                    registry::format_bytes(p.downloaded)
-                );
-            }
-        }
-        let _ = stderr.flush();
-    });
-
-    let path = if args.repo.is_some() || args.file.is_some() {
-        let repo = args
-            .repo
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("--repo is required with --file"))?;
-        let file = args
-            .file
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("--file is required with --repo"))?;
-        if let Some(output) = &args.output {
-            let url = registry::hf_resolve_url(repo, file, args.revision.as_deref());
-            registry::download_file(
-                &url,
-                output,
-                args.force,
-                &registry::Expected::default(),
-                Some(progress),
-            )
-            .await?
-        } else {
-            registry::download_from_repo(
-                repo,
-                file,
-                args.revision.as_deref(),
-                models_dir,
-                args.force,
-                Some(progress),
-            )
-            .await?
-        }
-    } else {
-        let id = args
-            .id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("provide a catalog model id, or --repo and --file"))?;
-        let entry = registry::find(id)
-            .ok_or_else(|| anyhow::anyhow!("unknown catalog model '{id}' (run `loki models`)"))?;
-        registry::download_model(entry, models_dir, args.force, Some(progress)).await?
-    };
-    eprintln!();
-    println!("{}", path.display());
-    Ok(())
 }
 
 fn cmd_models(args: ModelsArgs, models_dir: &Path) -> Result<()> {
@@ -2172,15 +2088,25 @@ async fn main() -> Result<()> {
         Ok(rt)
     };
     match cli.command {
-        Commands::Run(args) => cmd_run(args, &models_dir, resolve(&rt)?),
-        Commands::Serve(args) => cmd_serve(args, &models_dir, resolve(&rt)?).await,
-        Commands::Download(args) => cmd_download(args, &models_dir).await,
+        Commands::Run(args) => {
+            download::ensure(&args.model, &models_dir).await?;
+            cmd_run(args, &models_dir, resolve(&rt)?)
+        }
+        Commands::Serve(args) => {
+            download::ensure(&args.model, &models_dir).await?;
+            cmd_serve(args, &models_dir, resolve(&rt)?).await
+        }
+        Commands::Download(args) => download::run(args, &models_dir).await,
+        Commands::Doctor(args) => doctor::run(args, &models_dir),
         Commands::Models(args) => cmd_models(args, &models_dir),
         Commands::Devices(args) => cmd_devices(args),
         Commands::Info(args) => cmd_info(args, &models_dir, rt),
         Commands::Inspect(args) => cmd_inspect(args, &models_dir),
         Commands::Tokenize(args) => cmd_tokenize(args, &models_dir, rt),
-        Commands::Chat(args) => cmd_chat(args, &models_dir, resolve(&rt)?),
+        Commands::Chat(args) => {
+            download::ensure(&args.model, &models_dir).await?;
+            cmd_chat(args, &models_dir, resolve(&rt)?)
+        }
         Commands::Bench(args) => cmd_bench(args, &models_dir, resolve(&rt)?),
         Commands::Quantize(args) => cmd_quantize(args, &models_dir),
         Commands::Convert(args) => cmd_convert(args, &models_dir, rt),
@@ -2515,7 +2441,7 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["loki", "--mimo2-prefill-chunk", "32", "run", "m"]).unwrap();
         assert_eq!(cli.mimo2_prefill_chunk, Some(32));
-        for bad in ["0", "33", "lots", "-1"] {
+        for bad in ["0", "129", "lots", "-1"] {
             assert!(
                 Cli::try_parse_from(["loki", "--mimo2-prefill-chunk", bad, "run", "m"]).is_err(),
                 "mimo2 prefill chunk value '{bad}' should be rejected"
