@@ -89,11 +89,11 @@ with RAM up to the hard caps (16 GiB normal / 2 GiB low-memory auto).
 Dedicated backends (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`,
 `muse-glimmer`, `deepseek_v41`) keep their own options and reject the new
 fullstack offload flags with a clear error (glm5-next additionally accepts
-`--moe-host-cache-mib` as its GPU host-RAM expert-cache alias). Dedicated GPU
-layout backends (`muse-glimmer`, `deepseek_v41`, `glm5-next`) report
-`ModelInfo.offload = None` rather than synthesizing a misleading generic
-advisory plan; the remaining dedicated backends record the advisory
-geometry/roofline plan.
+`--moe-host-cache-mib` as its GPU host-RAM expert-cache alias). All dedicated
+backends report `ModelInfo.offload = None` rather than synthesizing a
+misleading generic advisory plan; their actual layout lives in
+`qwen4exp.gpu`, `mimo2_gpu`, `muse_glimmer.gpu`, `glm5_next.gpu` and
+`deepseek_v41_gpu` (or the CPU summary fields).
 
 ## 3. Flags and budgets
 

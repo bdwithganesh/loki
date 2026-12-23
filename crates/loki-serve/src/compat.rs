@@ -66,6 +66,9 @@ fn model_object(state: &AppState) -> Option<Value> {
         "quantization": info.quantization,
         "backend": info.backend,
         "architecture_name": info.architecture,
+        "format": info.format,
+        "kv_type": info.kv_type,
+        "warnings": info.warnings,
         "n_layer": info.n_layer,
         "n_head": info.n_head,
         "n_head_kv": info.n_head_kv,
@@ -146,6 +149,7 @@ pub async fn props(State(state): State<AppState>) -> Response {
         "modalities": {"vision": state.model_info().map(|i| i.vision.is_some()).unwrap_or(false), "audio": false},
         "build_info": SERVER_VERSION,
         "backend": state.model_info().map(|i| i.backend).unwrap_or_else(|| "loading".to_string()),
+        "architecture": state.model_info().map(|i| i.architecture).unwrap_or_else(|| "loading".to_string()),
         "kv_type": state
             .model_info()
             .map(|i| i.kv_type)
@@ -196,7 +200,7 @@ pub async fn props(State(state): State<AppState>) -> Response {
     Json(body).into_response()
 }
 
-/// Attach architecture-specific summaries and the advisory offload plan to a
+/// Attach architecture-specific summaries and the optional offload plan to a
 /// `/props` JSON body (shared by the endpoint and its unit tests).
 pub(crate) fn attach_architecture_sections(
     body: &mut serde_json::Value,

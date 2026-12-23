@@ -84,7 +84,9 @@ minimal Win32 kernel32 bindings.
 
 Unsupported architectures inspect cleanly with `loadable: false` and a hint, and split shard sets
 can be merged into one GGUF with `loki convert`. Full per-model validation, parity records, and
-measured runs are in each model's document under [`docs/`](docs/).
+measured runs are in each model's document under [`docs/`](docs/); the complete architecture ×
+backend × format × command capability registry and deferred-option matrix is in
+[`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 
 ## Detailed Engine, Model & Format Notes
 
@@ -689,6 +691,7 @@ flowchart LR
 | Document | What's inside |
 |---|---|
 | [`docs/REFERENCE.md`](docs/REFERENCE.md) | Detailed feature, CLI, server API, and verification reference |
+| [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) | Engine compatibility registry: architecture × backend × format × CLI/HTTP command matrix, deferred-option acceptance/rejection per adapter, `ModelInfo`/`/props` consistency, and compatibility-gate tests |
 | [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md) | Multi-format support matrix, split GGUF shard discovery/validation/inspect/merge, SafeTensors/PyTorch `.bin`/HF and legacy v3 `.ninfer` direct loading, virtual GGUF view, config/tensor/tokenizer mapping, `loki convert`, legacy GGML/ONNX inspect, limits, dependency/license notes |
 | [`docs/PORTING.md`](docs/PORTING.md) | Architecture mapping, supported features/limits, full verification history |
 | [`docs/MOE_GPU.md`](docs/MOE_GPU.md) | GPU MoE routing, raw expert cache, complete + layer-pinned partial fast paths, benchmarks, limits |
@@ -728,6 +731,9 @@ LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # v
 cargo build --release -p loki-cli
 ```
 
+The compatibility gate (`crates/loki-engine/tests/compat_matrix.rs`, `crates/loki-cli/tests/compat_matrix.rs`,
+`crates/loki-serve/tests/compat_matrix.rs`) verifies every adapter's inspect/option-validation/CLI/HTTP consistency
+using tiny synthetic fixtures (see [docs/COMPATIBILITY.md](COMPATIBILITY.md)).
 GPU tests run on the real adapter when available and print skip messages when none is present.
 `LOKI_SIMD=avx512|avx2|scalar` can override the CPU backend for testing/benchmarking.
 

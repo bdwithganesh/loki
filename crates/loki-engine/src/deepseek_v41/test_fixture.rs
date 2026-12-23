@@ -1,5 +1,6 @@
 //! Shared synthetic DeepSeek-V4.1 GGUF fixture used by the integration tests
 //! and the in-crate forward regression tests. All tensors are tiny F32 blocks.
+#![allow(dead_code)]
 
 use loki_gguf::{tensor_byte_len, GgmlType, GgufBuilder, GgufFile, Value};
 
@@ -838,6 +839,10 @@ fn add_quant(b: &mut GgufBuilder, name: &str, dims: &[u64], seed: u64, ty: GgmlT
 }
 
 pub fn gpu_quant_gguf_bytes() -> Vec<u8> {
+    gpu_quant_gguf_bytes_with_metadata(&[])
+}
+
+pub fn gpu_quant_gguf_bytes_with_metadata(extra: &[(&str, Value)]) -> Vec<u8> {
     let mut b = GgufBuilder::new();
     tiny_metadata(&mut b, None);
     macro_rules! set {
@@ -950,6 +955,9 @@ pub fn gpu_quant_gguf_bytes() -> Vec<u8> {
     add_u64_array(&mut b, "deepseek_v41.engram.multipliers", &[3, 5]);
     add_u64_array(&mut b, "deepseek_v41.engram.primes", &[17, 19]);
     add_u64_array(&mut b, "deepseek_v41.engram.offsets", &[0, 17]);
+    for (key, value) in extra {
+        b.add_metadata(*key, value.clone());
+    }
 
     let mut seed = 1u64;
     let mut next = || {
