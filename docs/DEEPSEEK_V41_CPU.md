@@ -526,8 +526,10 @@ unless noted; disk page-cache state varies between runs):
 * **Engine features**: persistent prompt-cache directories, slot snapshots,
   paged KV, int8 KV, speculative decoding and GPU MoE options are rejected.
 * **Chat/tools**: generic minijinja rendering + reasoning split are implemented;
-  a native DSML streaming tool-call parser and prompt-aware special-token
-  tokenization are deferred.
+  `loki serve` parses DeepSeek-V4.1 DSML tool-call blocks
+  (`<｜DSML｜ calls>`/`invoke`/`parameter`) with streaming/non-streaming parity,
+  XML-entity unescaping, typed parameters and malformed-block passthrough.
+  Prompt-aware special-token tokenization is deferred.
 * **Parity scope**: tokenizer/chat goldens and a short greedy coherence run
   are verified; a full oracle perplexity/NLL parity sweep on the 2,145-token
   corpus was not run in this pass. Near-tie divergence from f32 CPU vs

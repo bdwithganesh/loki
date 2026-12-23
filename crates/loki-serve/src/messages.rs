@@ -513,16 +513,15 @@ fn anthropic_message_json(
     parsed: Option<&ParsedToolCalls>,
 ) -> Value {
     let calls = parsed.map(|p| p.calls.as_slice()).unwrap_or(&[]);
-    let remaining = if calls.is_empty() {
-        output.content.as_str()
-    } else {
-        parsed.map(|p| p.text.as_str()).unwrap_or("")
-    };
+    let remaining = parsed
+        .map(|p| p.text.as_str())
+        .unwrap_or(output.content.as_str());
+    let reasoning = crate::openai::combined_reasoning(output, parsed);
     let mut content: Vec<Value> = Vec::new();
-    if !output.reasoning.is_empty() {
+    if !reasoning.is_empty() {
         content.push(json!({
             "type": "thinking",
-            "thinking": output.reasoning,
+            "thinking": reasoning,
             "signature": "loki-reasoning.v1",
         }));
     }
@@ -538,8 +537,8 @@ fn anthropic_message_json(
                 "input": call.input,
             }));
         }
-    } else if !output.content.is_empty() || content.is_empty() {
-        content.push(json!({"type": "text", "text": output.content}));
+    } else if !remaining.is_empty() || content.is_empty() {
+        content.push(json!({"type": "text", "text": remaining}));
     }
     let (reason, seq) = if calls.is_empty() {
         stop_reason(output)
@@ -584,8 +583,12 @@ impl StreamState {
             text_open: false,
             text_index: 0,
             had_block: false,
-            parser: if parse_tools {
-                Some(ToolStreamParser::new(arch, "toolu_"))
+            parser: if parse_tools || crate::output::is_muse_architecture(arch) {
+                Some(ToolStreamParser::new_with_tool_parsing(
+                    arch,
+                    "toolu_",
+                    parse_tools,
+                ))
             } else {
                 None
             },
@@ -640,6 +643,38 @@ impl StreamState {
         events.push(anthropic_sse_event("content_block_delta", delta));
     }
 
+    fn push_reasoning(&mut self, text: String, events: &mut Vec<Result<Event, Infallible>>) {
+        if text.is_empty() {
+            return;
+        }
+        self.close_text(events);
+        if !self.thinking_open {
+            self.thinking_open = true;
+            self.had_block = true;
+            self.thinking_index = self.next_index;
+            self.next_index += 1;
+            let start = json!({
+                "type": "content_block_start",
+                "index": self.thinking_index,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+            });
+            events.push(anthropic_sse_event("content_block_start", start));
+        }
+        let delta = json!({
+            "type": "content_block_delta",
+            "index": self.thinking_index,
+            "delta": {"type": "thinking_delta", "thinking": text},
+        });
+        events.push(anthropic_sse_event("content_block_delta", delta));
+    }
+
+    fn push_action(&mut self, action: StreamAction, events: &mut Vec<Result<Event, Infallible>>) {
+        match action {
+            StreamAction::Text(piece) => self.push_text(piece, events),
+            StreamAction::Reasoning(piece) => self.push_reasoning(piece, events),
+        }
+    }
+
     fn process(&mut self, msg: GenMessage) -> Vec<Result<Event, Infallible>> {
         let mut events: Vec<Result<Event, Infallible>> = Vec::new();
         match msg {
@@ -648,25 +683,7 @@ impl StreamState {
                     return events;
                 }
                 if reasoning {
-                    self.close_text(&mut events);
-                    if !self.thinking_open {
-                        self.thinking_open = true;
-                        self.had_block = true;
-                        self.thinking_index = self.next_index;
-                        self.next_index += 1;
-                        let start = json!({
-                            "type": "content_block_start",
-                            "index": self.thinking_index,
-                            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
-                        });
-                        events.push(anthropic_sse_event("content_block_start", start));
-                    }
-                    let delta = json!({
-                        "type": "content_block_delta",
-                        "index": self.thinking_index,
-                        "delta": {"type": "thinking_delta", "thinking": text},
-                    });
-                    events.push(anthropic_sse_event("content_block_delta", delta));
+                    self.push_reasoning(text, &mut events);
                 } else {
                     let actions = if let Some(parser) = self.parser.as_mut() {
                         self.saw_content = true;
@@ -675,9 +692,7 @@ impl StreamState {
                         vec![StreamAction::Text(text)]
                     };
                     for action in actions {
-                        match action {
-                            StreamAction::Text(piece) => self.push_text(piece, &mut events),
-                        }
+                        self.push_action(action, &mut events);
                     }
                 }
             }
@@ -691,13 +706,14 @@ impl StreamState {
                     }
                 }
                 for action in fallback_actions {
-                    match action {
-                        StreamAction::Text(piece) => self.push_text(piece, &mut events),
-                    }
+                    self.push_action(action, &mut events);
                 }
                 let mut calls = Vec::new();
                 if let Some(parser) = self.parser.take() {
                     let finish = parser.finish();
+                    if !finish.reasoning.is_empty() {
+                        self.push_reasoning(finish.reasoning, &mut events);
+                    }
                     if !finish.text.is_empty() {
                         self.push_text(finish.text, &mut events);
                     }
@@ -841,7 +857,7 @@ pub async fn messages(
 ) -> Response {
     let req = match payload {
         Ok(Json(r)) => r,
-        Err(rej) => return anthropic_bad(rej.body_text(), &rid),
+        Err(rej) => return crate::common::json_rejection_response(rej, true, &rid),
     };
     let engine = match state.require_engine() {
         Ok(e) => e,
@@ -881,18 +897,20 @@ pub async fn messages(
         req.tool_choice.as_ref(),
     );
     let arch = state.model_info().map(|i| i.architecture);
+    let muse = crate::output::is_muse_architecture(arch.as_deref());
     let gen_req = GenerateRequest {
         prompt: prepared.prompt,
         prompt_tokens: Some(prepared.prompt_ids.clone()),
         params,
-        parse_reasoning: true,
-        starts_in_reasoning: prepared.starts_in_reasoning,
+        parse_reasoning: !muse,
+        starts_in_reasoning: prepared.starts_in_reasoning && !muse,
         json_constraint: None,
         logit_bias: Vec::new(),
         logprobs: None,
     };
+    let permit = state.acquire_slot_permit().await;
     state.begin_request(&rid.0, prepared.prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
+    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Some(permit));
     if streaming {
         anthropic_sse_stream(
             rx,
@@ -906,11 +924,12 @@ pub async fn messages(
     } else {
         match collect_generation(rx, guard).await {
             Ok(out) => {
-                let parsed = if parse_tools {
-                    Some(tools::parse_tool_calls_for_arch(
+                let parsed = if parse_tools || muse {
+                    Some(tools::parse_output_for_arch(
                         arch.as_deref(),
                         &out.content,
                         "toolu_",
+                        parse_tools,
                     ))
                 } else {
                     None
@@ -929,7 +948,7 @@ pub async fn count_tokens(
 ) -> Response {
     let req = match payload {
         Ok(Json(r)) => r,
-        Err(rej) => return anthropic_bad(rej.body_text(), &rid),
+        Err(rej) => return crate::common::json_rejection_response(rej, true, &rid),
     };
     let engine = match state.require_engine() {
         Ok(e) => e,
@@ -1117,9 +1136,10 @@ mod tests {
         })
     }
 
-    async fn run_anthropic_stream(
+    async fn run_anthropic_stream_arch(
         messages: Vec<GenMessage>,
         parse_tools: bool,
+        arch: Option<&str>,
     ) -> Vec<(String, Value)> {
         let (tx, rx) = tokio::sync::mpsc::channel(messages.len() + 4);
         for msg in messages {
@@ -1133,7 +1153,7 @@ mod tests {
             "test-model".to_string(),
             5,
             parse_tools,
-            None,
+            arch,
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
@@ -1151,6 +1171,13 @@ mod tests {
             }
         }
         out
+    }
+
+    async fn run_anthropic_stream(
+        messages: Vec<GenMessage>,
+        parse_tools: bool,
+    ) -> Vec<(String, Value)> {
+        run_anthropic_stream_arch(messages, parse_tools, None).await
     }
 
     #[test]
@@ -1347,5 +1374,82 @@ mod tests {
         );
         assert_eq!(events[2].1["delta"]["text"], "hello");
         assert_eq!(events[4].1["delta"]["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn muse_atem_non_stream_anthropic_blocks() {
+        let raw = concat!(
+            " to=self<|message|>Plan.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
+            "<|start|>assistant to=get_weather<|message|>",
+            "<atem:function_calls><atem:invoke name=\"get_weather\">",
+            "<atem:parameter name=\"city\">Oslo</atem:parameter>",
+            "</atem:invoke></atem:function_calls><|eot|>"
+        );
+        let output = test_output(raw, "", FinishReason::Stop);
+        let parsed = tools::parse_output_for_arch(Some("muse-glimmer"), raw, "toolu_", true);
+        let json = anthropic_message_json("msg_muse", "muse", &output, Some(&parsed));
+        assert_eq!(json["stop_reason"], "tool_use");
+        let content = json["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "thinking");
+        assert_eq!(content[0]["thinking"], "Plan.");
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "Checking.");
+        assert_eq!(content[2]["type"], "tool_use");
+        assert_eq!(content[2]["name"], "get_weather");
+        assert_eq!(content[2]["input"], json!({"city": "Oslo"}));
+    }
+
+    #[tokio::test]
+    async fn muse_atem_stream_anthropic_reasoning_and_tool_use() {
+        let raw = concat!(
+            " to=self<|message|>Plan.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
+            "<|start|>assistant to=get_weather<|message|>",
+            "<atem:function_calls><atem:invoke name=\"get_weather\">",
+            "<atem:parameter name=\"city\">Oslo</atem:parameter>",
+            "</atem:invoke></atem:function_calls><|eot|>"
+        );
+        let output = test_output(raw, "", FinishReason::Stop);
+        let mut messages: Vec<GenMessage> = raw
+            .chars()
+            .map(|c| content_delta(&c.to_string(), false))
+            .collect();
+        messages.push(GenMessage::Finished(Ok(output)));
+        let events = run_anthropic_stream_arch(messages, true, Some("muse-glimmer")).await;
+        let mut thinking = String::new();
+        let mut text = String::new();
+        let mut tool_names = Vec::new();
+        let mut tool_json = Vec::new();
+        let mut stop_reason = None;
+        for (event, v) in &events {
+            if event == "content_block_start" && v["content_block"]["type"] == "tool_use" {
+                tool_names.push(v["content_block"]["name"].as_str().unwrap().to_string());
+            }
+            if event == "content_block_delta" {
+                if let Some(t) = v["delta"]["thinking"].as_str() {
+                    thinking.push_str(t);
+                }
+                if let Some(t) = v["delta"]["text"].as_str() {
+                    text.push_str(t);
+                }
+                if let Some(j) = v["delta"]["partial_json"].as_str() {
+                    tool_json.push(j.to_string());
+                }
+            }
+            if event == "message_delta" {
+                stop_reason = v["delta"]["stop_reason"].as_str().map(str::to_string);
+            }
+        }
+        assert_eq!(thinking, "Plan.");
+        assert_eq!(text, "Checking.");
+        assert_eq!(tool_names, vec!["get_weather".to_string()]);
+        assert_eq!(tool_json, vec!["{\"city\":\"Oslo\"}".to_string()]);
+        assert_eq!(stop_reason.as_deref(), Some("tool_use"));
+        for (_, v) in &events {
+            let s = v.to_string();
+            assert!(!s.contains("<|start|>"), "{s}");
+            assert!(!s.contains("<atem:"), "{s}");
+        }
     }
 }

@@ -332,6 +332,7 @@ Honest reading / roofline:
   than on the GPU; a smaller `--ctx-size` frees KV memory for layers.
 - **Deferred features unchanged**: vision `mmproj`, DFlash2 drafting,
   speculative verification, paged KV, slot snapshots/persistent prompt caches,
-  int8/F16 KV, native ATEM output parsing and HF SafeTensors/PyTorch mapping
-  remain deferred/rejected. `loki info`/`tokenize` use the CPU validation probe
+  int8/F16 KV, HF SafeTensors/PyTorch mapping and raw CLI/engine ATEM output
+  parsing (serve-side ATEM output parsing is implemented) remain
+  deferred/rejected. `loki info`/`tokenize` use the CPU validation probe
   and do not report the GPU layout; use `run`/`serve`/`Engine::load`.

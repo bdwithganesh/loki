@@ -615,7 +615,9 @@ Implemented (`loki-engine/src/config.rs`):
   tokenizer metadata and 731-tensor validation, 39 sliding-window RoPE layers + 13 full NoPE
   layers, GQA 32/2 × 128, gate, centered norms, SwiGLU, untied head with multiplier + softcap,
   `llama4` pre-tokenizer with BOS dedup, native Muse chat renderer with reasoning strengths,
-  no-thinking mode, tools/ATEM markup and `response_format`; see
+  no-thinking mode, tools/ATEM markup, `response_format`, and `loki serve`
+  ATEM output parsing (reasoning/content recipients, end-turn, ATEM tool
+  calls); see
   [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md) and
   [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). GPU/hybrid now runs a raw
   F32/IQ4_XS/Q5_K/Q6_K GEMV, f32 KV ring/table, attention, norm/RoPE/gate/SwiGLU,
@@ -623,7 +625,7 @@ Implemented (`loki-engine/src/config.rs`):
   VRAM planner (default 14,336 MiB; real IQ4_XS artifact 50/52 GPU layers on
   16 GB RTX 4080); batched prompt prefill, vision (`mmproj`), DFlash2
   drafting/speculation, paged KV, snapshots/persistent caches, int8/F16 KV and
-  the native ATEM output parser are deferred and rejected/deferred explicitly.
+  raw CLI/engine ATEM output parsing are deferred; serve parses ATEM output.
 - `minimaxm31_sakura` (MiniMax-M3.1-Flash; CPU backend only, split GGUF shard sets supported:
   60 layers of MSA sparse indexed attention with per-layer 4-head indexer, 3 dense SwiGLU-OAI
   layers, 57 layers of 128-expert top-4 sigmoid-routed MoE + shared expert, f16 K/V + f32
@@ -902,7 +904,7 @@ single-target types and heuristic mixed recipes/fallback).
   prompt renders and tokenizes to 166 ids matching the offline reference
   tokenizer; greedy 8 tokens (512 context) `[328, 19669, 200023, 2991, 1657, 328,
   3168, 38]` = `" to=selfWe need to answer:"` (specials skipped; reasoning turn
-  start; ATEM output parser deferred), 63.94 s first run (166-token prefill + 7
+  start; raw engine/CLI path), 63.94 s first run (166-token prefill + 7
   decode forwards), 2.89 s cached rerun, 3.167 tok/s decode stat, deterministic
   across reruns, 4-token prefill vs token-by-token bitwise identical; raw CLI
   `loki run --prompt "What is the capital of France? ..."` (15-token prefill,
@@ -931,8 +933,9 @@ single-target types and heuristic mixed recipes/fallback).
   [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md).
 - **Deferred / rejected:** batched prompt prefill/GEMM, vision `mmproj`, DFlash2
   drafting/speculation, paged KV, snapshots/persistent prompt caches, int8/F16 KV, speculative
-  verification, HF SafeTensors/PyTorch mapping/conversion for `muse_glimmer`, and native ATEM
-  output parsing (raw markup currently decoded). Details and verification in
+  verification, HF SafeTensors/PyTorch mapping/conversion for `muse_glimmer`, and raw
+  CLI/engine ATEM output parsing (serve-side ATEM output parsing is implemented). Details and
+  verification in
   [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md) and
   [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md).
 

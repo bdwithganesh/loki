@@ -261,9 +261,12 @@ measured runs are in each model's document under [`docs/`](docs/).
   (GPT-4o/o200k) pre-tokenizer, BOS dedup, EOS+`<|eot|>` stops (not `<|eom|>`) and a native
   renderer for the embedded `<|start|>`/`to=RECIPIENT` template (reasoning strengths
   8/32/256/512, no-thinking low-strength closed self message, tools/ATEM markup,
-  `response_format`, escaping) are implemented. Batched prompt prefill/GEMM, vision (`mmproj`),
-  DFlash2 drafting, paged KV, snapshots, persistent prompt caches, int8/F16 KV and the native
-  ATEM output parser are deferred and rejected/deferred explicitly; see
+  `response_format`, escaping) are implemented, and `loki serve` parses native Muse ATEM
+  output (reasoning/content recipients, end-turn, ATEM tool calls into OpenAI/Anthropic
+  tool calls, malformed passthrough) in streaming and non-streaming modes. Batched prompt
+  prefill/GEMM, vision (`mmproj`), DFlash2 drafting, paged KV, snapshots, persistent prompt
+  caches and int8/F16 KV are deferred and rejected explicitly; raw CLI/engine output still
+  shows the ATEM markup; see
   [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) and
   [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md).
 - **`minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend + GPU hybrid:** split Q3_K_M GGUF support (1188
@@ -451,7 +454,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Gen5 NVMe (64 KiB paged I/O) | **up to 5.9×** over the 4 KiB wave baseline | 1 MiB × 4-thread sequential read **13.7 GiB/s** |
 | Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
 | Qwen4-35B-A3B (`qwen4exp`) **wgpu hybrid GPU** (RTX 4080 16 GB, 40 layers), single-session before/after | France warm cache: prefill **~58 tok/s** (597-600 ms, ~32% faster than baseline 874-890 ms), decode **~37 tok/s** (26.6-27.0 ms vs 28.5-30.0 ms baseline); Eiffel 16-token decode **~20.6 tok/s** uncontended (one contended 14.3 tok/s; overlapping/unchanged, miss/upload-bound); France cold cache prefill ~11 tok/s (~10% faster) | dense 2.89 GiB + 8.00 GiB exact expert cache (3731 slots) + 147 MB batched-prefill expert buffer in VRAM, 19.08 GiB routed experts host mmap, 14.08 GB PLE table host RAM; GPU routing/indexer selection with compact index readback; output tokens identical to CPU (16/16); GPU only, no full-GPU claim; run range and shared-GPU caveat in [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md) |
-| Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU, ctx 512, release | **Chat 166-token prompt + 8 greedy: 63.94 s first run, 2.89 s cached rerun (3.17 tok/s decode stat) · Raw 15-token prompt: 5.89 s prefill / 1.85 s decode (3.78 tok/s), output `Paris`** | single slot, f32 KV, sequential prefill; ATEM output parser deferred; synthetic HF oracle parity ≤1.8e-6; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) |
+| Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU, ctx 512, release | **Chat 166-token prompt + 8 greedy: 63.94 s first run, 2.89 s cached rerun (3.17 tok/s decode stat) · Raw 15-token prompt: 5.89 s prefill / 1.85 s decode (3.78 tok/s), output `Paris`** | single slot, f32 KV, sequential prefill; raw CLI output (serve parses ATEM); synthetic HF oracle parity ≤1.8e-6; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) |
 | Muse-Glimmer 1.5 30B (`muse-glimmer`) **wgpu hybrid GPU**, RTX 4080 16 GB, ctx 512, release (single runs, shared machine) | Default 14,336 MiB: **50/52 GPU layers** (12.65 GiB weights, 50 MiB KV/slot), load 8.8-18.1 s (latest 12.85 s); raw France first run prompt **1.14-3.78 s (2.7-13.1 tok/s)** / decode **0.568-0.595 s (11.8-12.3 tok/s)**, warm cached decode 7.8-12.7 tok/s; 166-token chat prompt **9.44-10.22 s (16.2-17.6 tok/s)** / decode 12.8-14.7 tok/s; `--vram-budget-mib 12288`: **42/52 layers**, ~8.3-9.4 tok/s decode | identical greedy tokens to CPU (`Paris`, chat golden); 2-layer CPU tail + final norm/head; sequential prefill (no batched GEMM); CPU baseline 1.5-3.7 tok/s in same runs; full coverage, roofline and single-run caveats in [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md) |
 | GLM-5.3-Flash (`glm5-next`) CPU, 45 layers, 137.4 GiB split Q3_K_XL | load **0.26-0.28 s**; raw 1-token prompt forward **6.3-7.3 s** warm (23.8 s one diagnostic); 17-token chat prefill **53.4 s** (3.1 s/token avg), following warm forward ~**0.7-1.4 s**; 19-token R1 chat prompt **81.9 s** cold / **36.3 s** warm prefill and 24-token France prompt **18.4 s** warm (4-token reasoning prefix `The user is asking`) | single slot, f32 recurrent/latent state, sequential prefill, demand-paged split GGUF shards; MTP deferred; raw `Hi` predicts `[gMASK]` while chat prompts generate `The user is asking`; real-weight parity and single-run measurements in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) |
 | GLM-5.3-Flash (`glm5-next`) wgpu GPU/hybrid, RTX 4080 16 GB, 45/45 GPU layers, ctx 64, 2 GiB host cache | load **9.7-15.8 s**; raw `Hi` **4.5-7.5 s** (CPU same-session **2.2-7.3 s**); 19-token R1 chat prompt cold **38.7-77.6 s** prefill / warm **21.2-42.9 s** prefill; 4-token decode **0.74-1.18 tok/s warm** (**0.57-0.77 tok/s cold**), prefix `The user is asking`; CPU same-session R1 warm prefill 15.0 s + 4-token decode 1.91 s (2.10 tok/s) | sparse-prefix hybrid design: dense 8.82 GiB + aux 15.4 MiB + bounded VRAM expert LRU (195 slots/2.87 GiB) in VRAM, 147.5 GB routed experts streamed from host mmap/host-RAM LRU (135 slots/1.99 GiB at the tested 2 GiB host cache) via parallel staging; GPU routing with top-8 index readback per MoE layer; synthetic quantized GPU/hybrid parity max abs 5.6e-5 and kernel units; exact-size uniform-arena reservations + error scopes did not reach the 3-10 tok/s target — expert-streaming/PCIe-bound at tested cache budget and slower than the CPU page-cache path, not a full-GPU resident claim; details and tuning in [`docs/GLM5_GPU.md`](docs/GLM5_GPU.md) |
@@ -764,8 +767,9 @@ GPU tests run on the real adapter when available and print skip messages when no
   yet), keeping the honest
   hybrid target around ~10-17 tok/s decode on this class of card — 300+ tok/s is not physically
   plausible for dense 30B. Vision (`mmproj`), DFlash2 drafting, batched prefill, paged KV,
-  snapshots, persistent prompt caches, int8/F16 KV and the native ATEM output parser remain
-  deferred; coverage table/roofline in [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md).
+  snapshots, persistent prompt caches and int8/F16 KV remain deferred (serve-side ATEM output
+  parsing is implemented; raw CLI output remains); coverage table/roofline in
+  [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md).
   The complete IQ4_XS artifact loaded and passed the gated inspect/tokenizer/template/greedy
   sanity tests (166-token prompt, 8-token greedy 63.94 s first run / 2.89 s cached rerun on CPU;
   see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md)). For `glm5-next`, the wgpu hybrid GPU

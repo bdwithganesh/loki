@@ -228,6 +228,9 @@ struct InnerState {
     /// Requests acquire it briefly to increment active counters via `begin_request`;
     /// clear holds it from the active check through the blocking clear.
     admission: tokio::sync::Mutex<()>,
+    /// Bounds in-flight generations to the configured slot count so waiting
+    /// requests do not pile up blocking-pool threads / prompt buffers.
+    slot_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Clone)]
@@ -237,6 +240,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
+        let config_slots = config.max_concurrency;
         let alias = config
             .model_alias
             .clone()
@@ -260,6 +264,7 @@ impl AppState {
                 }),
                 last_stats: Mutex::new(None),
                 admission: tokio::sync::Mutex::new(()),
+                slot_semaphore: Arc::new(tokio::sync::Semaphore::new(config_slots.max(1))),
             }),
         }
     }
@@ -393,6 +398,18 @@ impl AppState {
 
     pub fn tokenize_prompt(&self, prompt: &str) -> Option<Vec<u32>> {
         self.with_engine(|e| e.tokenizer().encode_raw(prompt))
+    }
+
+    /// Wait for one of the configured generation slots before spawning a
+    /// blocking worker. The returned permit is held by the generation guard (or
+    /// request scope) and released when the stream completes or is dropped.
+    pub async fn acquire_slot_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.inner
+            .slot_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("slot semaphore is never closed")
     }
 
     /// Mark a request as running on the single execution lane. Serialized against
