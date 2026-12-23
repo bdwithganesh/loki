@@ -38,16 +38,19 @@ use crate::glm5_next::gpu::{
 };
 use crate::glm5_next::runner::Glm5NextRunner;
 use crate::glm5_next::MAX_GLM5_EXPERT_CACHE_MIB;
+#[cfg(feature = "gpu")]
+use crate::gpu_memory::default_vram_budget_mib_for;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::kv_page::{
     KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
 };
 use crate::lookahead::{Lookahead, SpeculativeRunner};
+#[cfg(not(feature = "gpu"))]
+use crate::memory::default_vram_budget_mib_for;
 use crate::memory::{
-    default_engram_cache_mib_for, default_host_expert_cache_mib_for, default_vram_budget_mib_for,
-    effective_low_memory, explicit_budget_warning, materialize_budget, HostMemory,
-    LOW_MEMORY_ENGRAM_CACHE_CAP_MIB, LOW_MEMORY_HOST_CACHE_CAP_MIB,
-    LOW_MEMORY_MATERIALIZE_CAP_BYTES,
+    default_engram_cache_mib_for, default_host_expert_cache_mib_for, effective_low_memory,
+    explicit_budget_warning, materialize_budget, HostMemory, LOW_MEMORY_ENGRAM_CACHE_CAP_MIB,
+    LOW_MEMORY_HOST_CACHE_CAP_MIB, LOW_MEMORY_MATERIALIZE_CAP_BYTES,
 };
 use crate::mimo2::config::{Mimo2Config, ARCH as MIMO2_ARCH, TEXT_LAYERS as MIMO2_TEXT_LAYERS};
 #[cfg(feature = "gpu")]
@@ -930,6 +933,7 @@ impl RunnerBackend {
             RunnerBackend::Qwen4Exp(r) => (r.kv_bytes(), 0),
             #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(r) => (0, r.kv_bytes()),
+            RunnerBackend::MinimaxM3(r) if r.gpu_attention() => (0, r.kv_bytes()),
             RunnerBackend::MinimaxM3(r) => (r.kv_bytes(), 0),
             RunnerBackend::Mimo2(r) => (r.kv_bytes(), 0),
             RunnerBackend::DeepSeekV41(r) => (r.kv_bytes(), 0),
@@ -1256,6 +1260,8 @@ impl RunnerBackend {
                 crate::host_experts::MAX_PROMPT_CHUNK
             }
             RunnerBackend::MinimaxM3(r) => r.prompt_chunk().max(PREFILL_PIECE),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => r.prompt_chunk().max(PREFILL_PIECE),
             _ => PREFILL_PIECE,
         }
     }
@@ -1268,6 +1274,8 @@ impl RunnerBackend {
             RunnerBackend::Mimo2Gpu(r) => r.checkpoint_at(pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Glm5NextGpu(r) => r.checkpoint_at(pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => r.checkpoint_at(pos),
             _ => false,
         }
     }
@@ -3403,8 +3411,13 @@ fn minimaxm3_backends(
     };
     #[cfg(feature = "gpu")]
     let gpu = model.gpu_weights().map(|(adapter, bytes)| {
+        let on_cpu = if model.gpu_attention() {
+            "routed experts"
+        } else {
+            "attention and routed experts"
+        };
         format!(
-            "gpu (minimaxm3 hybrid: {adapter}; dense weights {:.2} GiB in VRAM, attention and routed experts on the CPU)",
+            "gpu (minimaxm3 hybrid: {adapter}; dense weights {:.2} GiB in VRAM, {on_cpu} on the CPU)",
             bytes as f64 / (1024.0 * 1024.0 * 1024.0)
         )
     });

@@ -253,6 +253,15 @@ impl ExpertStream {
         Ok(stream)
     }
 
+    /// Video memory of a stream for chunks of `tokens` tokens and experts of
+    /// `expert_bytes`.
+    pub(crate) fn vram_bytes(n_embd: usize, n_ff: usize, expert_bytes: u64, tokens: usize) -> u64 {
+        let row = |values: usize| (tokens * values * 4) as u64;
+        let stage = WEIGHTS_AT as u64 + expert_bytes + tokens as u64 * 8;
+        // Inputs, the sums of the CPU and one per expert of a group.
+        (2 + TOGETHER as u64) * row(n_embd) + TOGETHER as u64 * row(n_ff) + STAGES as u64 * stage
+    }
+
     /// Where the caller puts the inputs of the experts, `[tokens, n_embd]`.
     pub(crate) fn inputs(&self) -> &wgpu::Buffer {
         &self.inputs
@@ -932,16 +941,16 @@ impl Gpu {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::host_experts::ExpertLayer;
     use loki_gguf::builder::GgufBuilder;
     use loki_gguf::{GgmlType, GgufFile};
 
     const EMBD: usize = 1024;
-    const FF: usize = 512;
+    const FF: usize = 768;
     const EXPERTS: usize = 7;
-    const TYPES: [GgmlType; 11] = [
+    pub(crate) const TYPES: [GgmlType; 11] = [
         GgmlType::Q8_0,
         GgmlType::Q2_K,
         GgmlType::Q3_K,
@@ -957,7 +966,7 @@ mod tests {
 
     const LAYERS: usize = 2 * TYPES.len();
 
-    fn noise(seed: u64, len: usize) -> Vec<f32> {
+    pub(crate) fn noise(seed: u64, len: usize) -> Vec<f32> {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         (0..len)
             .map(|_| {
@@ -970,7 +979,7 @@ mod tests {
     }
 
     /// Random blocks whose half-precision scales are about 1/500.
-    fn blocks(ty: GgmlType, seed: u64, values: usize) -> Vec<u8> {
+    pub(crate) fn blocks(ty: GgmlType, seed: u64, values: usize) -> Vec<u8> {
         let len = values / ty.block_size() * ty.type_size();
         let mut bytes: Vec<u8> = noise(seed, len).iter().map(|v| v.to_bits() as u8).collect();
         for block in bytes.chunks_exact_mut(ty.type_size()) {

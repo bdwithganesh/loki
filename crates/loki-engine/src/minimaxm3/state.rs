@@ -132,10 +132,14 @@ impl MsaLayerState {
 }
 
 /// All state owned by one MiniMax-M3 sequence slot.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SlotState {
+    /// Empty if the attention runs on the GPU.
     pub layers: Vec<MsaLayerState>,
     pub pos: usize,
+    /// Made for the first token.
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu: Option<super::gpu::GpuCache>,
 }
 
 /// Exact state bytes for `capacity` positions (validated).
@@ -150,7 +154,20 @@ impl SlotState {
         for _ in 0..cfg.n_layer {
             layers.push(MsaLayerState::new(cfg, capacity)?);
         }
-        Ok(Self { layers, pos: 0 })
+        Ok(Self {
+            layers,
+            ..Self::without_layers()
+        })
+    }
+
+    /// For the attention on the GPU.
+    pub(crate) fn without_layers() -> Self {
+        Self {
+            layers: Vec::new(),
+            pos: 0,
+            #[cfg(feature = "gpu")]
+            gpu: None,
+        }
     }
 
     /// Resize to `capacity` positions, keeping the current sequence.

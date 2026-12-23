@@ -2868,7 +2868,7 @@ impl Qwen4ExpGpuShared {
             .checked_mul(slot_bytes as u64)
             .ok_or_else(|| EngineError::Inference("minimum expert cache size overflow".into()))?;
         let effective_budget_mib = vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib(DEFAULT_QWEN4_VRAM_BUDGET_MIB, false)
+            crate::gpu_memory::default_vram_budget_mib(DEFAULT_QWEN4_VRAM_BUDGET_MIB, false)
         });
         if effective_budget_mib == 0 {
             return Err(EngineError::UnsupportedFeature(

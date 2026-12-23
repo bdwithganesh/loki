@@ -33,6 +33,8 @@ pub mod gpu_lru;
 #[cfg(feature = "gpu")]
 mod gpu_mapped;
 #[cfg(feature = "gpu")]
+pub mod gpu_memory;
+#[cfg(feature = "gpu")]
 mod gpu_stream;
 pub mod grammar;
 pub mod host_cache;

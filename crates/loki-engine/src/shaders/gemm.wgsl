@@ -27,8 +27,7 @@ var<workgroup> parts: array<vec4<f32>, 512>;  // LANES * TOKENS
 fn product_NAME(lane: u32, first_quad: u32, first_token: u32, at: u32, cols: u32) {
     let quad = first_quad + lane / BLOCKS;
     let block = lane % BLOCKS;
-    let words = row_words_KIND(cols);
-    let rb = vec4<u32>(at) + (vec4<u32>(quad * 4u) + vec4<u32>(0u, 1u, 2u, 3u)) * words;
+    let rb = rows_KIND(at, vec4<u32>(quad * 4u) + vec4<u32>(0u, 1u, 2u, 3u), cols);
     // Every invocation stages the activations of up to two tokens in turn.
     var starts: array<u32, TOKENS>;
     for (var t: u32 = 0u; t < TOKENS; t = t + 1u) {

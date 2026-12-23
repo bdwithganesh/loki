@@ -15,7 +15,7 @@ use crate::host_experts::{
 use crate::memory::{effective_low_memory, HostMemory};
 use crate::minimaxm3::config::MinimaxM3Config;
 #[cfg(feature = "gpu")]
-use crate::minimaxm3::gpu::{DenseGpu, ExpertInputs};
+use crate::minimaxm3::gpu::{DenseGpu, ExpertInputs, GpuCache};
 use crate::minimaxm3::ops::{
     msa_attention, partial_rope_inplace, rms_norm, rms_norm_heads_inplace, rms_norm_inplace,
     rope_inv_freq, route_moe, select_blocks, swiglu_oai_value,
@@ -220,6 +220,18 @@ impl MinimaxM3Model {
 
     pub fn config(&self) -> &MinimaxM3Config {
         &self.cfg
+    }
+
+    /// Whether the attention runs on the GPU, too.
+    pub fn gpu_attention(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.dense.as_ref().is_some_and(DenseGpu::attends)
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
     }
 
     pub fn gguf(&self) -> &GgufFile {
@@ -604,21 +616,26 @@ fn forward_gpu(
     model: &MinimaxM3Model,
     dense: &DenseGpu,
     state: &mut SlotState,
+    capacity: usize,
     x: &[f32],
     start_pos: usize,
     logits: Option<&mut Vec<f32>>,
 ) -> Result<bool, EngineError> {
     let cfg = &model.cfg;
     let tokens = x.len() / cfg.n_embd;
-    let mut inputs = Projections::new(cfg, tokens);
-    let mut blocks = vec![Vec::new(); tokens * cfg.indexer_heads];
+    let on_cpu = if dense.attends() { 0 } else { tokens };
+    let mut inputs = Projections::new(cfg, on_cpu);
+    let mut blocks = vec![Vec::new(); on_cpu * cfg.indexer_heads];
     let mut scratch = EvalScratch::default();
     let mut experts = ExpertInputs::default();
+    if dense.attends() && state.gpu.is_none() {
+        state.gpu = Some(GpuCache::new(dense, capacity)?);
+    }
     let tier = model.experts.as_ref();
     let long = is_scan(tokens);
     // Experts that the previous layer needed.
     let mut needed = 0;
-    let mut pass = dense.begin(x, tier)?;
+    let mut pass = dense.begin(x, start_pos, tier)?;
     for layer in 0..cfg.n_layer {
         if crate::cancel::requested() {
             pass.finish()?;
@@ -628,28 +645,40 @@ fn forward_gpu(
             // The disk works while the attention runs.
             tier.prefetch_scan(layer, needed);
         }
-        pass.project(layer, &mut inputs)?;
-        let layer_state = &mut state.layers[layer];
-        let attention = attend(
-            model,
-            layer_state,
-            layer,
-            start_pos,
-            &mut inputs,
-            &mut blocks,
-        )?;
-        if cfg.is_dense_layer(layer) {
-            pass.dense_feed_forward(layer, &attention);
-            continue;
-        }
+        let t = std::time::Instant::now();
         let predict = tier.filter(|tier| !long && tier.wants_prefetch());
-        pass.feed_forward(layer, &attention, predict.is_some(), &mut experts)?;
+        if let Some(cache) = &state.gpu {
+            if cfg.is_dense_layer(layer) {
+                pass.dense_layer(layer, cache);
+                continue;
+            }
+            pass.sparse_layer(layer, cache, predict.is_some(), &mut experts)?;
+        } else {
+            pass.project(layer, &mut inputs)?;
+            let layer_state = &mut state.layers[layer];
+            let attention = attend(
+                model,
+                layer_state,
+                layer,
+                start_pos,
+                &mut inputs,
+                &mut blocks,
+            )?;
+            if cfg.is_dense_layer(layer) {
+                pass.dense_feed_forward(layer, &attention);
+                continue;
+            }
+            pass.feed_forward(layer, &attention, predict.is_some(), &mut experts)?;
+        }
+        crate::host_experts::tic(5, t);
         if let Some(tier) = predict.filter(|_| !experts.predicted.is_empty()) {
             prefetch_routed(model, tier, layer + 1, &experts.predicted)?;
         }
         let routes = route_tokens(model, layer, &experts.router)?;
         if let Some(tier) = tier {
+            let t = std::time::Instant::now();
             if let Some(count) = pass.run_routed(tier, layer, &experts.x, &routes)? {
+                crate::host_experts::tic(4, t);
                 needed = count;
                 continue;
             }
@@ -662,6 +691,13 @@ fn forward_gpu(
         pass.logits(logits)?;
     }
     pass.finish()?;
+    if long {
+        eprintln!(
+            "TIC {tokens} tokens: [attend, wait, visit, project, experts, ffn] {:?} {:?}",
+            crate::host_experts::tics(),
+            tier.map(|t| t.stats())
+        );
+    }
     Ok(true)
 }
 
@@ -735,7 +771,7 @@ fn forward_chunk(
         let logits = need_logits.then_some(logits_out);
         #[cfg(feature = "gpu")]
         if let Some(dense) = &model.dense {
-            return forward_gpu(model, dense, state, &x, start_pos, logits);
+            return forward_gpu(model, dense, state, capacity, &x, start_pos, logits);
         }
         forward_cpu(model, state, x, start_pos, logits, all_logits)?;
         Ok(true)
@@ -767,7 +803,12 @@ pub struct MinimaxM3Runner {
 
 impl MinimaxM3Runner {
     pub fn new(model: Arc<MinimaxM3Model>, capacity: usize) -> Result<Self, EngineError> {
-        let state = SlotState::new(model.config(), capacity)?;
+        let state = if model.gpu_attention() {
+            model.config().validate_capacity(capacity)?;
+            SlotState::without_layers()
+        } else {
+            SlotState::new(model.config(), capacity)?
+        };
         let logits = vec![0.0f32; model.config().n_vocab];
         Ok(Self {
             model,
@@ -802,6 +843,15 @@ impl MinimaxM3Runner {
         }
         let cfg = self.model.config();
         let bytes = cfg.validate_capacity(capacity)?;
+        #[cfg(feature = "gpu")]
+        if let Some(dense) = self.model.dense.as_ref().filter(|dense| dense.attends()) {
+            if let Some(cache) = &mut self.state.gpu {
+                self.capacity = self.capacity.min(capacity);
+                cache.resize(dense, capacity, self.state.pos)?;
+            }
+            self.capacity = capacity;
+            return Ok(());
+        }
         // One layer at a time exists twice.
         let layer = bytes / cfg.n_layer.max(1);
         let more = bytes.saturating_sub(self.kv_bytes()).saturating_add(layer);
@@ -820,6 +870,11 @@ impl MinimaxM3Runner {
 
     pub fn model(&self) -> &Arc<MinimaxM3Model> {
         &self.model
+    }
+
+    /// Whether the attention and its cache are on the GPU.
+    pub fn gpu_attention(&self) -> bool {
+        self.model.gpu_attention()
     }
 
     pub fn kv_type(&self) -> KvCacheType {

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use loki_formats::engram_companion::{read_hot_profile_prefix, HotProfileInfo};
 use loki_gguf::quant::dequantize_row;
 use loki_gguf::{GgmlType, GgufFile};
+use rayon::prelude::*;
 
 use crate::deepseek_v41::config::DeepSeekV41Config;
 use crate::EngineError;
@@ -190,7 +191,6 @@ impl EngramTable {
                             "deepseek_v41 engram hot_profile seeding failed: {e}"
                         ))
                     })?;
-                    use rayon::prelude::*;
                     let fetched: Vec<(u32, Vec<u8>)> = ids
                         .par_iter()
                         .filter_map(|&id| {
@@ -263,34 +263,45 @@ impl EngramTable {
             .matrix(TABLE_TENSOR)
             .map_err(|e| EngineError::Inference(format!("deepseek_v41 engram table: {e}")))?;
         let rb = self.row_bytes;
+        if let Some(id) = row_ids.iter().find(|&&id| id >= self.rows) {
+            return Err(EngineError::Inference(format!(
+                "deepseek_v41 engram row id {id} is outside the {}-row table",
+                self.rows
+            )));
+        }
+        let mut rows = vec![0u8; row_ids.len() * rb];
+        let mut missing: Vec<(u32, &mut [u8])> = Vec::new();
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let mut hits = 0u64;
-        let mut misses = 0u64;
-        for (i, &id) in row_ids.iter().enumerate() {
-            if id >= self.rows {
-                return Err(EngineError::Inference(format!(
-                    "deepseek_v41 engram row id {id} is outside the {} -row table",
-                    self.rows
-                )));
-            }
-            let id32 = id as u32;
-            let dst = &mut out[i * hd..(i + 1) * hd];
-            if let Some(raw) = cache.get(id32) {
-                dequantize_row(self.ty, raw, dst)?;
-                hits += 1;
-            } else {
-                let start = id as usize * rb;
-                let row = bytes
-                    .get(start..start + rb)
-                    .ok_or_else(|| EngineError::Inference("engram row out of range".into()))?;
-                dequantize_row(self.ty, row, dst)?;
-                misses += 1;
-                if cache.capacity_rows > 0 {
-                    cache.insert(id32, row);
-                }
+        for (&id, row) in row_ids.iter().zip(rows.chunks_exact_mut(rb)) {
+            match cache.get(id as u32) {
+                Some(raw) => row.copy_from_slice(raw),
+                None => missing.push((id as u32, row)),
             }
         }
         drop(cache);
+        let misses = missing.len() as u64;
+        let hits = row_ids.len() as u64 - misses;
+        // Each of them may have to wait for the disk, which serves many at once.
+        missing.par_iter_mut().try_for_each(|(id, row)| {
+            let start = *id as usize * rb;
+            let found = bytes.get(start..start + rb);
+            let found =
+                found.ok_or_else(|| EngineError::Inference("engram row out of range".into()))?;
+            row.copy_from_slice(found);
+            Ok::<_, EngineError>(())
+        })?;
+        cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.capacity_rows > 0 {
+            for (id, row) in &missing {
+                cache.insert(*id, row);
+            }
+        }
+        drop(cache);
+        drop(missing);
+        out.par_chunks_exact_mut(hd)
+            .zip(rows.par_chunks_exact(rb))
+            .with_min_len(64)
+            .try_for_each(|(out, row)| dequantize_row(self.ty, row, out))?;
         if hits > 0 {
             self.hits.fetch_add(hits, Ordering::Relaxed);
         }

@@ -46,6 +46,7 @@ use crate::gpu_awake::GpuKeepAwake;
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_gemm::{self, DenseParams};
+use crate::gpu_memory::WeightBuffer;
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertView, HostExperts, RoutedExpert, VramExperts,
@@ -424,7 +425,7 @@ impl DenseKind {
 }
 
 struct DenseW {
-    buf: wgpu::Buffer,
+    buf: WeightBuffer,
     kind: DenseKind,
     rows: usize,
     cols: usize,
@@ -432,7 +433,8 @@ struct DenseW {
 }
 
 fn upload_matrix(
-    device: &wgpu::Device,
+    device: &Arc<wgpu::Device>,
+    queue: &wgpu::Queue,
     gguf: &GgufFile,
     name: &str,
     max_binding_bytes: u64,
@@ -480,7 +482,7 @@ fn upload_matrix(
             "glm5-next gpu: dense tensor '{name}' ({expected} bytes) exceeds the adapter buffer/storage-binding limit {max_binding_bytes}"
         )));
     }
-    let buf = storage_init(device, &format!("loki-glm5-w-{name}"), bytes);
+    let buf = WeightBuffer::init(device, queue, &format!("loki-glm5-w-{name}"), bytes);
     Ok(DenseW {
         buf,
         kind,
@@ -3191,7 +3193,10 @@ impl Glm5NextGpuShared {
         )?;
         // ---- budget and cache sizing ----
         let effective_budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib(DEFAULT_GLM5_VRAM_BUDGET_MIB, options.low_memory)
+            crate::gpu_memory::default_vram_budget_mib(
+                DEFAULT_GLM5_VRAM_BUDGET_MIB,
+                options.low_memory,
+            )
         });
         if effective_budget_mib == 0 {
             return Err(EngineError::UnsupportedFeature(
@@ -3398,7 +3403,7 @@ impl Glm5NextGpuShared {
         let mut dense: Vec<DenseW> = Vec::new();
         let mut dense_bytes = 0u64;
         let mut add_matrix = |name: &str| -> Result<usize, EngineError> {
-            let w = upload_matrix(&device, gguf.as_ref(), name, max_binding_bytes)?;
+            let w = upload_matrix(&device, &queue, gguf.as_ref(), name, max_binding_bytes)?;
             dense_bytes = dense_bytes.saturating_add(w.buf.size());
             let idx = dense.len();
             dense.push(w);

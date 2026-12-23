@@ -27,6 +27,7 @@ use crate::gpu::QUANT_SEGMENTS_WGSL;
 use crate::gpu_awake::GpuKeepAwake;
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::ExpertStream;
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
@@ -1430,7 +1431,7 @@ impl RawDownKind {
 
 #[allow(dead_code)]
 struct GpuMatrix {
-    buffer: wgpu::Buffer,
+    buffer: WeightBuffer,
     ty: GgmlType,
     rows: usize,
     cols: usize,
@@ -1452,7 +1453,7 @@ impl GpuMatrix {
 }
 
 fn upload_matrix(
-    device: &wgpu::Device,
+    device: &Arc<wgpu::Device>,
     queue: &wgpu::Queue,
     gguf: &GgufFile,
     name: &str,
@@ -1488,12 +1489,7 @@ fn upload_matrix(
         limits.max_storage_buffer_binding_size as u64,
     )
     .map_err(gpu_err)?;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(name),
-        size: padded,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let buffer = WeightBuffer::new(device, name, padded);
     write_bytes(queue, &buffer, 0, bytes);
     Ok(GpuMatrix {
         buffer,
@@ -1614,7 +1610,7 @@ struct F32ExpertGpu {
     gate_ops: Vec<GemvOp>,
     up_ops: Vec<GemvOp>,
     down_ops: Vec<GemvOp>,
-    _weights: Vec<wgpu::Buffer>,
+    _weights: Vec<WeightBuffer>,
 }
 
 struct SharedLayer {
@@ -4240,7 +4236,7 @@ impl Mimo2GpuRunner {
             )));
         }
         let budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib(DEFAULT_VRAM_BUDGET_MIB, options.low_memory)
+            crate::gpu_memory::default_vram_budget_mib(DEFAULT_VRAM_BUDGET_MIB, options.low_memory)
         });
         let prefetch = options.fast_path != MoeFastPath::Off;
         let prefill_chunk = options.prefill_chunk.unwrap_or(if options.low_memory {
@@ -6693,7 +6689,7 @@ impl Mimo2HybridRunner {
             )));
         }
         let budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib(DEFAULT_VRAM_BUDGET_MIB, options.low_memory)
+            crate::gpu_memory::default_vram_budget_mib(DEFAULT_VRAM_BUDGET_MIB, options.low_memory)
         });
         let prefetch = options.fast_path != MoeFastPath::Off;
         let cpu = Mimo2Runner::new(Arc::clone(&gguf), cfg.clone(), capacity)?;

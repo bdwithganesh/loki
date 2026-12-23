@@ -12,6 +12,8 @@
 //! candidate/topk selection and router top-k selection run on the host from
 //! compact GPU score/logit readbacks.
 
+mod prefill;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::num::NonZeroU64;
@@ -37,6 +39,7 @@ use crate::gpu::{fits_gemv4, gemv4_width, quant_gemv4_source};
 use crate::gpu_awake::GpuKeepAwake;
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_memory::WeightBuffer;
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertMatrix, ExpertView, HostExperts, RoutedExpert, VramExperts,
@@ -228,7 +231,7 @@ impl DenseKind {
 }
 
 struct DenseWeight {
-    buffer: wgpu::Buffer,
+    buffer: WeightBuffer,
     kind: DenseKind,
     #[allow(dead_code)]
     rows: usize,
@@ -1577,6 +1580,9 @@ pub struct DeepSeekV41GpuShared {
     vram: Mutex<VramCache>,
     /// Bridges the CPU phases of host-tier passes.
     awake: Option<GpuKeepAwake>,
+    /// For long prompts, if the kernels handle the shapes of the model.
+    long_chunk: Mutex<prefill::LongState>,
+    reads_chunks: bool,
     summary: DeepSeekV41GpuSummary,
     uniform_arena: wgpu::Buffer,
     uniform_stride: u64,
@@ -1695,7 +1701,7 @@ impl DeepSeekV41GpuShared {
             None
         };
         let vram_budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib(
+            crate::gpu_memory::default_vram_budget_mib(
                 DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB,
                 options.low_memory,
             )
@@ -1835,12 +1841,7 @@ impl DeepSeekV41GpuShared {
                     entry.name
                 )));
             }
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&entry.name),
-                size: entry.size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let buffer = WeightBuffer::new(&device, &entry.name, entry.size);
             queue.write_buffer(&buffer, 0, bytes);
             dense.push(DenseWeight {
                 buffer,
@@ -1906,7 +1907,9 @@ impl DeepSeekV41GpuShared {
             .iter()
             .all(|meta| meta.gate_kind != RawExpertKind::F32);
         let vram_slots = if host.is_some() && raw_experts {
-            ((vram_budget - vram_fixed) / slot_bytes).min(total_keys as u64) as usize
+            let spare = vram_budget - vram_fixed;
+            let spare = spare.saturating_sub(prefill::vram_bytes(&cfg, slot_bytes));
+            (spare / slot_bytes).min(total_keys as u64) as usize
         } else {
             0
         };
@@ -2010,7 +2013,7 @@ impl DeepSeekV41GpuShared {
             ],
         };
 
-        let shared = Arc::new(Self {
+        let mut shared = Self {
             device: Arc::clone(&device),
             queue: Arc::clone(&queue),
             cfg,
@@ -2039,6 +2042,8 @@ impl DeepSeekV41GpuShared {
             host,
             vram: Mutex::new(vram),
             awake,
+            long_chunk: Mutex::default(),
+            reads_chunks: false,
             summary,
             uniform_arena,
             uniform_stride,
@@ -2048,8 +2053,9 @@ impl DeepSeekV41GpuShared {
             capacity,
             scratch_layout,
             state_layout,
-        });
-        Ok(shared)
+        };
+        shared.reads_chunks = prefill::supported(&shared);
+        Ok(Arc::new(shared))
     }
 
     pub fn summary(&self) -> &DeepSeekV41GpuSummary {
@@ -3316,6 +3322,8 @@ pub struct DeepSeekV41GpuRunner {
     engram_emb: Vec<f32>,
     prefill_chunk: usize,
     images: PromptImages,
+    /// Where the next long prompt leaves a checkpoint.
+    mark: Option<usize>,
     #[cfg(test)]
     fail_next_readback: std::cell::Cell<bool>,
 }
@@ -3501,6 +3509,7 @@ impl DeepSeekV41GpuRunner {
             engram_emb,
             prefill_chunk: prefill_chunk.max(1),
             images: PromptImages::default(),
+            mark: None,
             #[cfg(test)]
             fail_next_readback: std::cell::Cell::new(false),
         })
@@ -3725,20 +3734,22 @@ impl DeepSeekV41GpuRunner {
                 return Err(EngineError::InvalidToken(token));
             }
         }
-        let mut idx = 0usize;
-        while idx < tokens.len() {
-            let chunk_end = (idx + self.prefill_chunk).min(tokens.len());
-            for local in idx..chunk_end {
-                let want = need_last_logits && local + 1 == tokens.len();
-                self.forward_inner(tokens[local], start_pos + local, want)?;
+        let long = tokens.len() >= prefill::MIN_TOKENS && self.reads_chunks();
+        let read = long
+            .then(|| self.prefill_long(tokens, need_last_logits))
+            .flatten();
+        match read {
+            Some(result) => result?,
+            None => {
+                for (index, &token) in tokens.iter().enumerate() {
+                    let want = need_last_logits && index + 1 == tokens.len();
+                    self.forward_inner(token, start_pos + index, want)?;
+                }
             }
-            idx = chunk_end;
         }
-        Ok(if need_last_logits {
-            Some(self.logits.clone())
-        } else {
-            None
-        })
+        // A cancelled prompt ends early.
+        let done = need_last_logits && self.pos == end;
+        Ok(done.then(|| self.logits.clone()))
     }
 
     fn forward_inner(
@@ -4481,7 +4492,7 @@ mod tests {
         O_LORA, Q_LORA, ROPE_DIM, VOCAB, WINDOW,
     };
 
-    fn small_config() -> DeepSeekV41Config {
+    pub(super) fn small_config() -> DeepSeekV41Config {
         DeepSeekV41Config {
             name: "tiny-ds41".into(),
             n_layer: LAYERS,

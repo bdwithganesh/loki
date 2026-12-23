@@ -2,9 +2,11 @@
 // with many vectors. Uses `B0`, the words of the weights, and for the IQ types
 // `TABLES`, see `gpu_gemm.rs`.
 //
-// `head_KIND` reads what the 32 weights of segment `s` of the row at word `rb`
-// share, `four_KIND` decodes weights `4 k .. 4 k + 4` of them. Quantized bits go
-// straight into the mantissa of a float in [1, 2).
+// `rows_KIND` tells where rows of a matrix at word `at` begin: counted in words, or
+// in half words for types whose rows may end within a word. `head_KIND` reads what
+// the 32 weights of segment `s` of the row at `rb` share, `four_KIND` decodes weights
+// `4 k .. 4 k + 4` of them. Quantized bits go straight into the mantissa of a float
+// in [1, 2).
 
 struct Head {
     at: vec2<u32>,
@@ -113,8 +115,8 @@ fn four_q2k(h: Head, k: u32) -> vec4<f32> {
 // Q3_K: 110-byte super-blocks with the third bit of each value apart.
 fn head_q3k(rb: u32, s: u32) -> Head {
     var h: Head;
-    let bo = (s >> 3u) * 110u;
-    let bw = rb + (bo >> 2u);
+    let bo = rb * 2u + (s >> 3u) * 110u;
+    let bw = bo >> 2u;
     let odd = (bo & 2u) != 0u;
     let j = s & 7u;
     let pair = j >> 1u;
@@ -198,7 +200,7 @@ fn four_q5k(h: Head, k: u32) -> vec4<f32> {
 // Q6_K: 210-byte super-blocks.
 fn head_q6k(rb: u32, s: u32) -> Head {
     var h: Head;
-    let bo = rb * 4u + (s >> 3u) * 210u;
+    let bo = rb * 2u + (s >> 3u) * 210u;
     let upper = (s >> 2u) & 1u;
     let quarter = s & 3u;
     let sc = half(bo + 192u + upper * 8u + quarter * 2u);
@@ -258,7 +260,7 @@ const GRID_IQ1: u32 = 1792u;
 // segment holds a 4-bit scale and four 7-bit sign masks.
 fn head_iq3_xxs(rb: u32, s: u32) -> Head {
     var h: Head;
-    let bo = rb * 4u + (s >> 3u) * 98u;
+    let bo = rb * 2u + (s >> 3u) * 98u;
     let j = s & 7u;
     let odd = (bo & 2u) == 0u;
     let at = (bo + 2u + j * 8u) >> 2u;
@@ -276,7 +278,7 @@ fn four_iq3_xxs(h: Head, k: u32) -> vec4<f32> {
 // IQ2_XXS: 66-byte super-blocks. A byte selects eight magnitudes.
 fn head_iq2_xxs(rb: u32, s: u32) -> Head {
     var h: Head;
-    let bo = rb * 4u + (s >> 3u) * 66u;
+    let bo = rb * 2u + (s >> 3u) * 66u;
     let odd = (bo & 2u) == 0u;
     let at = (bo + 2u + (s & 7u) * 8u) >> 2u;
     h.q.x = word(at, odd);
@@ -295,7 +297,7 @@ fn four_iq2_xxs(h: Head, k: u32) -> vec4<f32> {
 // are signs; 4-bit scales for 16 weights.
 fn head_iq2_xs(rb: u32, s: u32) -> Head {
     var h: Head;
-    let bo = rb * 4u + (s >> 3u) * 74u;
+    let bo = rb * 2u + (s >> 3u) * 74u;
     let j = s & 7u;
     let odd = (bo & 2u) == 0u;
     let at = (bo + 2u + j * 8u) >> 2u;
@@ -336,15 +338,39 @@ fn four_iq1_m(h: Head, k: u32) -> vec4<f32> {
     return pick(h.scale, k) * (values + vec4<f32>(delta));
 }
 
-fn row_words_f32(cols: u32) -> u32 { return cols; }
-fn row_words_q8_0(cols: u32) -> u32 { return (cols >> 5u) * 34u / 4u; }
-fn row_words_q2k(cols: u32) -> u32 { return (cols >> 8u) * 21u; }
-fn row_words_q3k(cols: u32) -> u32 { return (cols >> 8u) * 110u / 4u; }
-fn row_words_q4k(cols: u32) -> u32 { return (cols >> 8u) * 36u; }
-fn row_words_q5k(cols: u32) -> u32 { return (cols >> 8u) * 44u; }
-fn row_words_q6k(cols: u32) -> u32 { return (cols >> 8u) * 210u / 4u; }
-fn row_words_iq4_xs(cols: u32) -> u32 { return (cols >> 8u) * 34u; }
-fn row_words_iq3_xxs(cols: u32) -> u32 { return (cols >> 8u) * 98u / 4u; }
-fn row_words_iq2_xxs(cols: u32) -> u32 { return (cols >> 8u) * 66u / 4u; }
-fn row_words_iq2_xs(cols: u32) -> u32 { return (cols >> 8u) * 74u / 4u; }
-fn row_words_iq1_m(cols: u32) -> u32 { return (cols >> 8u) * 14u; }
+fn rows_f32(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(at) + row * (cols);
+}
+fn rows_q8_0(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(at) + row * ((cols >> 5u) * 34u / 4u);
+}
+fn rows_q2k(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(at) + row * ((cols >> 8u) * 21u);
+}
+fn rows_q3k(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(2u * at) + row * ((cols >> 8u) * 55u);
+}
+fn rows_q4k(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(at) + row * ((cols >> 8u) * 36u);
+}
+fn rows_q5k(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(at) + row * ((cols >> 8u) * 44u);
+}
+fn rows_q6k(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(2u * at) + row * ((cols >> 8u) * 105u);
+}
+fn rows_iq4_xs(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(at) + row * ((cols >> 8u) * 34u);
+}
+fn rows_iq3_xxs(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(2u * at) + row * ((cols >> 8u) * 49u);
+}
+fn rows_iq2_xxs(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(2u * at) + row * ((cols >> 8u) * 33u);
+}
+fn rows_iq2_xs(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(2u * at) + row * ((cols >> 8u) * 37u);
+}
+fn rows_iq1_m(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(at) + row * ((cols >> 8u) * 14u);
+}

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{join_rotary_pairs, KvCacheType};
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_memory::WeightBuffer;
 use crate::muse_glimmer::config::{
     source_rotary_split_half, MuseGlimmerConfig, MuseGlimmerGpuSummary, RING_MARGIN,
 };
@@ -362,7 +363,7 @@ impl MatrixKind {
 }
 
 struct GpuMatrix {
-    buffer: Arc<wgpu::Buffer>,
+    buffer: Arc<WeightBuffer>,
     kind: MatrixKind,
     rows: usize,
     cols: usize,
@@ -1082,7 +1083,7 @@ fn write_bytes(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u64, data: &[
 }
 
 fn load_matrix(
-    device: &wgpu::Device,
+    device: &Arc<wgpu::Device>,
     uploads: &mut UploadQueue<'_>,
     gguf: &GgufFile,
     name: &str,
@@ -1130,12 +1131,7 @@ fn load_matrix(
         limits.max_buffer_size,
         limits.max_storage_buffer_binding_size as u64,
     )?;
-    let buffer = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(name),
-        size: buffer_len,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    }));
+    let buffer = Arc::new(WeightBuffer::new(device, name, buffer_len));
     uploads.write(&buffer, 0, &bytes);
     Ok(GpuMatrix {
         buffer,
@@ -1175,7 +1171,7 @@ fn matrix_bytes<'a>(
 /// Fuse matrices that share storage type/columns/row stride into one buffer of
 /// concatenated rows so one GEMV produces all their contiguous outputs.
 fn try_fuse_matrices(
-    device: &wgpu::Device,
+    device: &Arc<wgpu::Device>,
     uploads: &mut UploadQueue<'_>,
     gguf: &GgufFile,
     specs: &[(&str, usize, usize)],
@@ -1240,12 +1236,7 @@ fn try_fuse_matrices(
         limits.max_buffer_size,
         limits.max_storage_buffer_binding_size as u64,
     )?;
-    let buffer = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("muse-fused-matrix"),
-        size: buffer_len,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    }));
+    let buffer = Arc::new(WeightBuffer::new(device, "muse-fused-matrix", buffer_len));
     // Write each source tensor straight into its row range instead of
     // materializing a second full concatenated copy on the host.
     let mut offset = 0u64;
@@ -2103,7 +2094,7 @@ impl MuseGlimmerGpuRunner {
         vram_budget_mib: Option<u64>,
     ) -> Result<Self, EngineError> {
         let budget_mib = vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib(DEFAULT_MUSE_VRAM_BUDGET_MIB, false)
+            crate::gpu_memory::default_vram_budget_mib(DEFAULT_MUSE_VRAM_BUDGET_MIB, false)
         });
         let shared = MuseGlimmerGpuShared::new(gguf, cfg, capacity, 1, gpu_layers, budget_mib)?;
         shared.create_runner()
@@ -2891,7 +2882,7 @@ impl MuseGlimmerHybridRunner {
             )));
         }
         let budget_mib = vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib(DEFAULT_MUSE_VRAM_BUDGET_MIB, false)
+            crate::gpu_memory::default_vram_budget_mib(DEFAULT_MUSE_VRAM_BUDGET_MIB, false)
         });
         let cpu =
             MuseGlimmerRunner::new_range(Arc::clone(&gguf), cfg.clone(), capacity, gpu_layers)?;

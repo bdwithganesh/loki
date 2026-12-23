@@ -1,14 +1,17 @@
 //! Dense part of the MiniMax-M3 forward pass on the GPU.
 //!
 //! Projections, norms, routers, shared experts and the output head read the same
-//! weights for every token, so they are kept in VRAM. The MSA block selection and
-//! attention stay on the CPU next to the K/V cache, and so do the routed experts
-//! next to their RAM tier. Every layer therefore takes two round trips: the
-//! attention inputs come back after [`DensePass::project`], the expert inputs and
-//! router scores after [`DensePass::feed_forward`]. The residual stream never
-//! leaves the GPU.
+//! weights for every token, so they are kept in VRAM. The routed experts stay next
+//! to their RAM tier: the expert inputs and router scores of a layer come back
+//! after [`DensePass::feed_forward`]. The attention runs in [`attention`], next to
+//! a [`GpuCache`] for every sequence. Shapes that its kernels do not handle leave
+//! it to the CPU, which costs another round trip per layer for its inputs
+//! ([`DensePass::project`]). The residual stream never leaves the GPU.
+
+mod attention;
 
 use std::ops::Range;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use loki_gguf::{GgmlType, GgufFile};
@@ -19,12 +22,16 @@ use crate::gpu::{
 };
 use crate::gpu_awake::{Awake, GpuKeepAwake};
 use crate::gpu_gemm::{self, DenseParams};
+use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::ExpertStream;
 use crate::host_experts::{HostExperts, RoutedExpert, MAX_PROMPT_CHUNK};
 use crate::minimaxm3::config::MinimaxM3Config;
 use crate::minimaxm3::runner::{Projections, PREFILL_CHUNK};
 use crate::planner::{DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::EngineError;
+
+use attention::AttentionKernels;
+pub(crate) use attention::GpuCache;
 
 /// Distance between parameter blocks; every adapter supports this alignment.
 const PARAMS_STRIDE: usize = 256;
@@ -75,6 +82,7 @@ struct Matrix {
     kind: &'static str,
     pipeline: usize,
     bindings: wgpu::BindGroup,
+    _weights: WeightBuffer,
 }
 
 enum FeedForward {
@@ -97,10 +105,18 @@ struct LayerWeights {
     ffn: FeedForward,
 }
 
+#[derive(Clone, Copy)]
+enum Bindings {
+    /// Of the elementwise steps.
+    Steps,
+    Matrix(usize),
+    /// Of the caches of the sequence and layer at hand.
+    Cache,
+}
+
 struct Dispatch {
     pipeline: usize,
-    /// Matrix whose bind group is used; `None` for the elementwise steps.
-    matrix: Option<usize>,
+    bindings: Bindings,
     params: u32,
     groups: (u32, u32, u32),
 }
@@ -108,6 +124,8 @@ struct Dispatch {
 #[derive(Default)]
 struct LayerPlan {
     project: Vec<Dispatch>,
+    /// Norms and rotations of the attention inputs, if the GPU does them.
+    rotate: Vec<Dispatch>,
     feed_forward: Vec<Dispatch>,
     /// Router of the next layer on this layer's residual, to predict its experts.
     predict: Vec<Dispatch>,
@@ -129,6 +147,11 @@ struct Regions {
     up: usize,
     ffn_output: usize,
     routed: usize,
+    /// Sines and cosines of the positions.
+    rotation: usize,
+    /// Blocks that the queries look at.
+    lists: usize,
+    block_scores: usize,
     logits: usize,
     total: usize,
 }
@@ -155,8 +178,12 @@ impl Regions {
             up: take(ff),
             ffn_output: take(hidden),
             routed: take(hidden),
+            rotation: take(cfg.rope_dim.next_multiple_of(4)),
+            lists: take(cfg.n_head_kv * cfg.indexer_top_k.next_multiple_of(4)),
             ..Self::default()
         };
+        regions.block_scores = total;
+        total += attention::SCORE_FLOATS;
         regions.logits = total;
         regions.total = total + cfg.n_vocab;
         regions
@@ -179,6 +206,8 @@ struct Plan {
     regions: Regions,
     layers: Vec<LayerPlan>,
     head: Vec<Dispatch>,
+    /// Attention of the pass; the same for every layer.
+    attend: Vec<Dispatch>,
 }
 
 /// Inputs of the routed experts of a chunk, one row per token.
@@ -203,11 +232,16 @@ pub(crate) struct DenseGpu {
     /// Kernels of [`gpu_gemm::dense`] per kind of weights.
     gemm: Vec<(&'static str, usize)>,
     op_bindings: wgpu::BindGroup,
+    attention: Option<AttentionKernels>,
+    norms: wgpu::Buffer,
     params: wgpu::Buffer,
     scratch: wgpu::Buffer,
     readback: wgpu::Buffer,
     weight_bytes: u64,
     awake: Option<GpuKeepAwake>,
+    /// VRAM that may be used, and how much of it is.
+    budget: u64,
+    used: Arc<AtomicU64>,
     /// Most tokens of a pass.
     chunk: usize,
     /// Plan of the last pass; the lock is held while a pass runs.
@@ -231,13 +265,18 @@ const RMS_NORM: usize = 0;
 const RESIDUAL: usize = 1;
 const SWIGLU: usize = 2;
 
-/// Dispatches per layer that do not depend on the token count, rounded up.
-const FIXED_OPS: usize = 8;
+/// Dispatches per layer next to the matrix products, rounded up.
+const FIXED_OPS: usize = 12;
 /// Matrix products per layer.
 const MATRIX_OPS: usize = 11;
 
-fn params_bytes(cfg: &MinimaxM3Config) -> usize {
+/// Where the parameters start that depend on the position.
+fn attend_params(cfg: &MinimaxM3Config) -> usize {
     ((MATRIX_OPS + FIXED_OPS) * cfg.n_layer + FIXED_OPS) * PARAMS_STRIDE
+}
+
+fn params_bytes(cfg: &MinimaxM3Config) -> usize {
+    attend_params(cfg) + attention::MAX_DISPATCHES * PARAMS_STRIDE
 }
 
 fn readback_floats(cfg: &MinimaxM3Config, tokens: usize) -> usize {
@@ -256,7 +295,7 @@ fn is_dense_matrix(name: &str) -> bool {
 }
 
 struct Loader<'a> {
-    device: &'a wgpu::Device,
+    device: &'a Arc<wgpu::Device>,
     queue: &'a wgpu::Queue,
     gguf: &'a GgufFile,
     layout: &'a wgpu::BindGroupLayout,
@@ -333,14 +372,12 @@ impl Loader<'_> {
             )));
         }
         let bytes = self.gguf.tensor_bytes(name)?;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(name),
-            size: bytes.len() as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: true,
-        });
-        copy_parallel(bytes, &mut buffer.slice(..).get_mapped_range_mut());
-        buffer.unmap();
+        let buffer = WeightBuffer::new(self.device, name, bytes.len() as u64);
+        let size = wgpu::BufferSize::new(bytes.len() as u64);
+        let view = size.and_then(|size| self.queue.write_buffer_with(&buffer, 0, size));
+        let mut view = view.ok_or_else(|| gpu_err(format!("no memory to upload '{name}'")))?;
+        copy_parallel(bytes, &mut view);
+        drop(view);
         // Releases the staging memory of the previous uploads.
         self.queue.submit(None);
         self.device.poll(wgpu::Maintain::Poll);
@@ -366,6 +403,7 @@ impl Loader<'_> {
                 self.scratch,
                 self.tables,
             ),
+            _weights: buffer,
         });
         Ok(self.matrices.len() - 1)
     }
@@ -419,9 +457,13 @@ impl Drop for ErrorScope<'_> {
     }
 }
 
+fn default_budget_mib() -> u64 {
+    crate::gpu_memory::default_vram_budget_mib(DEFAULT_VRAM_BUDGET_MIB, false)
+}
+
 /// Whether an adapter is present and the dense weights fit the VRAM budget.
 pub(crate) fn usable(gguf: &GgufFile, cfg: &MinimaxM3Config, vram_budget_mib: Option<u64>) -> bool {
-    let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+    let budget_mib = vram_budget_mib.unwrap_or_else(default_budget_mib);
     let filter = std::env::var("LOKI_GPU_ADAPTER").unwrap_or_default();
     DenseGpu::required_bytes(gguf, cfg, PREFILL_CHUNK) <= budget_mib.saturating_mul(MIB)
         && list_adapters()
@@ -454,7 +496,7 @@ impl DenseGpu {
         cfg: &MinimaxM3Config,
         vram_budget_mib: Option<u64>,
     ) -> Result<Self, EngineError> {
-        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+        let budget_mib = vram_budget_mib.unwrap_or_else(default_budget_mib);
         let budget = budget_mib.saturating_mul(MIB);
         let required = Self::required_bytes(gguf, cfg, PREFILL_CHUNK);
         if required > budget {
@@ -488,7 +530,8 @@ impl DenseGpu {
         loop {
             let chunk_now = chunk.max(PREFILL_CHUNK);
             let scope = ErrorScope::new(&device);
-            let gpu = Self::load(gguf, cfg, adapter.name.clone(), &device, &queue, chunk_now);
+            let name = adapter.name.clone();
+            let gpu = Self::load(gguf, cfg, name, &device, &queue, chunk_now, budget);
             match scope.finish().and(gpu) {
                 // Other programs may use a part of the budget.
                 Err(_) if chunk_now > PREFILL_CHUNK => chunk = chunk_now / 4,
@@ -497,6 +540,7 @@ impl DenseGpu {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load(
         gguf: &GgufFile,
         cfg: &MinimaxM3Config,
@@ -504,6 +548,7 @@ impl DenseGpu {
         device: &Arc<wgpu::Device>,
         queue: &Arc<wgpu::Queue>,
         chunk: usize,
+        budget: u64,
     ) -> Result<Self, EngineError> {
         let storage = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -578,6 +623,7 @@ impl DenseGpu {
         if norms.len() != (2 * cfg.n_layer + 1) * cfg.n_embd {
             return Err(gpu_err("unexpected norm weight length"));
         }
+        norms.extend(attention::norm_weights(gguf, cfg)?);
         let norms_buffer = buffer(
             "loki-minimaxm3-norms",
             norms.len() * 4,
@@ -677,8 +723,12 @@ impl DenseGpu {
             gemm.push((kind, pipelines.len()));
             pipelines.push(pipeline(&module, "dense"));
         }
+        let attention = AttentionKernels::new(device, cfg, &mut pipelines);
         Ok(Self {
             gemm,
+            attention,
+            budget,
+            used: Arc::new(AtomicU64::new(Self::required_bytes(gguf, cfg, chunk))),
             op_bindings: bindings(device, &layout, &params, &norms_buffer, &scratch, &tables),
             awake: GpuKeepAwake::new(device, queue),
             device: Arc::clone(device),
@@ -689,6 +739,7 @@ impl DenseGpu {
             matrices,
             layers,
             head,
+            norms: norms_buffer,
             params,
             scratch,
             readback,
@@ -712,11 +763,13 @@ impl DenseGpu {
         self.chunk
     }
 
-    /// Start a forward pass on the embedded tokens `x`. For long chunks, the GPU
-    /// can take a part of the routed experts from `host`.
+    /// Start a forward pass on the embedded tokens `x`, whose first position is
+    /// `start`. For long chunks, the GPU can take a part of the routed experts from
+    /// `host`.
     pub(crate) fn begin(
         &self,
         x: &[f32],
+        start: usize,
         host: Option<&HostExperts>,
     ) -> Result<DensePass<'_>, EngineError> {
         let tokens = x.len() / self.cfg.n_embd;
@@ -735,6 +788,9 @@ impl DenseGpu {
             };
             *plan = Some(planner.plan());
             self.queue.write_buffer(&self.params, 0, &planner.params);
+        }
+        if let (Some(kernels), Some(plan)) = (&self.attention, plan.as_mut()) {
+            plan.attend = self.plan_attention(kernels, &plan.regions, start, tokens);
         }
         let stream = host.filter(|_| tokens > STREAM_MIN_TOKENS).map(|host| {
             let mut stream = self.stream.lock().unwrap_or_else(|p| p.into_inner());
@@ -825,7 +881,7 @@ impl Planner<'_> {
         };
         out.push(Dispatch {
             pipeline,
-            matrix: Some(matrix),
+            bindings: Bindings::Matrix(matrix),
             params,
             groups,
         });
@@ -852,7 +908,7 @@ impl Planner<'_> {
         ]);
         out.push(Dispatch {
             pipeline: op,
-            matrix: None,
+            bindings: Bindings::Steps,
             params,
             groups: if op == RMS_NORM {
                 (tokens as u32, 1, 1)
@@ -915,6 +971,9 @@ impl Planner<'_> {
             for (matrix, y) in weights.projections.into_iter().zip(at.projections) {
                 self.product(out, matrix, at.normed, y, tokens);
             }
+            if let Some(kernels) = &gpu.attention {
+                self.rotate(&mut plan.rotate, kernels, layer);
+            }
 
             let out = &mut plan.feed_forward;
             self.product(out, weights.output, at.attention, at.added, tokens);
@@ -955,6 +1014,7 @@ impl Planner<'_> {
             regions: at,
             layers,
             head,
+            attend: Vec::new(),
         }
     }
 }
@@ -992,7 +1052,12 @@ impl DensePass<'_> {
     }
 
     /// Submit the dispatches, followed by the copies.
-    fn submit(&self, lists: &[&[Dispatch]], copies: &[Copy<'_>]) -> wgpu::SubmissionIndex {
+    fn submit(
+        &self,
+        lists: &[&[Dispatch]],
+        cache: Option<&wgpu::BindGroup>,
+        copies: &[Copy<'_>],
+    ) -> wgpu::SubmissionIndex {
         let gpu = self.gpu;
         let mut encoder = gpu
             .device
@@ -1005,9 +1070,10 @@ impl DensePass<'_> {
                     pass.set_pipeline(&gpu.pipelines[dispatch.pipeline]);
                     current = dispatch.pipeline;
                 }
-                let bindings = match dispatch.matrix {
-                    Some(matrix) => &gpu.matrices[matrix].bindings,
-                    None => &gpu.op_bindings,
+                let bindings = match dispatch.bindings {
+                    Bindings::Matrix(matrix) => &gpu.matrices[matrix].bindings,
+                    Bindings::Steps => &gpu.op_bindings,
+                    Bindings::Cache => cache.expect("a pass with attention has a cache"),
                 };
                 pass.set_bind_group(0, bindings, &[dispatch.params]);
                 let (x, y, z) = dispatch.groups;
@@ -1055,6 +1121,7 @@ impl DensePass<'_> {
         let start = plan.regions.projections[0];
         let submission = self.submit(
             &[&plan.layers[layer].project],
+            None,
             &[(start..plan.regions.attention, &self.gpu.readback)],
         );
         let len = plan.regions.attention - start;
@@ -1077,7 +1144,29 @@ impl DensePass<'_> {
     pub(crate) fn dense_feed_forward(&mut self, layer: usize, attention: &[f32]) {
         let plan = self.plan();
         self.upload(plan.regions.attention, attention);
-        self.submit(&[&plan.layers[layer].feed_forward], &[]);
+        self.submit(&[&plan.layers[layer].feed_forward], None, &[]);
+    }
+
+    /// A whole dense layer, with the attention on the GPU.
+    pub(crate) fn dense_layer(&mut self, layer: usize, cache: &GpuCache) {
+        let plan = self.plan();
+        let at = &plan.layers[layer];
+        let lists = [&*at.project, &at.rotate, &plan.attend, &at.feed_forward];
+        self.submit(&lists, Some(cache.bindings(layer)), &[]);
+    }
+
+    /// Like [`Self::feed_forward`], but starting with the attention.
+    pub(crate) fn sparse_layer(
+        &mut self,
+        layer: usize,
+        cache: &GpuCache,
+        predict: bool,
+        out: &mut ExpertInputs,
+    ) -> Result<(), EngineError> {
+        let plan = self.plan();
+        let at = &plan.layers[layer];
+        let lists = [&*at.project, &at.rotate, &plan.attend, &at.feed_forward];
+        self.expert_inputs(layer, &lists, Some(cache.bindings(layer)), predict, out)
     }
 
     /// Add the attention output of a sparse layer and run its shared expert.
@@ -1091,8 +1180,22 @@ impl DensePass<'_> {
         out: &mut ExpertInputs,
     ) -> Result<(), EngineError> {
         let plan = self.plan();
+        self.upload(plan.regions.attention, attention);
+        let lists = [&*plan.layers[layer].feed_forward];
+        self.expert_inputs(layer, &lists, None, predict, out)
+    }
+
+    /// Submit `lists`, which end with the inputs of the routed experts of `layer`.
+    fn expert_inputs(
+        &self,
+        layer: usize,
+        lists: &[&[Dispatch]],
+        cache: Option<&wgpu::BindGroup>,
+        predict: bool,
+        out: &mut ExpertInputs,
+    ) -> Result<(), EngineError> {
+        let plan = self.plan();
         let at = plan.regions;
-        self.upload(at.attention, attention);
         let predict: &[Dispatch] = if predict {
             &plan.layers[layer].predict
         } else {
@@ -1107,7 +1210,8 @@ impl DensePass<'_> {
         if let Some(stream) = self.stream() {
             copies.push((at.ffn_input..at.router, stream.inputs()));
         }
-        let submission = self.submit(&[&plan.layers[layer].feed_forward, predict], &copies);
+        let lists: Vec<&[Dispatch]> = lists.iter().copied().chain([predict]).collect();
+        let submission = self.submit(&lists, cache, &copies);
         self.read(submission, end - at.ffn_input, |values| {
             let (x, scores) = values.split_at(at.router - at.ffn_input);
             let (router, predicted) = scores.split_at(at.predicted - at.router);
@@ -1155,7 +1259,7 @@ impl DensePass<'_> {
         let plan = self.plan();
         let (start, len) = (plan.regions.logits, self.gpu.cfg.n_vocab);
         let copies = [(start..start + len, &self.gpu.readback)];
-        let submission = self.submit(&[&plan.head], &copies);
+        let submission = self.submit(&[&plan.head], None, &copies);
         self.read(submission, len, |values| {
             out.clear();
             out.extend_from_slice(values);

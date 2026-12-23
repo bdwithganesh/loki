@@ -23,6 +23,7 @@ use wgpu::util::DeviceExt;
 
 use crate::config::{split_rotary_pairs, GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::build_rope_freqs;
+use crate::gpu_memory::WeightBuffer;
 use crate::kv_page::{KvPagingRequest, KvPagingStats, RestoreKvFailure};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model};
 use crate::EngineError;
@@ -1313,7 +1314,7 @@ pub(crate) struct GpuShared {
     batch_pipelines: BatchPipelines,
     aux: wgpu::Buffer,
     dummy_weight: wgpu::Buffer,
-    weights: Vec<wgpu::Buffer>,
+    weights: Vec<WeightBuffer>,
     weight_index: HashMap<String, usize>,
     layer_aux: Vec<LayerAux>,
     embed_idx: usize,
@@ -1599,7 +1600,7 @@ pub fn list_adapters() -> Vec<GpuAdapterInfo> {
         .collect()
 }
 
-fn pick_adapter() -> Result<(wgpu::Adapter, GpuAdapterInfo), String> {
+pub(crate) fn pick_adapter() -> Result<(wgpu::Adapter, GpuAdapterInfo), String> {
     let instance = create_instance();
     let mut adapters: Vec<(wgpu::Adapter, GpuAdapterInfo)> = instance
         .enumerate_adapters(wgpu::Backends::PRIMARY)
@@ -3060,7 +3061,7 @@ impl GpuShared {
                 weight_names.push(format!("blk.{l}.{suffix}"));
             }
         }
-        let mut weight_buffers: Vec<wgpu::Buffer> = Vec::with_capacity(weight_names.len());
+        let mut weight_buffers: Vec<WeightBuffer> = Vec::with_capacity(weight_names.len());
         let mut weight_index: HashMap<String, usize> = HashMap::with_capacity(weight_names.len());
         for name in &weight_names {
             let mut values = gguf
@@ -3096,11 +3097,7 @@ impl GpuShared {
                         max_buffer / (1024 * 1024)
                     ));
                 }
-                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(name),
-                    contents: bytemuck::cast_slice(&words),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
+                let buf = WeightBuffer::init(&device, &queue, name, bytemuck::cast_slice(&words));
                 (buf, bytes)
             } else if weight_q8 {
                 let info = gguf
@@ -3119,11 +3116,7 @@ impl GpuShared {
                         max_buffer / (1024 * 1024)
                     ));
                 }
-                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(name),
-                    contents: bytemuck::cast_slice(&words),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
+                let buf = WeightBuffer::init(&device, &queue, name, bytemuck::cast_slice(&words));
                 (buf, bytes)
             } else {
                 let bytes = (values.len() as u64)
@@ -3137,11 +3130,7 @@ impl GpuShared {
                         max_buffer / (1024 * 1024)
                     ));
                 }
-                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(name),
-                    contents: bytemuck::cast_slice(&values),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
+                let buf = WeightBuffer::init(&device, &queue, name, bytemuck::cast_slice(&values));
                 (buf, bytes)
             };
             let _ = bytes;
