@@ -1009,10 +1009,19 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   method callbacks and tool-call argument normalization; `ThinkParser` handles
   `<mm:think>`/`</mm:think>` and stray closing markers; serve `/v1/chat/completions` and
   `/v1/messages` switch to the MiniMax XML tool-call parser for this architecture (streaming and
-  non-streaming). Deferred and rejected clearly: GPU/hybrid, DSpark drafting/speculation,
-  persistent prompt-cache snapshots, slot snapshots, paged KV, int8 KV, GPU MoE options, vision
-  `mmproj` (inspect-only not-loadable) and DSpark safetensors (inspect-only). Details, parity
-  tolerances and measured throughput are in [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md).
+  non-streaming). Multimodal image input is implemented through a `clip` `mmproj` sidecar
+  with `clip.projector_type = minimax_m3`: `--mmproj PATH`/`LOKI_MMPROJ` validates the tower
+  inventory and the text-width match at load; `--image`/OpenAI `image_url`/`input_image` or
+  Anthropic image blocks (data: URL or local PNG/JPEG path, strict size/pixel/request caps)
+  preprocess and encode images on the CPU and inject projected rows at the prompt's image-token
+  positions; `ModelInfo.vision` and `/props` report the vision summary and `modalities.vision`.
+  `loki inspect` parses/validates `clip` mmproj GGUFs and reports the summary + support hint
+  (inspect-only as a standalone model). Other projector families (`qwen3vl_merger`, `glm5v`)
+  and video are rejected/deferred with clear errors. Deferred and rejected clearly: GPU/hybrid,
+  DSpark drafting/speculation, persistent prompt-cache snapshots, slot snapshots, paged KV,
+  int8 KV, GPU MoE options and DSpark safetensors (inspect-only). Details, parity tolerances,
+  limits and measured throughput are in [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md) and
+  [docs/VISION.md](VISION.md).
 
 ## Quick start
 
@@ -1129,6 +1138,7 @@ Custom files can be downloaded with
 .\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
 # optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N|auto
 #           --kv-type f16|int8     --vram-budget-mib 12288
+#           --mmproj PATH          (multimodal projector for minimaxm31_sakura; LOKI_MMPROJ)
 #           --speculative off|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 #           --prompt-cache-dir DIR --slot-save-path DIR
 #           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
@@ -1142,10 +1152,10 @@ Custom files can be downloaded with
 
 Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-budget-mib`,
 `--speculative`, `--draft-model`, `--draft-max`, `--kv-page-dir`, `--kv-pool-mib`,
-`--kv-page-kib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format`) also read `LOKI_DEVICE`,
+`--kv-page-kib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format`, `--mmproj`) also read `LOKI_DEVICE`,
 `LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`,
 `LOKI_SPECULATIVE`, `LOKI_DRAFT_MODEL`, `LOKI_DRAFT_MAX`, `LOKI_KV_PAGE_DIR`, `LOKI_KV_POOL_MIB`,
-`LOKI_KV_PAGE_KIB`, `LOKI_MOE_EXPERT_CACHE_MIB`, `LOKI_HOST_EXPERT_CACHE_MIB`, `LOKI_MIMO2_PREFILL_CHUNK`, `LOKI_MOE_EXPERT_FORMAT`; `--draft-model` accepts
+`LOKI_KV_PAGE_KIB`, `LOKI_MOE_EXPERT_CACHE_MIB`, `LOKI_HOST_EXPERT_CACHE_MIB`, `LOKI_MIMO2_PREFILL_CHUNK`, `LOKI_MOE_EXPERT_FORMAT`, `LOKI_MMPROJ`; `loki run` also accepts repeatable `--image PATH` (PNG/JPEG; one `U+FFFC` placeholder per image; placeholders are prepended when omitted); `--draft-model` accepts
 a path, catalog id, or file name inside `--models-dir`
 (resolved before the server config is built). Serve-only `--prompt-cache-dir DIR` and
 `--slot-save-path DIR` read `LOKI_PROMPT_CACHE_DIR` and `LOKI_SLOT_SAVE_PATH`; the startup log
@@ -1204,10 +1214,10 @@ curl http://127.0.0.1:8080/completion \
 | `POST /v1/cache/clear` | serialized against request admission and run on `spawn_blocking`; returns `409 cache_busy` while a request is running; enters a clearing epoch, cancels queued autosaves, waits out an in-flight snapshot, clears all slot prefix caches and (when `--prompt-cache-dir` is set) removes the model's auto-persist files |
 | `GET /v1/models`, `GET /v1/models/{id}` | model alias, context limits, modalities, `meta` |
 | `GET /v1/models/{id}/residency` | reports the model as `resident` (suspend unsupported) |
-| `POST /v1/chat/completions` | OpenAI chat, JSON or SSE, `stream_options.include_usage`, `logprobs`/`top_logprobs`, `logit_bias`, `response_format` JSON subset |
+| `POST /v1/chat/completions` | OpenAI chat, JSON or SSE, `stream_options.include_usage`, `logprobs`/`top_logprobs`, `logit_bias`, `response_format` JSON subset; `image_url`/`input_image`/`image` content parts (data URL or local path) when the server has a vision `--mmproj` |
 | `POST /v1/completions` | OpenAI legacy completions (`echo`, stop, legacy `logprobs`, `logit_bias`, SSE) |
 | `POST /completion`, `/completions` | llama.cpp native completion (string or token prompt, SSE) |
-| `POST /v1/messages` | Anthropic Messages (text/thinking blocks, SSE, stop sequences) |
+| `POST /v1/messages` | Anthropic Messages (text/thinking/image blocks, SSE, stop sequences); image blocks accept base64/url data URLs or local paths when the server has a vision `--mmproj` |
 | `POST /v1/messages/count_tokens` | token count of the rendered Anthropic prompt |
 | `POST /tokenize`, `POST /detokenize` | tokenizer in llama.cpp shape |
 | `POST /apply-template` | renders a chat body to `{"prompt": ...}` |
@@ -1977,8 +1987,8 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `deepseek_v41` has an explicit wgpu hybrid runner with host-gathered Engram and host-staged
   routed experts, `muse-glimmer` has a wgpu GPU/hybrid prefix runner, and `glm5-next` has CPU +
   wgpu hybrid GPU/prefix-hybrid backends). `minimaxm31_sakura` is CPU-only
-  (DSpark/MTP/NextN drafting, vision `mmproj`, paged/int8 KV, snapshots
-  and speculation are deferred; GLM-5.3-Flash block 45 and vision are skipped/deferred; MiniMax rejects contexts above
+  (vision `mmproj` image input via the `minimax_m3` tower is supported on the CPU; DSpark/MTP/NextN
+  drafting, paged/int8 KV, snapshots and speculation are deferred; GLM-5.3-Flash block 45 and vision are skipped/deferred; MiniMax rejects contexts above
   32768 tokens per slot; Muse-Glimmer ATEM output parsing is deferred). `muse-glimmer` has a
   CPU backend and a wgpu GPU/hybrid prefix runner (see [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). Dense weights are re-encoded at load time to
   packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale, 9 bits/value)
@@ -2003,7 +2013,8 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   tables or non-DeepSeek text containers), legacy GGML and ONNX files and split GGUF checkpoints
   without an adapter are inspect-only with clear hints; `loki convert` supports the same Qwen4
   legacy v3 containers and rejects the DeepSeek two-container pair with a clear hint.
-  `minimaxm31_sakura` is supported on the CPU backend only; `qwen4exp` adds
+  `minimaxm31_sakura` is supported on the CPU backend only (with optional CPU vision
+  `mmproj` sidecar for image input, [docs/VISION.md](VISION.md)); `qwen4exp` adds
   the wgpu hybrid runner (dense weights/state/routed-expert cache in VRAM, PLE table/routing on
   the CPU, no full-GPU claim), `mimo2` supports CPU and GPU/hybrid execution, `deepseek_v41` adds
   an explicit wgpu hybrid runner (GPU dense/attention/indexer/mHC/raw-expert/Engram projection +
@@ -2015,7 +2026,7 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)); GPU/hybrid execution for the other
   dedicated backends, MTP/NextN/DSpark drafting (including the validated GLM-5.3-Flash block
   45), batched Muse-Glimmer prompt prefill, paged KV, snapshots, int8 KV, partial per-layer
-  offload for the non-prefix backends and vision are deferred and rejected at load
+  offload for the non-prefix backends and other-model vision/video are deferred and rejected at load
   (`mimo2` and `muse-glimmer` are GGUF-only; `muse-glimmer` native ATEM output parsing is
   deferred; MiniMax-M3 rejects contexts above 32768 tokens per slot).
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
@@ -2298,7 +2309,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   bound (all GPU runners reject `min_uniform_buffer_offset_alignment > 4096` bytes up front in
   `GpuShared::new`).
 - No KV quantization beyond f16/int8 (no fp8/fp4/KIVI), slot save/restore, speculative decoding,
-  LoRA, reranking, vision/audio, Responses API, embeddings, multi-model router, or WebUI.
+  LoRA, reranking, video/audio, Responses API, embeddings, multi-model router, or WebUI.
+  Image input is limited to the MiniMax-M3 `minimax_m3` vision tower (`--mmproj`/`--image`,
+  OpenAI/Anthropic image content); other towers and the llama-compatible completion endpoint
+  remain text-only.
 - **Structured output is a constrained-decoding subset (OpenAI `/v1/chat/completions` only):**
   `response_format` supports `json_object` and the JSON Schema subset listed under Features.
   General context-free grammars/regex, banned scripts/words, `$ref`/`$defs`, `pattern`, `format`,

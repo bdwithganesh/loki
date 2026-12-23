@@ -57,6 +57,11 @@ minimal Win32 kernel32 bindings.
 - **Deep model coverage.** Dedicated adapters for `qwen4exp`, `mimo2`, `muse-glimmer`,
   `deepseek_v41`, `glm5-next`, and `minimaxm31_sakura`, plus dense/MoE families
   (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`). See [Supported Models](#supported-models).
+- **Multimodal image input.** `--mmproj PATH` / `LOKI_MMPROJ` loads a validated `clip`
+  projection GGUF for `minimaxm31_sakura`; `--image` and OpenAI/Anthropic image content
+  (`data:` URL or local PNG/JPEG path) run the pure-Rust CPU MiniMax-M3 vision tower with
+  bounded 12 GB-friendly limits and inject projected embeddings at image-token positions;
+  other towers and video remain deferred. See [`docs/VISION.md`](docs/VISION.md).
 - **Serving built in.** OpenAI `/v1/chat/completions`, `/v1/completions`, Anthropic `/v1/messages`,
   SSE streaming, tools, JSON-schema constrained decoding, `logprobs`, `logit_bias`, slots,
   snapshots, prompt autosave, metrics, and health endpoints.
@@ -73,7 +78,7 @@ minimal Win32 kernel32 bindings.
 | `muse-glimmer` | Muse-Glimmer 1.5 30B | CPU + wgpu GPU/hybrid | Dense 52-layer IQ4_XS/Q5_K/Q6_K/F32 GGUF; 39 sliding + 13 full NoPE layers; untied head + logit softcap; prefix-hybrid GPU/CPU split (50/52 layers on 16 GB) |
 | `deepseek_v41` | DeepSeek-V4.1-Flash-1214 | CPU + wgpu hybrid GPU | Legacy v3 `.ninfer` pair: main text model (137.9 GiB) + Engram table companion (103.3 GiB); sparse compressed attention + indexer, mHC, 384-expert top-6, Engram lookups; full 40-layer GPU forward with host expert/Engram tiers |
 | `glm5-next` | GLM-5.3-Flash | CPU + wgpu GPU/hybrid | Split GGUF (4 shards, 147.5 GB Q3_K_XL); 45 text layers: 34 KDA + 11 MLA/DSA indexer, mHC Sinkhorn, 288-expert top-8 MoE; MTP block 45 validated/skipped; sparse-prefix GPU/hybrid with VRAM + host-RAM expert caches; real-weight PyTorch parity probes |
-| `minimaxm31_sakura` | MiniMax-M3.1-Flash | CPU (GPU/hybrid deferred) | Split GGUF (5 shards, 203.5 GB Q3_K_M); 60-layer MSA sparse indexed attention, 3 dense + 57 MoE layers (128 experts top-4 + shared), f16 K/V + f32 indexer state; NFC tokenizer, XML tool parser |
+| `minimaxm31_sakura` | MiniMax-M3.1-Flash | CPU (GPU/hybrid deferred) | Split GGUF (5 shards, 203.5 GB Q3_K_M); 60-layer MSA sparse indexed attention, 3 dense + 57 MoE layers (128 experts top-4 + shared), f16 K/V + f32 indexer state; NFC tokenizer, XML tool parser; vision `mmproj` (`minimax_m3` tower) image input via `--mmproj`/`--image` and OpenAI/Anthropic image parts |
 | `llama`, `mistral`, `qwen2`, `qwen3` | Dense transformer families | CPU + wgpu GPU/hybrid | GGUF; SafeTensors / PyTorch `.bin` / HF directories load directly via virtual GGUF; 34 quant types; paged KV; speculative decoding; offload tiers |
 | `qwen3moe`, `mixtral` | MoE families | CPU + wgpu GPU/hybrid | GGUF and SafeTensors/PyTorch/HF direct load; raw GPU expert cache (28 GGML types), pinned partial fast path, multi-row batch kernels, offload tiers |
 
@@ -277,8 +282,12 @@ measured runs are in each model's document under [`docs/`](docs/).
   pre-tokenizer with NFC normalization, MiniMax chat-template compatibility
   (tojson/Python string methods/OpenAI tool-call argument normalization),
   `<mm:think>`/`</mm:think>` thinking parser and MiniMax XML tool-call parsing (streaming).
-  DSpark drafting, vision `mmproj`, GPU/hybrid, paged KV, slot snapshots, int8 KV, speculative
-  decoding and contexts above 32768 tokens per slot are deferred and rejected with clear errors;
+  Multimodal image input is implemented through the `minimax_m3` vision tower loaded from a
+  `--mmproj`/`LOKI_MMPROJ` sidecar (`--image`, OpenAI `image_url`/`input_image`, Anthropic image
+  blocks; CPU-first, PNG/JPEG, bounded 12 GB-safe limits, core/projector parity tested against
+  the transformers reference; see [`docs/VISION.md`](docs/VISION.md)). DSpark drafting,
+  GPU/hybrid, paged KV, slot snapshots, int8 KV, speculative decoding, video input and other
+  vision towers are deferred and rejected with clear errors;
   see [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md).
 - **`mimo2` (hybrid sliding-window/full-attention MoE) CPU + GPU/hybrid backend:** strict validation of 22
   `mimo2.*` geometry/schedule keys, tokenizer metadata and the derived 508-tensor inventory
@@ -665,6 +674,7 @@ flowchart LR
 | [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md) | Qwen4-35B-A3B (`qwen4exp`) wgpu/WGSL hybrid GPU backend: coverage, VRAM/host layout, options, design, parity tests, measured speed and remaining TODOs |
 | [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) | Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend: geometry, tensor conventions, math, KV rings, tokenizer/chat, verification and deferred features |
 | [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md) | Muse-Glimmer 1.5 30B (`muse-glimmer`) wgpu/WGSL GPU/hybrid backend: coverage table, VRAM/planner layout, options, parity tests, measured RTX 4080 speed, roofline and remaining limits |
+| [`docs/VISION.md`](docs/VISION.md) | Multimodal vision `mmproj`: MiniMax-M3 tower coverage/limits, PNG/JPEG decoding, preprocessing, embedding injection, CLI/HTTP usage and parity tests |
 | [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) | `minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend: split GGUF inventory, MSA/MoE math, state, expert cache, tokenizer/chat/tools, parity and measured performance |
 | [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
 | [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) | `mimo2` GPU/hybrid backend: WGSL dense/attention + raw Q3_K/Q4_K/Q5_K expert kernels, batched chunked prefill, GPU router selection, fused RoPE+KV, VRAM LRU expert cache + explicit host-RAM cache/read-ahead, option validation, parity and measured RTX 4080 performance |

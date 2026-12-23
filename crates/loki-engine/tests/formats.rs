@@ -735,6 +735,7 @@ fn engine_options(max_materialize_bytes: Option<u64>) -> EngineOptions {
         vram_budget_mib: None,
         speculative: SpeculativeMode::Off,
         draft_model: None,
+        mmproj: None,
         draft_max: DEFAULT_DRAFT_MAX,
         prompt_cache_dir: None,
         kv_page_dir: None,

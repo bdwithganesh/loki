@@ -40,7 +40,7 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > explicit errors. GGUF `muse-glimmer` checkpoints load through the dedicated CPU + wgpu
 > GPU/hybrid backend (`docs/MUSE_GLIMMER_CPU.md`, `docs/MUSE_GLIMMER_GPU.md`);
 > SafeTensors/PyTorch conversion for `muse_glimmer` is not yet
-> synthesized (inspect-only / deferred) and vision `mmproj` / DFlash2 draft GGUFs are not loaded.
+> synthesized (inspect-only / deferred). Vision `mmproj` sidecars for the MiniMax-M3 tower load via `--mmproj`/`LOKI_MMPROJ` (see [docs/VISION.md](VISION.md)); other vision towers inspect-only and DFlash2 draft GGUFs are not loaded.
 
 **GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
 `mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend with GPU routing/indexer selection and batched prompt prefill), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
@@ -1108,10 +1108,11 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   default 16 GiB budget; `loki convert` streams the same transforms without materializing whole
   tensors. Other legacy v3 architectures remain inspect-only until an architecture adapter is
   added.
-- Vision towers/mmproj, shared-expert MoE, sliding-window attention, non-SiLU
+- Vision towers in Hugging Face synthesis, shared-expert MoE, sliding-window attention, non-SiLU
   activations, and pre-quantized GPTQ/AWQ/FP8/bitsandbytes checkpoints are not
   supported by the Hugging Face synthesis path (dedicated GGUF architectures such as `qwen4exp`
-  and `mimo2` have their own validated loaders; `mimo2` is GGUF-only). Legacy non-zip PyTorch checkpoints (torch<1.6), big-endian `.bin` archives,
+  and `mimo2` have their own validated loaders; `mimo2` is GGUF-only; `clip` `mmproj` GGUFs are
+  parsed/validated and the `minimax_m3` tower executes on the CPU via `--mmproj`). Legacy non-zip PyTorch checkpoints (torch<1.6), big-endian `.bin` archives,
   encrypted zips and TorchScript archives are rejected.
 
 ## Dependencies and licenses
@@ -1122,6 +1123,11 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   `simd-adler32` MIT), `crc32fast` (MIT OR Apache-2.0). All are below the workspace MSRV 1.89
   (verified with the installed rustc 1.100.1 toolchain; no 1.89 toolchain is installed on this
   machine).
+- `zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }` (new for
+  multimodal image input; pure-Rust JPEG decoder): MIT OR Apache-2.0 OR Zlib, with transitive
+  `zune-core` (MIT OR Apache-2.0 OR Zlib). `loki-formats::vision` owns a pure-Rust PNG decoder
+  (via the existing `flate2` zlib backend) and data-URL base64 decoding; no image-processing
+  crate or Python/Pillow dependency is added. All additions stay below the workspace MSRV 1.89.
 - `rayon` (MIT OR Apache-2.0) was already a workspace dependency and is now also used by
   `loki-formats`/`loki convert` for parallel row-batch encoding.
 - ZIP header parsing, the pickle VM, legacy GGML and ONNX protobuf readers are implemented in
@@ -1139,8 +1145,10 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   GLM-5.3-Flash and MiniMax-M3.1-Flash split shards are implemented on the
   `glm5-next` (CPU + wgpu hybrid GPU) / `minimaxm3` backends (see
   [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md), [docs/GLM5_GPU.md](GLM5_GPU.md) and
-  [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)); MiniMax vision `mmproj` and DSpark draft remain
-  deferred/inspect-only. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips,
+  [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)); MiniMax vision `mmproj` (`minimax_m3`
+  projector) is supported for image input on the CPU via `--mmproj`/`--image` and
+  OpenAI/Anthropic image content ([docs/VISION.md](VISION.md)); Qwen4/GLM/Muse vision towers
+  and video remain deferred/inspect-only. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips,
   TorchScript
   archives, GPTQ/AWQ/FP8/bitsandbytes checkpoints and HF MoE checkpoints whose gathers exceed the
   materialization budget are rejected with explicit hints (use `loki convert`).

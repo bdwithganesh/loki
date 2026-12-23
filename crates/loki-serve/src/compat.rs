@@ -50,9 +50,9 @@ fn model_object(state: &AppState) -> Option<Value> {
         "max_model_len": n_ctx,
         "context_window": n_ctx,
         "context_length": n_ctx,
-        "modalities": {"vision": false},
+        "modalities": {"vision": info.vision.is_some()},
         "architecture": {
-            "input_modalities": ["text"],
+            "input_modalities": if info.vision.is_some() { vec!["text", "image"] } else { vec!["text"] },
             "output_modalities": ["text"],
         },
         "meta": {
@@ -134,7 +134,7 @@ pub async fn props(State(state): State<AppState>) -> Response {
         "model_path": state.config().model_path.display().to_string(),
         "format": state.model_info().map(|i| i.format.clone()).unwrap_or_else(|| "loading".to_string()),
         "warnings": state.model_info().map(|i| i.warnings.clone()).unwrap_or_default(),
-        "modalities": {"vision": false, "audio": false},
+        "modalities": {"vision": state.model_info().map(|i| i.vision.is_some()).unwrap_or(false), "audio": false},
         "build_info": SERVER_VERSION,
         "backend": state.model_info().map(|i| i.backend).unwrap_or_else(|| "loading".to_string()),
         "kv_type": state
@@ -181,6 +181,9 @@ pub(crate) fn attach_architecture_sections(
     body: &mut serde_json::Value,
     info: &loki_engine::ModelInfo,
 ) {
+    if let Some(vision) = &info.vision {
+        body["vision"] = serde_json::to_value(vision).unwrap_or(serde_json::Value::Null);
+    }
     if let Some(minimax) = &info.minimaxm3 {
         body["minimaxm3"] = serde_json::to_value(minimax).unwrap_or(serde_json::Value::Null);
     }
@@ -1272,7 +1275,7 @@ pub async fn completion(
         logprobs: None,
     };
     state.begin_request(&rid.0, prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
+    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Vec::new());
     if streaming {
         let meta = LlamaStreamMeta {
             prompt_text,

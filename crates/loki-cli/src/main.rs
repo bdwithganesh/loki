@@ -260,6 +260,15 @@ struct Cli {
         value_name = "N"
     )]
     expert_io_threads: usize,
+    /// Multimodal vision projector (`mmproj`) GGUF sidecar; enables `--image`
+    /// prompts for supported architectures (currently `minimaxm31_sakura`).
+    #[arg(
+        long = "mmproj",
+        global = true,
+        env = "LOKI_MMPROJ",
+        value_name = "PATH"
+    )]
+    mmproj: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -445,6 +454,8 @@ struct RuntimeFlags {
     moe_expert_dir: Option<PathBuf>,
     prefetch_slots: u32,
     spec: SpecArgs,
+    /// Optional multimodal `mmproj` vision projector path.
+    mmproj: Option<PathBuf>,
     /// DeepSeek-V4.1 Engram companion path (explicit or env).
     deepseek_engram_table: Option<PathBuf>,
     deepseek_no_engram: bool,
@@ -783,6 +794,10 @@ struct RunArgs {
     /// Do not split  reasoning from content (raw output).
     #[arg(long)]
     raw: bool,
+    /// Image files (PNG/JPEG) for a multimodal prompt; one per U+FFFC
+    /// placeholder (placeholders are prepended when the prompt has none).
+    #[arg(long = "image", value_name = "PATH")]
+    image: Vec<PathBuf>,
     #[command(flatten)]
     sampling: SamplingArgs,
 }
@@ -1147,6 +1162,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             vram_budget_mib: rt.vram_budget_mib,
             speculative: rt.spec.mode,
             draft_model: rt.spec.draft_model.clone(),
+            mmproj: rt.mmproj.clone(),
             draft_max: rt.spec.draft_max,
             prompt_cache_dir: None,
             kv_page_dir: rt.kv_page_dir.clone(),
@@ -1241,26 +1257,34 @@ fn print_stats(stats: &GenerationStats) {
     eprintln!("{line}");
 }
 
-fn generate_streaming(engine: &Engine, req: &GenerateRequest) -> Result<GenerationOutput> {
+fn generate_streaming(
+    engine: &Engine,
+    req: &GenerateRequest,
+    images: &[Vec<u8>],
+) -> Result<GenerationOutput> {
     let mut wrote_content = false;
     let mut wrote_reasoning = false;
-    let output = engine
-        .generate(req, None, |ev| match ev {
-            StreamEvent::Delta { text, reasoning } => {
-                if reasoning {
-                    eprint!("{text}");
-                    let _ = io::stderr().flush();
-                    wrote_reasoning = true;
-                } else {
-                    print!("{text}");
-                    let _ = io::stdout().flush();
-                    wrote_content = true;
-                }
+    let mut on_event = |ev: StreamEvent| match ev {
+        StreamEvent::Delta { text, reasoning } => {
+            if reasoning {
+                eprint!("{text}");
+                let _ = io::stderr().flush();
+                wrote_reasoning = true;
+            } else {
+                print!("{text}");
+                let _ = io::stdout().flush();
+                wrote_content = true;
             }
-            StreamEvent::TokenLogprob(_) => {}
-            StreamEvent::Done(_) => {}
-        })
-        .context("generation failed")?;
+        }
+        StreamEvent::TokenLogprob(_) => {}
+        StreamEvent::Done(_) => {}
+    };
+    let output = if images.is_empty() {
+        engine.generate(req, None, &mut on_event)
+    } else {
+        engine.generate_with_images(req, images, None, &mut on_event)
+    }
+    .context("generation failed")?;
     if wrote_content && !output.content.ends_with('\n') {
         println!();
     }
@@ -1274,6 +1298,15 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     let engine = load_model(&path, args.ctx_size, rt, true)?;
     let params = args.sampling.to_params()?;
+    let images: Vec<Vec<u8>> = args
+        .image
+        .iter()
+        .map(|p| std::fs::read(p).with_context(|| format!("failed to read image {}", p.display())))
+        .collect::<Result<Vec<_>>>()?;
+    if !images.is_empty() && !engine.has_vision() {
+        bail!("--image requires a multimodal projector: pass --mmproj PATH (or set LOKI_MMPROJ) for a supported vision model");
+    }
+    let sentinels = || loki::engine::IMAGE_PLACEHOLDER.repeat(images.len());
 
     let template = match &args.chat_template {
         Some(p) => Some(
@@ -1304,6 +1337,13 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
                 msgs.insert(0, ChatMessage::new("system", system.clone()));
             }
         }
+        if !images.is_empty() {
+            if let Some(user) = msgs.iter_mut().rev().find(|m| m.role == "user") {
+                if loki::engine::VisionRuntime::placeholder_count(&user.content) == 0 {
+                    user.content = format!("{}{}", sentinels(), user.content);
+                }
+            }
+        }
         let rendered = engine.render_chat_for_generation(&msgs, &chat_opts)?;
         (rendered.prompt, rendered.starts_in_reasoning)
     } else if let Some(prompt) = &args.prompt {
@@ -1314,13 +1354,27 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
                     msgs.push(ChatMessage::new("system", system.clone()));
                 }
             }
-            msgs.push(ChatMessage::new("user", prompt.clone()));
+            let content = if !images.is_empty()
+                && loki::engine::VisionRuntime::placeholder_count(prompt) == 0
+            {
+                format!("{}{}", sentinels(), prompt)
+            } else {
+                prompt.clone()
+            };
+            msgs.push(ChatMessage::new("user", content));
             let rendered = engine.render_chat_for_generation(&msgs, &chat_opts)?;
             (rendered.prompt, rendered.starts_in_reasoning)
         } else {
             // A raw completion prompt is not a chat header, even if it ends
             // with a literal `<think>` string.
-            (prompt.clone(), false)
+            let prompt = if !images.is_empty()
+                && loki::engine::VisionRuntime::placeholder_count(prompt) == 0
+            {
+                format!("{}{}", sentinels(), prompt)
+            } else {
+                prompt.clone()
+            };
+            (prompt, false)
         }
     } else {
         bail!("provide --prompt or --messages");
@@ -1336,7 +1390,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         logit_bias: Vec::new(),
         logprobs: None,
     };
-    let output = generate_streaming(&engine, &req)?;
+    let output = generate_streaming(&engine, &req, &images)?;
     print_stats(&output.stats);
     Ok(())
 }
@@ -1360,6 +1414,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         vram_budget_mib: rt.vram_budget_mib,
         speculative: rt.spec.mode,
         draft_model: rt.spec.draft_model.clone(),
+        mmproj: rt.mmproj.clone(),
         draft_max: rt.spec.draft_max,
         prompt_cache_dir: args.prompt_cache_dir,
         slot_save_path: args.slot_save_path,
@@ -1541,6 +1596,25 @@ fn cmd_inspect(args: InspectArgs, models_dir: &Path) -> Result<()> {
     }
     if !report.resources.is_empty() {
         println!("Resources: {}", report.resources.join(", "));
+    }
+    if let Some(v) = &report.vision {
+        println!(
+            "Vision: projector={} supported={} hidden={} layers={} heads={}x{} patch={}x{} image={} merge={} text_hidden={} projector_hidden={} tensors={} bytes={}",
+            v.projector_type,
+            if v.supported { "yes" } else { "no" },
+            v.hidden_size,
+            v.num_hidden_layers,
+            v.num_attention_heads,
+            v.head_dim,
+            v.patch_size,
+            v.temporal_patch_size,
+            v.image_size,
+            v.spatial_merge_size,
+            v.text_hidden_size,
+            v.projector_hidden_size,
+            v.tensor_count,
+            v.tensor_bytes
+        );
     }
     println!("Loadable: {}", if report.loadable { "yes" } else { "no" });
     if let Some(hint) = &report.hint {
@@ -1762,7 +1836,7 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         };
         eprint!("Assistant> ");
         let _ = io::stderr().flush();
-        match generate_streaming(&engine, &req) {
+        match generate_streaming(&engine, &req, &[]) {
             Ok(output) => {
                 print_stats(&output.stats);
                 messages.push(ChatMessage::new("assistant", output.content));
@@ -2041,6 +2115,7 @@ async fn main() -> Result<()> {
         moe_expert_dir: cli.moe_expert_dir,
         prefetch_slots: cli.prefetch_slots.unwrap_or(0),
         spec: SpecArgs::off(),
+        mmproj: cli.mmproj,
         deepseek_engram_table: cli.engram_table,
         deepseek_no_engram: cli.no_engram,
         deepseek_engram_cache_mib: cli.engram_cache_mib,
@@ -2682,6 +2757,7 @@ mod tests {
             moe_expert_dir: None,
             prefetch_slots: 0,
             spec: SpecArgs::off(),
+            mmproj: None,
             deepseek_engram_table: None,
             deepseek_no_engram: false,
             deepseek_engram_cache_mib: 64,

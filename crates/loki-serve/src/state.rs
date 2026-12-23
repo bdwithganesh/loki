@@ -93,6 +93,8 @@ pub struct ServerConfig {
     /// DeepSeek-V4.1 load extras (Engram companion path, cache budgets,
     /// prefill chunk, degraded mode); defaults auto-discover the sibling table.
     pub deepseek: loki_engine::DeepSeekLoadExtras,
+    /// Optional multimodal-projection (`mmproj`) GGUF sidecar.
+    pub mmproj: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -130,6 +132,7 @@ impl ServerConfig {
             moe_expert_dir: None,
             prefetch_slots: 0,
             deepseek: loki_engine::DeepSeekLoadExtras::default(),
+            mmproj: None,
         }
     }
 }
@@ -543,6 +546,7 @@ pub fn spawn_model_load(
             vram_budget_mib: state.config().vram_budget_mib,
             speculative: state.config().speculative,
             draft_model: state.config().draft_model.clone(),
+            mmproj: state.config().mmproj.clone(),
             draft_max: state.config().draft_max,
             prompt_cache_dir: state.config().prompt_cache_dir.clone(),
             kv_page_dir: state.config().kv_page_dir.clone(),

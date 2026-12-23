@@ -3,6 +3,7 @@
 pub mod common;
 pub mod compat;
 pub mod messages;
+pub mod multimodal;
 pub mod openai;
 pub mod state;
 pub mod stream;
@@ -244,6 +245,7 @@ pub fn load_engine(
             vram_budget_mib: None,
             speculative: loki_engine::SpeculativeMode::default(),
             draft_model: None,
+            mmproj: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,
@@ -289,6 +291,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: loki_engine::SpeculativeMode::default(),
             draft_model: None,
+            mmproj: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             slot_save_path: None,
@@ -592,6 +595,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: loki_engine::SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             slot_save_path: None,
@@ -636,6 +640,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,
@@ -800,6 +805,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,
@@ -879,6 +885,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: Some(pages.clone()),
@@ -1152,6 +1159,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,
@@ -1203,6 +1211,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,
@@ -1449,6 +1458,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,
@@ -1722,6 +1732,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,
