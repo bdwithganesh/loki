@@ -1216,6 +1216,7 @@ dependencies = [
  "anyhow",
  "clap",
  "loki",
+ "loki-engine",
  "serde_json",
  "tokio",
  "tracing",

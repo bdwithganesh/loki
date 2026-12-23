@@ -1160,8 +1160,13 @@ combines with both fixed and auto plans and with both KV formats).
 
 `GET /props` and `GET /v1/models` report the active backend (for example
 `gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`) and `kv_type`; `format`
-(`"gguf"`, `"safetensors"`, `"torch_bin"` or `"hf-dir"`, or `"loading"` before load) and
-`warnings` (model synthesis warnings, `[]` normally); auto-planned backends
+(`"gguf"`, `"safetensors"`, `"torch_bin"` or `"hf-dir"`, or `"loading"` before load),
+`architecture`/`architecture_name`, and `warnings` (model synthesis warnings, `[]` normally).
+`/props` attaches every present architecture summary (`qwen4exp`, `mimo2`/`mimo2_gpu`,
+`minimaxm3`, `muse_glimmer`, `glm5_next`, `deepseek_v41`/`deepseek_v41_gpu`); dedicated
+backends keep `offload` absent (`ModelInfo.offload = None`) and report layout in those summaries.
+Generic `offload` plans are exposed only for standard dense/MoE models (see
+[`docs/COMPATIBILITY.md`](COMPATIBILITY.md)). Auto-planned backends
 include `(auto)` and the memory breakdown in the backend label. When KV paging is enabled the
 backend label appends the effective pool (`paged kv N pages x K KiB (...)`) and `/props` adds a
 `kv_paging` object with live residency, load/eviction/write-back and I/O byte counters (and
@@ -1202,7 +1207,7 @@ curl http://127.0.0.1:8080/completion \
 | `POST /slots/{id}?action=save|restore|erase` | manual slot KV snapshot save/restore/erase under `--slot-save-path`; optional `{"filename":"name.lokikv"}` body or `filename` query parameter (default `slot-<id>.lokikv`); `200` JSON with slot/tokens/bytes, `400` invalid filename/snapshot/action or no save path, `404` unknown slot or missing snapshot, `409 slot_busy` for a request-owned slot or `409 slot_cache_empty` for an empty slot (a draining autosave slot is not immediately `409`: save waits for its queued/in-flight autosave, restore/erase cancel a queued autosave or wait for an in-flight one; a woken waiter can still return `409 slot_busy` if another request claims the slot first); filename sanitized to a single relative `[A-Za-z0-9._-]` name, checksum/model/backend/KV validation before restore (validation errors preserve pending autosaves); erase removes the slot's auto-persist file and a successful restore removes its stale auto-persist file |
 | `GET /v1/load`, `GET /stats` | load snapshot and last-generation stats |
 | `POST /v1/cache/clear` | serialized against request admission and run on `spawn_blocking`; returns `409 cache_busy` while a request is running; enters a clearing epoch, cancels queued autosaves, waits out an in-flight snapshot, clears all slot prefix caches and (when `--prompt-cache-dir` is set) removes the model's auto-persist files |
-| `GET /v1/models`, `GET /v1/models/{id}` | model alias, context limits, modalities, `meta` |
+| `GET /v1/models`, `GET /v1/models/{id}` | model alias, context limits, modalities, `meta`, backend, architecture name, `format`, `kv_type`, `warnings` |
 | `GET /v1/models/{id}/residency` | reports the model as `resident` (suspend unsupported) |
 | `POST /v1/chat/completions` | OpenAI chat, JSON or SSE, `stream_options.include_usage`, `logprobs`/`top_logprobs`, `logit_bias`, `response_format` JSON subset |
 | `POST /v1/completions` | OpenAI legacy completions (`echo`, stop, legacy `logprobs`, `logit_bias`, SSE) |
@@ -2361,19 +2366,19 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**1078 unit/integration tests + 2 loki-io doctests = 1080 passing test cases; 2 ignored
+Unit tests (**1091 unit/integration tests + 2 loki-io doctests = 1093 passing test cases; 2 ignored
 helpers; RTX 4080 zero GPU adapter skips; 174 GPU/env no-adapter skip lines with real-model env vars
-unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next CPU/GPU + DeepSeek-V4.1 CPU/GPU + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU counts:
+unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next CPU/GPU + DeepSeek-V4.1 CPU/GPU + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU + compatibility-matrix counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 27 [18 lib + 9 `formats_cli`], `loki-engine` 689 passed + 1 ignored [552 lib passed +
+`loki-cli` 33 [18 lib + 6 `compat_matrix` + 9 `formats_cli`], `loki-engine` 694 passed + 1 ignored [553 lib passed +
 1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests, 6 GLM-5 GPU kernel units, GLM
 auto-fallback validation, Muse error-scope/OOM unit tests,
-fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 16
+fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 4 `compat_matrix`, 16
 `deepseek_v41`, 16 `formats`, 12 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 6
 `glm5_next_real`, 1 `glm5_next_real_hybrid`, 27 `mimo2`, 10 `minimaxm3`, 21 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
-`llama4_pre`], `loki-registry` 4, `loki-serve` 66, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
+`llama4_pre`], `loki-registry` 4, `loki-serve` 68 [66 lib + 2 `compat_matrix`], `loki-io` 74 + 2 doctests): the compatibility grid covers all 12 architecture adapters (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`, `deepseek_v41`, `muse-glimmer`, dense/MoE families) for inspect/option-validation/CLI/serve consistency; see [docs/COMPATIBILITY.md](COMPATIBILITY.md). The following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,

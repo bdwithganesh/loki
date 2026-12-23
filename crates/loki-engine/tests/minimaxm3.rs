@@ -495,7 +495,7 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
     };
     let mut o = engine_options(128);
     o.device = Device::Gpu;
-    assert!(bad(o).contains("minimaxm3: GPU execution is not implemented"));
+    assert!(bad(o).contains("minimaxm31_sakura: GPU execution is not implemented"));
     let mut o = engine_options(128);
     o.gpu_layers = GpuLayers::Fixed(1);
     assert!(bad(o).contains("hybrid/GPU layer offload"));

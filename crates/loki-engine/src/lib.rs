@@ -8,6 +8,8 @@ mod cpu_moe;
 pub mod deepseek_v41;
 pub mod disk_stream;
 pub mod expert_tier;
+#[cfg(feature = "fixtures")]
+pub mod fixtures;
 pub mod forward;
 pub mod generate;
 pub mod glm5_next;
@@ -66,11 +68,12 @@ pub use expert_tier::{
 };
 pub use forward::{KvCache, Runner};
 pub use generate::{
-    validate_deepseek_v41_options, DeepSeekLoadExtras, Engine, EngineOptions, FinishReason,
-    GenerateRequest, GenerationOutput, GenerationStats, LogprobsConfig, ModelInfo, SlotStatus,
-    StreamEvent, TokenLogprobEntry, TokenLogprobTop, DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB,
-    DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB, DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS,
-    DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK,
+    validate_deepseek_v41_options, validate_glm5_next_options, validate_mimo2_options,
+    validate_minimaxm3_options, validate_muse_options, validate_qwen4exp_options,
+    DeepSeekLoadExtras, Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput,
+    GenerationStats, LogprobsConfig, ModelInfo, SlotStatus, StreamEvent, TokenLogprobEntry,
+    TokenLogprobTop, DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB, DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB,
+    DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS, DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK,
 };
 #[cfg(feature = "gpu")]
 pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, LruView};
@@ -125,7 +128,7 @@ pub enum EngineError {
     Tokenizer(#[from] loki_tokenizer::TokenizerError),
     #[error("quantization error: {0}")]
     Quant(#[from] loki_gguf::quant::QuantError),
-    #[error("unsupported model architecture '{0}' (supported: llama, mistral, qwen2, qwen3, qwen3moe, mixtral)")]
+    #[error("unsupported model architecture '{0}' (supported: llama, mistral, qwen2, qwen3, qwen3moe, mixtral, qwen4exp, mimo2, minimaxm31_sakura, glm5-next, deepseek_v41, muse-glimmer; run `loki inspect <path>` for format status)")]
     UnsupportedArchitecture(String),
     #[error("unsupported model feature: {0}")]
     UnsupportedFeature(String),

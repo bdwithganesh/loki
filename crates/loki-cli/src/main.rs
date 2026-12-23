@@ -25,7 +25,7 @@ struct Cli {
     /// Directory holding downloaded GGUF models.
     #[arg(long, global = true, env = "LOKI_MODELS_DIR", default_value = "models")]
     models_dir: PathBuf,
-    /// Compute device: auto (GPU/hybrid when available; CPU fallback only when no adapter is available), cpu, or gpu.
+    /// Compute device: auto (GPU/hybrid when available; CPU fallback only when no adapter is available), cpu, or gpu. `minimaxm31_sakura` is CPU-only (`gpu` is rejected on run/serve/chat/bench; `info`/`tokenize` always validate on CPU).
     #[arg(
         long,
         global = true,
@@ -43,7 +43,7 @@ struct Cli {
         default_value = "f16"
     )]
     gpu_weights: CliGpuWeights,
-    /// GPU layer offload: N layers on the GPU (standard dense models: last N + head; muse-glimmer: GPU prefix 0..N + CPU tail); 0 = CPU only. Omit for all layers on standard models; on muse-glimmer omitted/'all'/'auto' all run the VRAM planner (full GPU when it fits, else the largest prefix fitting --vram-budget-mib). 'auto' picks the most layers fitting --vram-budget-mib.
+    /// GPU layer offload: N layers on the GPU (standard dense models: last N + head; muse-glimmer: GPU prefix 0..N + CPU tail); 0 = CPU only. Omit for all layers on standard models; on muse-glimmer omitted/'all'/'auto' all run the VRAM planner (full GPU when it fits, else the largest prefix fitting --vram-budget-mib). 'auto' picks the most layers fitting --vram-budget-mib. minimaxm31_sakura is CPU-only (omit, or pass 0; explicit GPU layers are rejected); qwen4exp accepts all/auto/0 or N >= its layer count; deepseek_v41 accepts all/auto/0 or N >= 40; glm5-next accepts all/auto/0 or a GPU prefix 1..=45.
     #[arg(
         long = "gpu-layers",
         global = true,
@@ -2628,6 +2628,13 @@ mod tests {
         assert_eq!(cpu_only_arch_name(Some("glm5-next")), None);
         assert_eq!(cpu_only_arch_name(Some("llama")), None);
         assert_eq!(cpu_only_arch_name(None), None);
+
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("minimaxm31_sakura is CPU-only"), "{help}");
+        assert!(help.contains("qwen4exp accepts"), "{help}");
+        assert!(help.contains("deepseek_v41 accepts"), "{help}");
+        assert!(help.contains("glm5-next accepts"), "{help}");
     }
 
     #[test]

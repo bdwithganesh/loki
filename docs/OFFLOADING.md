@@ -49,21 +49,23 @@ advisory in that case. Explicit modes and explicit host/disk flags are
 validated strictly. Every standard-architecture `ModelInfo.offload` is
 **reconciled after backend load** with the actual GPU layer count, actual MoE
 pool/upload-ring residency and any CPU fallback (`executed = true`, notes
-describe the resolved backend); dedicated-architecture plans are marked
-`executed = false` with an advisory note. MoE GPU modes (`cpu+gpu`, `gpu+ram`)
-defer the exact layer split to the existing cache-aware GPU MoE planner and
-include the min two-slot expert-cache reserve in planning; the first-use expert
-pack is built lazily only if a CPU/hybrid prefix runner is actually created
-(never for a full-GPU outcome or a rejected configuration).
+describe the resolved backend). Dedicated architectures (`qwen4exp`, `mimo2`,
+`minimaxm31_sakura`, `glm5-next`, `muse-glimmer`, `deepseek_v41`) do not
+execute the generic offload policy and report `ModelInfo.offload = None`;
+their layout is reported in the architecture-specific summaries. MoE GPU modes
+(`cpu+gpu`, `gpu+ram`) defer the exact layer split to the existing cache-aware
+GPU MoE planner and include the min two-slot expert-cache reserve in planning;
+the first-use expert pack is built lazily only if a CPU/hybrid prefix runner is
+actually created (never for a full-GPU outcome or a rejected configuration).
 
 Dedicated backends (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`,
 `muse-glimmer`, `deepseek_v41`) keep their own options and reject the new
 fullstack offload flags with a clear error (glm5-next additionally accepts
-`--moe-host-cache-mib` as its GPU host-RAM expert-cache alias). Dedicated GPU
-layout backends (`muse-glimmer`, `deepseek_v41`, `glm5-next`) report
-`ModelInfo.offload = None` rather than synthesizing a misleading generic
-advisory plan; the remaining dedicated backends record the advisory
-geometry/roofline plan.
+`--moe-host-cache-mib` as its GPU host-RAM expert-cache alias). All dedicated
+backends report `ModelInfo.offload = None` rather than synthesizing a
+misleading generic advisory plan; their actual layout lives in
+`qwen4exp.gpu`, `mimo2_gpu`, `muse_glimmer.gpu`, `glm5_next.gpu` and
+`deepseek_v41_gpu` (or the CPU summary fields).
 
 ## 3. Flags and budgets
 
@@ -511,9 +513,10 @@ mechanics, not to predict real-model throughput.
   `planner.rs`/cache-aware GPU MoE planner remains authoritative for exact GPU
   allocations. After load the plan is reconciled with the actual GPU layer
   count, actual MoE pool/upload-ring bytes and any CPU fallback, and
-  `executed = true`; dedicated-architecture plans stay `executed = false` as
-  advisory diagnostics, except dedicated GPU layout backends (`muse-glimmer`,
-  `deepseek_v41`, `glm5-next`) which report `ModelInfo.offload = None`.
+  `executed = true`; dedicated backends (`qwen4exp`, `mimo2`,
+  `minimaxm31_sakura`, `muse-glimmer`, `deepseek_v41`, `glm5-next`) report
+  `ModelInfo.offload = None` and expose their layout in the dedicated
+  `ModelInfo` summaries instead.
   `ModelInfo.backend` (startup logs, `loki info`,
   `/props`) reports the actual backend label.
 * **Prefetch ring** reads fixed-size records in FIFO order with a single

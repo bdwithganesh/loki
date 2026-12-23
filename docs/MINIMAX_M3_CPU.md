@@ -256,7 +256,7 @@ host RAM pinned outside the OS file cache.
   to its supported GGUF architectures and reports `container: "gguf-sharded"`
   with 5 shard entries for the real model (the `mmproj` clip GGUF and DSpark
   safetensors remain `loadable: false` with hints).
-- Rejected options (clear `minimaxm3:` errors): GPU device, GPU layer offload
+- Rejected options (clear `minimaxm31_sakura:` errors): GPU device, GPU layer offload
   or auto planner, speculative/DSpark drafting, persistent prompt-cache
   snapshots (`--prompt-cache-dir`), paged KV options, int8 KV, GPU MoE
   format/fast-path overrides, `--vram-budget-mib`, non-f16 GPU weights, and

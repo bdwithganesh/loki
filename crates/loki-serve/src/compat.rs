@@ -67,6 +67,9 @@ fn model_object(state: &AppState) -> Option<Value> {
         "quantization": info.quantization,
         "backend": info.backend,
         "architecture_name": info.architecture,
+        "format": info.format,
+        "kv_type": info.kv_type,
+        "warnings": info.warnings,
         "n_layer": info.n_layer,
         "n_head": info.n_head,
         "n_head_kv": info.n_head_kv,
@@ -137,6 +140,7 @@ pub async fn props(State(state): State<AppState>) -> Response {
         "modalities": {"vision": false, "audio": false},
         "build_info": SERVER_VERSION,
         "backend": state.model_info().map(|i| i.backend).unwrap_or_else(|| "loading".to_string()),
+        "architecture": state.model_info().map(|i| i.architecture).unwrap_or_else(|| "loading".to_string()),
         "kv_type": state
             .model_info()
             .map(|i| i.kv_type)
@@ -175,12 +179,21 @@ pub async fn props(State(state): State<AppState>) -> Response {
     Json(body).into_response()
 }
 
-/// Attach architecture-specific summaries and the advisory offload plan to a
+/// Attach architecture-specific summaries and the optional offload plan to a
 /// `/props` JSON body (shared by the endpoint and its unit tests).
 pub(crate) fn attach_architecture_sections(
     body: &mut serde_json::Value,
     info: &loki_engine::ModelInfo,
 ) {
+    if let Some(qwen4) = &info.qwen4exp {
+        body["qwen4exp"] = serde_json::to_value(qwen4).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(mimo2) = &info.mimo2 {
+        body["mimo2"] = serde_json::to_value(mimo2).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(mimo2_gpu) = &info.mimo2_gpu {
+        body["mimo2_gpu"] = serde_json::to_value(mimo2_gpu).unwrap_or(serde_json::Value::Null);
+    }
     if let Some(minimax) = &info.minimaxm3 {
         body["minimaxm3"] = serde_json::to_value(minimax).unwrap_or(serde_json::Value::Null);
     }
@@ -189,6 +202,13 @@ pub(crate) fn attach_architecture_sections(
     }
     if let Some(glm5) = &info.glm5_next {
         body["glm5_next"] = serde_json::to_value(glm5).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(deepseek) = &info.deepseek_v41 {
+        body["deepseek_v41"] = serde_json::to_value(deepseek).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(deepseek_gpu) = &info.deepseek_v41_gpu {
+        body["deepseek_v41_gpu"] =
+            serde_json::to_value(deepseek_gpu).unwrap_or(serde_json::Value::Null);
     }
     if let Some(plan) = &info.offload {
         if let Ok(value) = serde_json::to_value(plan) {

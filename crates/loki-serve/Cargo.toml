@@ -19,4 +19,5 @@ description = "Loki crate loki-serve"
 
 [dev-dependencies]
  tower.workspace = true
-loki-gguf.workspace = true
+ loki-gguf.workspace = true
+ loki-engine = { workspace = true, features = ["fixtures"] }

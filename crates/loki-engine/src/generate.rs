@@ -1532,7 +1532,10 @@ pub struct ModelInfo {
     /// Number of concurrent sequence slots.
     #[serde(default)]
     pub max_slots: usize,
-    /// KV cache element format (`"f16"` or `"int8"`).
+    /// KV-cache element/state layout: `"f16"` or `"int8"` for standard dense/MoE
+    /// models (and `"f16"` for `minimaxm31_sakura`), or `"f32"` for the dedicated
+    /// f32-state backends (`qwen4exp`, `mimo2`, `muse-glimmer`, `glm5-next`,
+    /// `deepseek_v41`).
     #[serde(default)]
     pub kv_type: String,
     /// Effective speculative decoding mode (`off`, `prompt` or `draft`).
@@ -1576,8 +1579,11 @@ pub struct ModelInfo {
     /// output head, materialization fallbacks).
     #[serde(default)]
     pub warnings: Vec<String>,
-    /// Unified tiered-offload plan: budgets, active-byte route split and
-    /// bandwidth roofline estimates. `None` only if planning was unavailable.
+    /// Unified tiered-offload plan for standard dense/MoE models: budgets,
+    /// active-byte route split and bandwidth roofline estimates. Always `None`
+    /// for dedicated architectures (`qwen4exp`, `mimo2`, `minimaxm31_sakura`,
+    /// `muse-glimmer`, `glm5-next`, `deepseek_v41`), whose layout is reported
+    /// in the architecture-specific summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload: Option<TierPlan>,
 }
@@ -2585,6 +2591,7 @@ fn qwen4exp_backends(
     gpu_layers: GpuLayers,
     vram_budget_mib: Option<u64>,
     moe_expert_cache_mib: Option<u64>,
+    options: &EngineOptions,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let use_cpu = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
     if use_cpu {
@@ -2602,6 +2609,7 @@ fn qwen4exp_backends(
     {
         if !crate::qwen4exp::gpu::gpu_available() {
             if device == Device::Auto {
+                validate_qwen4exp_auto_cpu_fallback(options)?;
                 let (runners, _) = qwen4exp_cpu_backends(gguf, cfg, capacity, slots)?;
                 return Ok((
                     runners,
@@ -2626,6 +2634,7 @@ fn qwen4exp_backends(
                 if text.contains("no suitable GPU adapter")
                     || text.contains("request_device failed")
                 {
+                    validate_qwen4exp_auto_cpu_fallback(options)?;
                     let (runners, _) = qwen4exp_cpu_backends(gguf, cfg, capacity, slots)?;
                     return Ok((
                         runners,
@@ -2660,6 +2669,7 @@ fn qwen4exp_backends(
     {
         let _ = (vram_budget_mib, moe_expert_cache_mib);
         if device == Device::Auto {
+            validate_qwen4exp_auto_cpu_fallback(options)?;
             let (runners, _) = qwen4exp_cpu_backends(gguf, cfg, capacity, slots)?;
             return Ok((
                 runners,
@@ -2695,8 +2705,20 @@ fn minimaxm3_backends(
 }
 
 /// Reject options whose backend paths are not implemented for MiniMax-M3 yet.
-fn validate_minimaxm3_options(options: &EngineOptions) -> Result<(), EngineError> {
-    let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("minimaxm3: {msg}"));
+pub fn validate_minimaxm3_options(options: &EngineOptions) -> Result<(), EngineError> {
+    let unsupported =
+        |msg: &str| EngineError::UnsupportedFeature(format!("minimaxm31_sakura: {msg}"));
+    reject_standard_offload_flags("minimaxm31_sakura", options, false)?;
+    if options.host_expert_cache_mib.is_some() {
+        return Err(unsupported(
+            "--host-expert-cache-mib is only supported by the mimo2, deepseek_v41 and glm5-next GPU backends",
+        ));
+    }
+    if options.mimo2_prefill_chunk.is_some() {
+        return Err(unsupported(
+            "GPU prefill chunk option is only supported by the mimo2 backend",
+        ));
+    }
     if options.device == Device::Gpu {
         return Err(unsupported(
             "GPU execution is not implemented; use --device cpu or --device auto",
@@ -2789,6 +2811,7 @@ fn mimo2_backends(
     mimo2_prefill_chunk: Option<usize>,
     moe_expert_format: MoeExpertFormat,
     moe_fast_path: MoeFastPath,
+    options: &EngineOptions,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let cfg = Mimo2Config::from_gguf(gguf)?;
     let cpu_path = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
@@ -2812,6 +2835,7 @@ fn mimo2_backends(
                 "GPU backend requested but support is not compiled in (build loki-engine with the `gpu` feature)".to_string(),
             ));
         }
+        validate_mimo2_auto_cpu_fallback(options)?;
         let runners = mimo2_cpu_runners(gguf, &cfg, capacity, slots)?;
         Ok((runners, "cpu (mimo2)".to_string()))
     }
@@ -2830,6 +2854,7 @@ fn mimo2_backends(
                         "GPU backend requested but failed to initialize: {e}"
                     )));
                 }
+                validate_mimo2_auto_cpu_fallback(options)?;
                 let runners = mimo2_cpu_runners(gguf, &cfg, capacity, slots)?;
                 return Ok((runners, "cpu (mimo2)".to_string()));
             }
@@ -2868,6 +2893,7 @@ fn mimo2_backends(
                                 budget_mib
                             )));
                         }
+                        validate_mimo2_auto_cpu_fallback(options)?;
                         let runners = mimo2_cpu_runners(gguf, &cfg, capacity, slots)?;
                         return Ok((
                             runners,
@@ -2883,6 +2909,7 @@ fn mimo2_backends(
             }
         };
         if resolved == 0 {
+            validate_mimo2_auto_cpu_fallback(options)?;
             let runners = mimo2_cpu_runners(gguf, &cfg, capacity, slots)?;
             return Ok((runners, "cpu (mimo2)".to_string()));
         }
@@ -2950,6 +2977,7 @@ fn mimo2_backends(
 /// validation without materializing tensor payloads.
 pub fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("mimo2: {msg}"));
+    reject_standard_offload_flags("mimo2", options, false)?;
     if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding and MTP drafting are not implemented; use --speculative off",
@@ -3054,6 +3082,17 @@ pub fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError
         }
     }
     Ok(())
+}
+
+/// Validate the CPU-cloned options used when `--device auto` falls back to
+/// the CPU runner because no GPU adapter/plan is available (explicit
+/// GPU-only budget/cache/format flags must be rejected rather than silently
+/// ignored).
+fn validate_mimo2_auto_cpu_fallback(options: &EngineOptions) -> Result<(), EngineError> {
+    let mut cpu = options.clone();
+    cpu.device = Device::Cpu;
+    cpu.gpu_layers = GpuLayers::Fixed(0);
+    validate_mimo2_options(&cpu)
 }
 
 fn glm5_next_cpu_runners(
@@ -3213,6 +3252,28 @@ fn validate_glm5_next_auto_cpu_fallback(options: &EngineOptions) -> Result<(), E
     validate_glm5_next_options(&cpu)
 }
 
+/// Reject standard full-stack offload flags on dedicated architectures.
+/// `glm5-next` accepts `--moe-host-cache-mib` as its GPU host-cache alias;
+/// every other dedicated backend rejects it with the rest of the generic
+/// offload flags.
+fn reject_standard_offload_flags(
+    arch: &str,
+    options: &EngineOptions,
+    allow_moe_host_alias: bool,
+) -> Result<(), EngineError> {
+    if options.offload_mode != OffloadMode::Auto
+        || options.ram_budget_mib.is_some()
+        || options.moe_expert_dir.is_some()
+        || options.prefetch_slots != 0
+        || (!allow_moe_host_alias && options.moe_host_cache_mib.is_some())
+    {
+        return Err(EngineError::UnsupportedFeature(format!(
+            "{arch}: fullstack offload flags (--offload-mode/--ram-budget-mib/--moe-host-cache-mib/--moe-expert-dir/--prefetch-slots) are implemented for standard llama/qwen2/qwen3/qwen3moe/mixtral models only; this architecture has dedicated backend options"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate engine options for the `glm5-next` backend.
 ///
 /// The CPU path (`--device cpu` or `--gpu-layers 0`) keeps rejecting all GPU
@@ -3228,6 +3289,7 @@ fn validate_glm5_next_auto_cpu_fallback(options: &EngineOptions) -> Result<(), E
 /// validation without materializing tensor payloads.
 pub fn validate_glm5_next_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("glm5-next: {msg}"));
+    reject_standard_offload_flags("glm5-next", options, true)?;
     if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding and MTP/NextN drafting are not implemented; use --speculative off",
@@ -3361,6 +3423,7 @@ fn muse_glimmer_backends(
     device: Device,
     gpu_layers: GpuLayers,
     vram_budget_mib: Option<u64>,
+    options: &EngineOptions,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let cfg = MuseGlimmerConfig::from_gguf(gguf)?;
     let cpu_path = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
@@ -3376,6 +3439,7 @@ fn muse_glimmer_backends(
                 "muse-glimmer GPU runner requested but GPU support is not compiled in (build loki-engine with the `gpu` feature); use --device cpu".to_string(),
             ));
         }
+        validate_muse_auto_cpu_fallback(options)?;
         let runners = muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
         return Ok((
             runners,
@@ -3403,6 +3467,7 @@ fn muse_glimmer_backends(
                             "muse-glimmer GPU runner requested but no suitable GPU adapter is available (set LOKI_GPU_ADAPTER or use --device cpu)".into(),
                         ));
                     }
+                    validate_muse_auto_cpu_fallback(options)?;
                     let runners =
                         muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
                     return Ok((
@@ -3416,6 +3481,7 @@ fn muse_glimmer_backends(
                         if device == Device::Gpu {
                             return Err(error);
                         }
+                        validate_muse_auto_cpu_fallback(options)?;
                         let runners =
                             muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
                         return Ok((
@@ -3472,6 +3538,7 @@ fn muse_glimmer_backends(
                     if text.contains("no suitable GPU adapter")
                         || text.contains("request_device failed")
                     {
+                        validate_muse_auto_cpu_fallback(options)?;
                         let runners =
                             muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
                         return Ok((
@@ -3517,8 +3584,19 @@ fn muse_glimmer_backends(
 /// `Fixed(N > 0)`, `Auto` and `--vram-budget-mib`. Paged KV, persistent
 /// prompt caches, speculative decoding, int8 KV, MoE expert-cache flags and
 /// non-default GPU weight formats stay rejected on both paths.
-fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
+pub fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("muse-glimmer: {msg}"));
+    reject_standard_offload_flags("muse-glimmer", options, false)?;
+    if options.host_expert_cache_mib.is_some() {
+        return Err(unsupported(
+            "--host-expert-cache-mib is only supported by the mimo2, deepseek_v41 and glm5-next GPU backends",
+        ));
+    }
+    if options.mimo2_prefill_chunk.is_some() {
+        return Err(unsupported(
+            "GPU prefill chunk option is only supported by the mimo2 backend",
+        ));
+    }
     if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding, DFlash2 drafting and MTP are not implemented; use --speculative off",
@@ -3589,6 +3667,16 @@ fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Validate the CPU-cloned options used when `--device auto` falls back to
+/// the CPU runner because no GPU adapter is available (explicit GPU-only
+/// flags must be rejected rather than silently ignored).
+fn validate_muse_auto_cpu_fallback(options: &EngineOptions) -> Result<(), EngineError> {
+    let mut cpu = options.clone();
+    cpu.device = Device::Cpu;
+    cpu.gpu_layers = GpuLayers::Fixed(0);
+    validate_muse_options(&cpu)
+}
+
 /// Validate options for the `qwen4exp` architecture.
 ///
 /// GPU/hybrid execution (`--device gpu|auto` with `--gpu-layers all|auto` or
@@ -3597,8 +3685,19 @@ fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
 /// GPU-only options, and paged KV, snapshots, speculative decoding, int8 KV,
 /// GPU weight-format selection and MoE expert format/fast-path flags stay
 /// rejected on both paths.
-fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError> {
+pub fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("qwen4exp: {msg}"));
+    reject_standard_offload_flags("qwen4exp", options, false)?;
+    if options.host_expert_cache_mib.is_some() {
+        return Err(unsupported(
+            "--host-expert-cache-mib is only supported by the mimo2, deepseek_v41 and glm5-next GPU backends",
+        ));
+    }
+    if options.mimo2_prefill_chunk.is_some() {
+        return Err(unsupported(
+            "GPU prefill chunk option is only supported by the mimo2 backend",
+        ));
+    }
     if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding and MTP drafting are not implemented; use --speculative off",
@@ -3651,6 +3750,9 @@ fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError>
         if let Some(0) = options.vram_budget_mib {
             return Err(unsupported("--vram-budget-mib must be positive"));
         }
+        if let Some(mib) = options.vram_budget_mib {
+            crate::planner::budget_bytes_from_mib(mib)?;
+        }
         return Ok(());
     }
     if let GpuLayers::Fixed(n) = options.gpu_layers {
@@ -3678,6 +3780,16 @@ fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError>
     Ok(())
 }
 
+/// Validate the CPU-cloned options used when `--device auto` falls back to
+/// the CPU runner because no GPU adapter is available (explicit GPU-only
+/// flags must be rejected rather than silently ignored).
+fn validate_qwen4exp_auto_cpu_fallback(options: &EngineOptions) -> Result<(), EngineError> {
+    let mut cpu = options.clone();
+    cpu.device = Device::Cpu;
+    cpu.gpu_layers = GpuLayers::Fixed(0);
+    validate_qwen4exp_options(&cpu)
+}
+
 /// Reject engine options whose backend paths are not implemented for
 /// `deepseek_v41` (speculative/paged/snapshot/int8 options are deferred; the
 /// CPU backend rejects GPU-only flags, the wgpu hybrid backend is selected for
@@ -3688,6 +3800,12 @@ fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError>
 /// rejection without materializing tensor payloads.
 pub fn validate_deepseek_v41_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("deepseek_v41: {msg}"));
+    reject_standard_offload_flags("deepseek_v41", options, false)?;
+    if options.mimo2_prefill_chunk.is_some() {
+        return Err(unsupported(
+            "GPU prefill chunk option is only supported by the mimo2 backend",
+        ));
+    }
     if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding and DSpark drafting are not implemented; use --speculative off",
@@ -3766,6 +3884,9 @@ pub fn validate_deepseek_v41_options(options: &EngineOptions) -> Result<(), Engi
     }
     if options.vram_budget_mib == Some(0) {
         return Err(unsupported("--vram-budget-mib must be positive"));
+    }
+    if let Some(mib) = options.vram_budget_mib {
+        crate::planner::budget_bytes_from_mib(mib)?;
     }
     if options.gpu_weights != GpuWeightFormat::F16 {
         return Err(unsupported(
@@ -3985,6 +4106,7 @@ fn load_backends(
             mimo2_prefill_chunk,
             moe_expert_format,
             moe_fast_path,
+            options,
         );
     }
     if gguf.architecture() == Some(QWEN4EXP_ARCH) {
@@ -3998,6 +4120,7 @@ fn load_backends(
             gpu_layers,
             vram_budget_mib,
             moe_expert_cache_mib,
+            options,
         );
     }
     if gguf.architecture() == Some(GLM5_NEXT_ARCH) {
@@ -4024,7 +4147,15 @@ fn load_backends(
         return minimaxm3_backends(gguf, &cfg, capacity, slots, cache_mib);
     }
     if gguf.architecture() == Some(MUSE_GLIMMER_ARCH) {
-        return muse_glimmer_backends(gguf, capacity, slots, device, gpu_layers, vram_budget_mib);
+        return muse_glimmer_backends(
+            gguf,
+            capacity,
+            slots,
+            device,
+            gpu_layers,
+            vram_budget_mib,
+            options,
+        );
     }
     if kv_type == KvCacheType::F32 {
         return Err(EngineError::UnsupportedFeature(
@@ -5222,6 +5353,12 @@ impl Engine {
             let qcfg = Qwen4ExpConfig::from_gguf(&gguf)?;
             qcfg.validate_tensors(&gguf)?;
             tokenizer.add_eos_token_id(qcfg.endoftext_token_id);
+            if qcfg.nextn_predict_layers > 0 {
+                warnings.push(format!(
+                    "qwen4exp: validated {} NextN/MTP block(s) but only the text layers execute; MTP execution is deferred",
+                    qcfg.nextn_predict_layers
+                ));
+            }
             (
                 qcfg.to_model_config(),
                 Some(qcfg.summary()),
@@ -5447,30 +5584,11 @@ impl Engine {
                         "fullstack offload flags (--offload-mode/--ram-budget-mib/--moe-host-cache-mib/--moe-expert-dir/--prefetch-slots) are implemented for standard llama/qwen2/qwen3/qwen3moe/mixtral models only; this architecture has dedicated backend options".into(),
                     ));
                 }
-                if let Ok(geom) = geometry_from_gguf(
-                    &gguf,
-                    &config,
-                    capacity,
-                    max_slots,
-                    options.kv_type,
-                    options.gpu_weights,
-                ) {
-                    // Dedicated backends with their own layout source
-                    // (Muse-Glimmer prefix planner; DeepSeek `deepseek_v41_gpu`
-                    // summary; GLM-5 `glm5_next.gpu` summary) do not execute
-                    // the standard offload policy and must not publish a
-                    // misleading generic advisory plan.
-                    if !muse_glimmer && !deepseek_v41 && !glm5_next {
-                        if let Ok(mut plan) = plan_offload(&geom, &OffloadPolicy::default()) {
-                            plan.executed = false;
-                            plan.notes.push(
-                                "advisory geometry/roofline plan only: dedicated backend does not execute the standard offload policy"
-                                    .to_string(),
-                            );
-                            offload_plan = Some(plan);
-                        }
-                    }
-                }
+                // Dedicated backends use their own layout summaries
+                // (`qwen4exp.gpu`, `mimo2_gpu`, `muse_glimmer.gpu`,
+                // `glm5_next.gpu`, `deepseek_v41_gpu`) and never execute the
+                // standard offload policy, so `ModelInfo.offload` stays `None`
+                // rather than publishing a misleading generic advisory plan.
             } else {
                 if options.offload_mode == OffloadMode::GpuDisk && config.is_moe() {
                     return Err(EngineError::UnsupportedFeature(
@@ -13594,5 +13712,65 @@ mod moe_raw_audit_tests {
         let mut o = base.clone();
         o.moe_expert_cache_mib = Some(1);
         reject(o, "GPU MoE expert cache options");
+    }
+
+    #[test]
+    fn qwen4_mimo2_muse_auto_cpu_fallback_rejects_gpu_only_options() {
+        let base = EngineOptions {
+            device: Device::Auto,
+            gpu_layers: GpuLayers::All,
+            ..EngineOptions::default()
+        };
+        assert!(validate_qwen4exp_auto_cpu_fallback(&base).is_ok());
+        assert!(validate_mimo2_auto_cpu_fallback(&base).is_ok());
+        assert!(validate_muse_auto_cpu_fallback(&base).is_ok());
+
+        // Explicit GPU-only budgets/caches/formats must not be silently
+        // ignored when Device::Auto falls back to the CPU runner.
+        let mut vram = base.clone();
+        vram.vram_budget_mib = Some(1024);
+        for (arch, validate) in [
+            (
+                "qwen4exp",
+                validate_qwen4exp_auto_cpu_fallback
+                    as fn(&EngineOptions) -> Result<(), EngineError>,
+            ),
+            ("mimo2", validate_mimo2_auto_cpu_fallback),
+            ("muse-glimmer", validate_muse_auto_cpu_fallback),
+        ] {
+            let msg = validate(&vram)
+                .expect_err("auto fallback must reject explicit VRAM budget")
+                .to_string();
+            assert!(msg.contains(arch), "{arch}: {msg}");
+        }
+
+        let mut cache = base.clone();
+        cache.moe_expert_cache_mib = Some(1024);
+        for (arch, validate) in [
+            (
+                "qwen4exp",
+                validate_qwen4exp_auto_cpu_fallback
+                    as fn(&EngineOptions) -> Result<(), EngineError>,
+            ),
+            ("mimo2", validate_mimo2_auto_cpu_fallback),
+            ("muse-glimmer", validate_muse_auto_cpu_fallback),
+        ] {
+            let msg = validate(&cache)
+                .expect_err("auto fallback must reject explicit expert cache budget")
+                .to_string();
+            assert!(msg.contains(arch), "{arch}: {msg}");
+        }
+
+        let mut raw = base.clone();
+        raw.moe_expert_format = MoeExpertFormat::Raw;
+        assert!(validate_mimo2_auto_cpu_fallback(&raw).is_err());
+        assert!(validate_muse_auto_cpu_fallback(&raw).is_err());
+        let mut chunk = base.clone();
+        chunk.mimo2_prefill_chunk = Some(8);
+        assert!(validate_mimo2_auto_cpu_fallback(&chunk).is_err());
+        let mut weights = base.clone();
+        weights.gpu_weights = GpuWeightFormat::F32;
+        assert!(validate_qwen4exp_auto_cpu_fallback(&weights).is_err());
+        assert!(validate_muse_auto_cpu_fallback(&weights).is_err());
     }
 }

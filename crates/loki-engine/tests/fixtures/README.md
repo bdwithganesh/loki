@@ -1,3 +1,22 @@
+# Compatibility fixtures
+
+Tiny synthetic fixtures for the cross-architecture compatibility gate live in
+`crates/loki-engine/src/fixtures.rs` behind the `fixtures` feature (`loki_engine::fixtures`):
+
+- Dense (`llama`, `mistral`, `qwen2`, `qwen3`) and MoE (`qwen3moe`, `mixtral`) GGUFs built in
+  memory at test time.
+- Muse-Glimmer tiny F32 GGUF built from the same deterministic synthetic spec as
+  `muse_glimmer_tiny_goldens.json`.
+- DeepSeek-V4.1 tiny quant-typed GGUF shared with `crates/loki-engine/src/deepseek_v41/test_fixture.rs`.
+- MiniMax-M3.1 bytes from the committed `minimaxm3_tiny.gguf` fixture above.
+- Header-only GGUF bytes for every one of the 12 supported architectures (valid tiny tokenizer
+  plus one F32 tensor) for `loki inspect` and deferred-option validation tests.
+
+Fixed-real-geometry adapters (`qwen4exp`, `mimo2`, `glm5-next`) are exercised in the matrix via
+header-only inspection/option-rejection/clear-error tests; full execution tests for those adapters
+remain env-gated on real checkpoints. See `docs/COMPATIBILITY.md` for the complete capability
+registry.
+
 # `mimo2` test fixtures
 
 These fixtures are reference data for the CPU `mimo2` backend tests; they contain
