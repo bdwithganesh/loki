@@ -6,6 +6,7 @@ pub mod chat;
 pub mod config;
 mod cpu_moe;
 pub mod deepseek_v41;
+pub mod dense_tier;
 pub mod disk_stream;
 pub mod expert_tier;
 pub mod forward;
@@ -39,6 +40,7 @@ pub mod page_cache;
 mod par;
 pub mod planner;
 pub mod qwen4exp;
+pub mod ram_budget;
 pub mod sampler;
 mod slot_cache;
 pub mod speculative;
@@ -64,6 +66,7 @@ pub use config::{
 pub use deepseek_v41::{
     DeepSeekV41Config, DeepSeekV41GpuSummary, DeepSeekV41Runner, DeepSeekV41Summary, EngramTable,
 };
+pub use dense_tier::{DenseHostTier, DenseTierStats};
 pub use disk_stream::{
     write_record_file, DiskStreamError, PrefetchRing, PrefetchStats, PrefetchedRecord, RecordStore,
     RecordStoreInfo, MAX_PREFETCH_SLOTS, MIN_PREFETCH_SLOTS,
@@ -107,6 +110,11 @@ pub use planner::{
     plan_moe_from_components, plan_moe_gpu_layers, plan_moe_gpu_layers_with_format, GpuPlan,
     GpuPlanInput, MoeAutoPlan, DEFAULT_VRAM_BUDGET_MIB, GPU_VERIFY_ROWS,
     MAX_UNIFORM_ALIGNMENT_BYTES, MOE_WAVE_GROUP_CAP, VRAM_HEADROOM_PERCENT,
+};
+pub use ram_budget::{
+    auto_global_host_cap_mib, auto_host_cache_mib, detect_physical_ram_bytes, global_host_budget,
+    global_host_budget_for, max_explicit_host_cache_mib, resolve_host_cache_budget,
+    GlobalHostBudget, HostBudgetGuard, HostBudgetProfile, HostBudgetResolution, RamBudgetError,
 };
 pub use sampler::{
     apply_logit_bias, greedy_token, is_deterministic_greedy, log_softmax_top, prepare_logits,

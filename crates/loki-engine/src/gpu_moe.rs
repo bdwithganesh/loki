@@ -19,10 +19,9 @@ use wgpu::util::DeviceExt;
 
 use crate::config::{GpuWeightFormat, ModelConfig, MoeFastPath};
 use crate::moe::{plan_layer_routes, MoeLayerRoutes};
-#[cfg(test)]
-use crate::moe_cache::ExpertSlotLayout;
 use crate::moe_cache::{
-    copy_expert_raw, expert_tensors, pack_expert, plan_expert_cache_storage_pinned, ExpertCache,
+    copy_expert_raw, copy_expert_raw_slices, expert_tensors, pack_expert, pack_expert_slices,
+    plan_expert_cache_storage_pinned, ExpertCache, ExpertSliceTensors, ExpertSlotLayout,
     ExpertStorageMode, MoeCachePlan, MoeCacheStats, MoePoolLimits, RawQuantType,
     MOE_RAW_TABLES_BYTES,
 };
@@ -767,6 +766,12 @@ pub(crate) struct GpuMoe {
     pub raw_tables: wgpu::Buffer,
     pub plan: MoeCachePlan,
     pub source: Arc<GgufFile>,
+    /// Optional shared host-RAM/disk routed-expert tier (`gpu+disk` MoE
+    /// streaming and full-GPU host-RAM expert cache). When present, GPU cache
+    /// misses/pinned preloads source exact expert slices through the tier
+    /// (host LRU -> NVMe record pack/prefetch ring -> mmap fallback) instead
+    /// of always re-slicing the GGUF mmap.
+    pub offload_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
     pub state: Mutex<MoeCacheState>,
     pub first_layer: usize,
     pub gpu_layers: usize,
@@ -805,8 +810,46 @@ pub(crate) fn moe_fast_dims_ok(cfg: &ModelConfig) -> bool {
         && topk <= MOE_ROUTE_MAX_TOPK
 }
 
+/// Fill one expert slot (`layout.slot_bytes`) from either the shared
+/// host-RAM/disk `ExpertTier` (exact slices from host cache, NVMe pack, or
+/// mmap fallback) or directly from the GGUF mmap tensors (legacy path).
+#[allow(clippy::too_many_arguments)]
+fn fill_expert_slot(
+    cfg: &ModelConfig,
+    layout: &ExpertSlotLayout,
+    source: &GgufFile,
+    source_layer: usize,
+    expert: usize,
+    tier: Option<&crate::expert_tier::ExpertTier>,
+    dst: &mut [u8],
+) -> Result<(), EngineError> {
+    if let Some(tier) = tier {
+        let record = tier.get(source_layer, expert)?;
+        let slices = ExpertSliceTensors {
+            gate: record.gate(),
+            up: record.up(),
+            down: record.down(),
+            gate_ty: record.gate_ty,
+            up_ty: record.up_ty,
+            down_ty: record.down_ty,
+        };
+        match layout.storage {
+            ExpertStorageMode::Packed(fmt) => {
+                pack_expert_slices(cfg, fmt, layout, expert, &slices, dst)
+            }
+            ExpertStorageMode::Raw(_) => copy_expert_raw_slices(cfg, layout, expert, &slices, dst),
+        }
+    } else {
+        let tensors = expert_tensors(source, source_layer)?;
+        match layout.storage {
+            ExpertStorageMode::Packed(fmt) => pack_expert(cfg, fmt, layout, expert, &tensors, dst),
+            ExpertStorageMode::Raw(_) => copy_expert_raw(cfg, layout, expert, &tensors, dst),
+        }
+    }
+}
+
 impl GpuMoe {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -816,6 +859,31 @@ impl GpuMoe {
         cache_budget_bytes: u64,
         source: Arc<GgufFile>,
         fast_path: MoeFastPath,
+    ) -> Result<Self, String> {
+        Self::new_with_tier(
+            device,
+            queue,
+            cfg,
+            storage,
+            gpu_layers,
+            cache_budget_bytes,
+            source,
+            fast_path,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_tier(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cfg: &ModelConfig,
+        storage: ExpertStorageMode,
+        gpu_layers: usize,
+        cache_budget_bytes: u64,
+        source: Arc<GgufFile>,
+        fast_path: MoeFastPath,
+        offload_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
     ) -> Result<Self, String> {
         let limits = device.limits();
         if limits.max_storage_buffers_per_shader_stage < 6 {
@@ -1135,40 +1203,55 @@ impl GpuMoe {
                 .preload_pinned()
                 .map_err(|e| format!("MoE pinned expert preload failed: {e}"))?;
             let slot_count = misses.len() as u64;
-            for miss in misses {
-                let pinned_layer = miss.key / plan.n_expert;
+            let mut idx = 0usize;
+            while idx < misses.len() {
+                let pinned_layer = misses[idx].key / plan.n_expert;
                 let source_layer = first_layer + pinned_layer as usize;
-                let expert = (miss.key % plan.n_expert) as usize;
-                let pack_result = (|| -> Result<(), EngineError> {
-                    let tensors = expert_tensors(&source, source_layer)?;
-                    match plan.layout.storage {
-                        ExpertStorageMode::Packed(fmt) => {
-                            pack_expert(cfg, fmt, &plan.layout, expert, &tensors, &mut pack_scratch)
-                        }
-                        ExpertStorageMode::Raw(_) => {
-                            copy_expert_raw(cfg, &plan.layout, expert, &tensors, &mut pack_scratch)
-                        }
-                    }
-                })();
-                if let Err(err) = pack_result {
-                    return Err(format!(
-                        "MoE pinned expert preload failed (layer {source_layer} expert {expert}): {err}"
-                    ));
+                let mut end = idx + 1;
+                while end < misses.len() && misses[end].key / plan.n_expert == pinned_layer {
+                    end += 1;
                 }
-                #[cfg(test)]
-                if let Some(msg) = take_test_preload_failure() {
-                    return Err(format!(
-                        "MoE pinned expert preload failed (layer {source_layer} expert {expert}): {msg}"
-                    ));
+                if let Some(tier) = offload_tier.as_deref() {
+                    let experts: Vec<u32> = misses[idx..end]
+                        .iter()
+                        .map(|m| m.key % plan.n_expert)
+                        .collect();
+                    tier.prefetch(source_layer, &experts).map_err(|e| {
+                        format!("MoE pinned expert preload failed (layer {source_layer}): {e}")
+                    })?;
                 }
-                let shard = shards.get(miss.shard as usize).ok_or_else(|| {
-                    format!(
-                        "MoE pinned expert preload failed (layer {source_layer} expert {expert}): shard {} missing",
-                        miss.shard
+                for miss in &misses[idx..end] {
+                    let expert = (miss.key % plan.n_expert) as usize;
+                    fill_expert_slot(
+                        cfg,
+                        &plan.layout,
+                        &source,
+                        source_layer,
+                        expert,
+                        offload_tier.as_deref(),
+                        &mut pack_scratch,
                     )
-                })?;
-                queue.write_buffer(shard, u64::from(miss.local) * slot_bytes, &pack_scratch);
-                cache.note_upload(slot_bytes);
+                    .map_err(|err| {
+                        format!(
+                            "MoE pinned expert preload failed (layer {source_layer} expert {expert}): {err}"
+                        )
+                    })?;
+                    #[cfg(test)]
+                    if let Some(msg) = take_test_preload_failure() {
+                        return Err(format!(
+                            "MoE pinned expert preload failed (layer {source_layer} expert {expert}): {msg}"
+                        ));
+                    }
+                    let shard = shards.get(miss.shard as usize).ok_or_else(|| {
+                        format!(
+                            "MoE pinned expert preload failed (layer {source_layer} expert {expert}): shard {} missing",
+                            miss.shard
+                        )
+                    })?;
+                    queue.write_buffer(shard, u64::from(miss.local) * slot_bytes, &pack_scratch);
+                    cache.note_upload(slot_bytes);
+                }
+                idx = end;
             }
             preload_ns = elapsed_ns(Some(t_preload)).unwrap_or(0);
             preload_slots = slot_count;
@@ -1209,6 +1292,7 @@ impl GpuMoe {
             raw_tables,
             plan,
             source,
+            offload_tier,
             state: Mutex::new(MoeCacheState {
                 experts: cache,
                 pack_scratch,
@@ -2949,6 +3033,36 @@ impl GpuRunner {
         let stride = shared_moe.param_stride;
         let source_layer = shared_moe.first_layer + layer_idx;
         let slot_bytes = layout.slot_bytes;
+        // When a host/disk expert tier is attached (`gpu+disk` MoE streaming
+        // or full-GPU host-RAM tier), prefetch every non-resident expert this
+        // layer routes to once, in ascending expert order (matching route group
+        // order and the prefetch ring's FIFO delivery), so overlapped NVMe
+        // reads run ahead of the wave staging/GPU compute.
+        if let Some(tier) = shared_moe.offload_tier.as_deref() {
+            let base_key = (layer_idx as u32)
+                .checked_mul(n_expert as u32)
+                .ok_or_else(|| EngineError::Inference("MoE expert key overflow".into()))?;
+            let mut prefetch_experts: Vec<u32> = Vec::new();
+            {
+                let cache_state = lock_moe_state(&shared_moe.state);
+                if let Some(err) = &cache_state.poisoned {
+                    return Err(EngineError::Inference(format!(
+                        "MoE expert cache is poisoned (fail-stop): {err}"
+                    )));
+                }
+                for group in &routes.groups {
+                    let key = base_key
+                        .checked_add(group.expert)
+                        .ok_or_else(|| EngineError::Inference("MoE expert key overflow".into()))?;
+                    if !cache_state.experts.contains_resident_key(key) {
+                        prefetch_experts.push(group.expert);
+                    }
+                }
+            }
+            if !prefetch_experts.is_empty() {
+                tier.prefetch(source_layer, &prefetch_experts)?;
+            }
+        }
         let mut waves_submitted = 0usize;
         let mut g0 = 0usize;
         let mut ring_staged: Vec<(usize, usize)> = Vec::new();
@@ -3028,7 +3142,6 @@ impl GpuRunner {
                     for (mi, miss) in misses.iter().enumerate() {
                         let expert = (miss.key % n_expert as u32) as usize;
                         let stage_result = (|| -> Result<(), EngineError> {
-                            let tensors = expert_tensors(&shared_moe.source, source_layer)?;
                             // Test-only copy-failure hook: consumed only on a
                             // raw miss after cache acquire, before ring acquire.
                             // `test_fail_copy_skip` lets earlier misses stage
@@ -3059,14 +3172,15 @@ impl GpuRunner {
                                     if panic_during_copy {
                                         panic!("injected MoE ring copy panic");
                                     }
-                                    match layout.storage {
-                                        ExpertStorageMode::Packed(fmt) => {
-                                            pack_expert(cfg, fmt, &layout, expert, &tensors, dst)
-                                        }
-                                        ExpertStorageMode::Raw(_) => {
-                                            copy_expert_raw(cfg, &layout, expert, &tensors, dst)
-                                        }
-                                    }
+                                    fill_expert_slot(
+                                        cfg,
+                                        &layout,
+                                        &shared_moe.source,
+                                        source_layer,
+                                        expert,
+                                        shared_moe.offload_tier.as_deref(),
+                                        dst,
+                                    )
                                 });
                             match write_res {
                                 Ok(Ok(())) => match ring.finish(ridx) {
@@ -3119,35 +3233,26 @@ impl GpuRunner {
                         let expert = (miss.key % n_expert as u32) as usize;
                         let t_pack = profile.then(std::time::Instant::now);
                         let pack_result = (|| -> Result<(), EngineError> {
-                            let tensors = expert_tensors(&shared_moe.source, source_layer)?;
-                            match layout.storage {
-                                ExpertStorageMode::Packed(fmt) => pack_expert(
-                                    cfg,
-                                    fmt,
-                                    &layout,
-                                    expert,
-                                    &tensors,
-                                    &mut cache_state.pack_scratch,
-                                ),
-                                ExpertStorageMode::Raw(_) => {
-                                    #[cfg(test)]
-                                    if cache_state.test_fail_copy.is_some() {
-                                        if cache_state.test_fail_copy_skip == 0 {
-                                            let err = cache_state.test_fail_copy.take().unwrap();
-                                            cache_state.test_fail_copy_skip = 0;
-                                            return Err(EngineError::Inference(err));
-                                        }
-                                        cache_state.test_fail_copy_skip -= 1;
-                                    }
-                                    copy_expert_raw(
-                                        cfg,
-                                        &layout,
-                                        expert,
-                                        &tensors,
-                                        &mut cache_state.pack_scratch,
-                                    )
+                            #[cfg(test)]
+                            if matches!(layout.storage, ExpertStorageMode::Raw(_))
+                                && cache_state.test_fail_copy.is_some()
+                            {
+                                if cache_state.test_fail_copy_skip == 0 {
+                                    let err = cache_state.test_fail_copy.take().unwrap();
+                                    cache_state.test_fail_copy_skip = 0;
+                                    return Err(EngineError::Inference(err));
                                 }
+                                cache_state.test_fail_copy_skip -= 1;
                             }
+                            fill_expert_slot(
+                                cfg,
+                                &layout,
+                                &shared_moe.source,
+                                source_layer,
+                                expert,
+                                shared_moe.offload_tier.as_deref(),
+                                &mut cache_state.pack_scratch,
+                            )
                         })();
                         perf.add_pack_copy(elapsed_ns(t_pack));
                         if let Err(err) = pack_result {

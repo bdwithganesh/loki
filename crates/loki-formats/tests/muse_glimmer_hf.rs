@@ -190,7 +190,12 @@ fn muse_hf_f32_inspect_virtual_convert_and_semantics() {
     assert_eq!(g.tensor("output_norm.weight").unwrap().ty, GgmlType::F32);
 
     // Semantics: centered norms get +1, final norm is unchanged, Q/K norms
-    // are synthesized as 3.87 / 1.0, and Q/K projection rows are interleaved.
+    // are synthesized as 3.87 / 1.0. Direct loading keeps the Q/K projection
+    // rows in source order (flagged in the metadata); only `convert` reorders.
+    assert!(matches!(
+        g.get("muse-glimmer.source_rotary_split_half"),
+        Some(Value::Bool(true))
+    ));
     let src_norm = &src["model.norm.weight"].data;
     assert_eq!(
         g.tensor_bytes("output_norm.weight").unwrap(),
@@ -223,46 +228,10 @@ fn muse_hf_f32_inspect_virtual_convert_and_semantics() {
     assert_eq!(kn.len(), MUSE_HEAD_DIM);
     assert!(kn.iter().all(|&v| v == 1.0));
 
-    for (hf, gguf, heads) in [
-        ("self_attn.q_proj.weight", "attn_q.weight", MUSE_HEADS),
-        ("self_attn.k_proj.weight", "attn_k.weight", MUSE_HEADS_KV),
-    ] {
-        let raw = &src[&format!("model.layers.0.{hf}")].data;
-        let rows = heads * MUSE_HEAD_DIM;
-        let row_floats = MUSE_E;
-        let src_rows: Vec<&[u8]> = (0..rows)
-            .map(|r| &raw[r * row_floats * 4..(r + 1) * row_floats * 4])
-            .collect();
-        let out = g.tensor_bytes(&format!("blk.0.{gguf}")).unwrap();
-        assert_eq!(out.len(), raw.len());
-        let half = MUSE_HEAD_DIM / 2;
-        for head in 0..heads {
-            for i in 0..half {
-                let lo_out = (head * MUSE_HEAD_DIM + 2 * i) * row_floats * 4;
-                let hi_out = (head * MUSE_HEAD_DIM + 2 * i + 1) * row_floats * 4;
-                let lo_src = (head * MUSE_HEAD_DIM + i) * row_floats * 4;
-                let hi_src = (head * MUSE_HEAD_DIM + half + i) * row_floats * 4;
-                assert_eq!(
-                    &out[lo_out..lo_out + row_floats * 4],
-                    src_rows[head * MUSE_HEAD_DIM + i]
-                );
-                assert_eq!(
-                    &out[hi_out..hi_out + row_floats * 4],
-                    src_rows[head * MUSE_HEAD_DIM + half + i]
-                );
-                assert_eq!(
-                    &raw[lo_src..lo_src + row_floats * 4],
-                    src_rows[head * MUSE_HEAD_DIM + i]
-                );
-                assert_eq!(
-                    &raw[hi_src..hi_src + row_floats * 4],
-                    src_rows[head * MUSE_HEAD_DIM + half + i]
-                );
-            }
-        }
-    }
     // Unchanged projections keep their raw row-major bytes.
     for (hf, gguf) in [
+        ("self_attn.q_proj.weight", Some("attn_q.weight")),
+        ("self_attn.k_proj.weight", Some("attn_k.weight")),
         ("self_attn.v_proj.weight", Some("attn_v.weight")),
         ("self_attn.o_proj.weight", Some("attn_output.weight")),
         ("self_attn.gate_proj.weight", Some("attn_gate.weight")),
@@ -289,7 +258,8 @@ fn muse_hf_f32_inspect_virtual_convert_and_semantics() {
         );
     }
 
-    // Streaming convert (copy) must match the virtual bytes wholesale.
+    // Streaming convert (copy) matches the virtual bytes except for the Q/K
+    // projections, which are written in the canonical adjacent-pair row order.
     let out_path = dir.join("converted.gguf");
     let report = convert_to_gguf(
         &dir,
@@ -310,6 +280,9 @@ fn muse_hf_f32_inspect_virtual_convert_and_semantics() {
     assert_eq!(report.fallback.len(), 0);
     let native = GgufFile::open(&out_path).expect("open converted GGUF");
     assert!(!native.is_virtual());
+    assert!(native
+        .get("muse-glimmer.source_rotary_split_half")
+        .is_none());
     assert_eq!(native.architecture(), Some("muse-glimmer"));
     for t in g.tensors() {
         let n = native.tensor(&t.name).expect("converted tensor present");
@@ -317,7 +290,7 @@ fn muse_hf_f32_inspect_virtual_convert_and_semantics() {
         assert_eq!(n.ty, t.ty, "{} type", t.name);
         assert_eq!(
             native.tensor_bytes(&t.name).unwrap(),
-            g.tensor_bytes(&t.name).unwrap(),
+            canonical_bytes(g, &t.name),
             "{} bytes",
             t.name
         );
@@ -388,7 +361,7 @@ fn muse_hf_bf16_f16_roundtrip_and_row_interleave() {
         for t in g.tensors() {
             assert_eq!(
                 native.tensor_bytes(&t.name).unwrap(),
-                g.tensor_bytes(&t.name).unwrap(),
+                canonical_bytes(g, &t.name),
                 "{dtype} {}",
                 t.name
             );
@@ -747,4 +720,26 @@ fn dedicated_hf_configs_are_recognized_by_inspect_but_not_loadable() {
         assert!(err.to_string().contains(needle), "{model_type}: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+/// Bytes `loki convert` must write for a tensor of the direct-loaded model:
+/// Q/K projection rows move from split-half to adjacent-pair order.
+fn canonical_bytes(g: &GgufFile, name: &str) -> Vec<u8> {
+    let raw = g.tensor_bytes(name).unwrap();
+    if !name.ends_with("attn_q.weight") && !name.ends_with("attn_k.weight") {
+        return raw.to_vec();
+    }
+    let rows = g.tensor(name).unwrap().dims[1] as usize;
+    let row = raw.len() / rows;
+    let half = MUSE_HEAD_DIM / 2;
+    let mut out = Vec::with_capacity(raw.len());
+    for head in 0..rows / MUSE_HEAD_DIM {
+        for i in 0..half {
+            for r in [i, half + i] {
+                let start = (head * MUSE_HEAD_DIM + r) * row;
+                out.extend_from_slice(&raw[start..start + row]);
+            }
+        }
+    }
+    out
 }

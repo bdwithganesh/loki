@@ -187,6 +187,11 @@ pub async fn props(State(state): State<AppState>) -> Response {
                 body["offload_runtime"] = value;
             }
         }
+        if let Some(stats) = engine.dense_tier_stats() {
+            if let Ok(value) = serde_json::to_value(stats) {
+                body["dense_tier"] = value;
+            }
+        }
     }
     Json(body).into_response()
 }
@@ -1574,6 +1579,8 @@ mod slot_tests {
                     "expert_cache_bytes": 200,
                     "expert_cache_slots": 8,
                     "expert_slot_bytes": 25,
+                    "gpu_managed_experts": true,
+                    "host_expert_bytes": 0,
                     "routed_expert_bytes_total": 1000,
                     "state_vram_bytes_per_slot": 10,
                     "scratch_vram_bytes_per_slot": 11,
@@ -1771,6 +1778,8 @@ mod slot_tests {
                 "expert_format": "raw",
                 "expert_slot_words": 16,
                 "expert_slot_bytes": 64,
+                "vram_expert_cache_slots": 4,
+                "vram_expert_cache_bytes": 256,
                 "active_expert_bytes": 128,
                 "host_expert_cache_slots": 1,
                 "host_expert_cache_bytes": 64,

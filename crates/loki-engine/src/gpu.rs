@@ -2528,7 +2528,7 @@ impl GpuShared {
 
 impl GpuShared {
     /// Create the shared GPU context, upload all weights once, and compile pipelines.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn new(
         gguf: &Arc<GgufFile>,
         cfg: ModelConfig,
@@ -2542,6 +2542,41 @@ impl GpuShared {
         moe_cache_bytes: u64,
         moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
         moe_fast_path: crate::config::MoeFastPath,
+    ) -> Result<Self, String> {
+        Self::new_with_tier(
+            gguf,
+            cfg,
+            capacity,
+            weight_format,
+            gpu_layers,
+            kv_type,
+            slots,
+            paging,
+            fingerprint,
+            moe_cache_bytes,
+            moe_storage,
+            moe_fast_path,
+            None,
+        )
+    }
+
+    /// Like [`GpuShared::new`] with an optional host-RAM/disk expert tier used
+    /// by GPU MoE expert loads (`gpu+disk` streaming / full-GPU host tier).
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_tier(
+        gguf: &Arc<GgufFile>,
+        cfg: ModelConfig,
+        capacity: usize,
+        weight_format: GpuWeightFormat,
+        gpu_layers: usize,
+        kv_type: KvCacheType,
+        slots: usize,
+        paging: Option<&KvPagingRequest>,
+        fingerprint: u64,
+        moe_cache_bytes: u64,
+        moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
+        moe_fast_path: crate::config::MoeFastPath,
+        offload_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
     ) -> Result<Self, String> {
         let weight_f16 = weight_format == GpuWeightFormat::F16;
         let weight_q8 = weight_format == GpuWeightFormat::Q8_0;
@@ -3238,7 +3273,7 @@ impl GpuShared {
                 "internal error: GPU MoE storage mode was not resolved before initialization"
                     .to_string()
             })?;
-            let moe = GpuMoe::new(
+            let moe = GpuMoe::new_with_tier(
                 &shared.device,
                 &shared.queue,
                 &shared.cfg,
@@ -3247,6 +3282,7 @@ impl GpuShared {
                 moe_cache_bytes,
                 Arc::clone(gguf),
                 moe_fast_path,
+                offload_tier,
             )?;
             shared.moe = Some(moe);
         }
@@ -6541,7 +6577,7 @@ impl GpuRunner {
 }
 
 /// Create one shared GPU context and `slots` independent sequences sharing the weights.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn create_gpu_runners(
     gguf: &Arc<GgufFile>,
     cfg: &ModelConfig,
@@ -6555,7 +6591,39 @@ pub(crate) fn create_gpu_runners(
     moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
     moe_fast_path: crate::config::MoeFastPath,
 ) -> Result<(Vec<GpuRunner>, String), String> {
-    create_gpu_runners_partial(
+    create_gpu_runners_with_tier(
+        gguf,
+        cfg,
+        capacity,
+        slots,
+        weight_format,
+        kv_type,
+        paging,
+        fingerprint,
+        moe_cache_bytes,
+        moe_storage,
+        moe_fast_path,
+        None,
+    )
+}
+
+/// Like [`create_gpu_runners`] with an optional host/disk expert tier.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_gpu_runners_with_tier(
+    gguf: &Arc<GgufFile>,
+    cfg: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+    weight_format: GpuWeightFormat,
+    kv_type: KvCacheType,
+    paging: Option<&KvPagingRequest>,
+    fingerprint: u64,
+    moe_cache_bytes: u64,
+    moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
+    moe_fast_path: crate::config::MoeFastPath,
+    offload_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
+) -> Result<(Vec<GpuRunner>, String), String> {
+    create_gpu_runners_partial_with_tier(
         gguf,
         cfg,
         capacity,
@@ -6568,11 +6636,12 @@ pub(crate) fn create_gpu_runners(
         moe_cache_bytes,
         moe_storage,
         moe_fast_path,
+        offload_tier,
     )
 }
 
 /// Create shared partial GPU context: the last `gpu_layers` layers plus the output head.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn create_gpu_runners_partial(
     gguf: &Arc<GgufFile>,
     cfg: &ModelConfig,
@@ -6587,6 +6656,40 @@ pub(crate) fn create_gpu_runners_partial(
     moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
     moe_fast_path: crate::config::MoeFastPath,
 ) -> Result<(Vec<GpuRunner>, String), String> {
+    create_gpu_runners_partial_with_tier(
+        gguf,
+        cfg,
+        capacity,
+        slots,
+        weight_format,
+        gpu_layers,
+        kv_type,
+        paging,
+        fingerprint,
+        moe_cache_bytes,
+        moe_storage,
+        moe_fast_path,
+        None,
+    )
+}
+
+/// Like [`create_gpu_runners_partial`] with an optional host/disk expert tier.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_gpu_runners_partial_with_tier(
+    gguf: &Arc<GgufFile>,
+    cfg: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+    weight_format: GpuWeightFormat,
+    gpu_layers: usize,
+    kv_type: KvCacheType,
+    paging: Option<&KvPagingRequest>,
+    fingerprint: u64,
+    moe_cache_bytes: u64,
+    moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
+    moe_fast_path: crate::config::MoeFastPath,
+    offload_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
+) -> Result<(Vec<GpuRunner>, String), String> {
     if gpu_layers == 0 || gpu_layers > cfg.n_layer {
         return Err(format!(
             "invalid partial GPU layer count {gpu_layers}: model has {} layers",
@@ -6594,7 +6697,7 @@ pub(crate) fn create_gpu_runners_partial(
         ));
     }
     let count = slots.max(1);
-    let shared = Arc::new(GpuShared::new(
+    let shared = Arc::new(GpuShared::new_with_tier(
         gguf,
         cfg.clone(),
         capacity,
@@ -6607,6 +6710,7 @@ pub(crate) fn create_gpu_runners_partial(
         moe_cache_bytes,
         moe_storage,
         moe_fast_path,
+        offload_tier,
     )?);
     let mut label = if let Some(paged) = shared.paged.as_ref() {
         let pool_bytes = u64::from(paged.pool_pages) * u64::from(paged.layout.page_bytes);

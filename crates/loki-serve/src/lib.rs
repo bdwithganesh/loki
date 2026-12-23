@@ -790,6 +790,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn props_reports_dense_host_tier_when_active() {
+        use loki_engine::{Device, Engine, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "loki-serve-props-dense-tier-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny.gguf");
+        write_tiny_serve_model(&model);
+        let options = EngineOptions {
+            context_size: Some(32),
+            device: Device::Cpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Fixed(0),
+            kv_type: KvCacheType::F16,
+            offload_mode: loki_engine::OffloadMode::CpuDisk,
+            ram_budget_mib: Some(4),
+            low_memory: true,
+            ..EngineOptions::default()
+        };
+        let engine = Engine::load(&model, options).unwrap();
+        let config = ServerConfig {
+            deepseek: Default::default(),
+            gpu_layers: GpuLayers::Fixed(0),
+            ram_budget_mib: Some(4),
+            offload_mode: loki_engine::OffloadMode::CpuDisk,
+            low_memory: true,
+            ..config_for_test(&model, Device::Cpu)
+        };
+        let state = AppState::new(config);
+        state.set_engine(engine);
+        let app = router(state);
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .uri("/props")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["dense_tier"]["enabled"], true);
+        assert_eq!(v["dense_tier"]["budget_bytes"], 4 * 1024 * 1024);
+        assert!(v.get("offload_runtime").is_none());
+        assert_eq!(v["offload"]["resolved_mode"], "cpu+disk");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn props_reports_kv_paging_only_for_paged_engine() {
         use loki_engine::{
             Device, Engine, EngineError, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType,

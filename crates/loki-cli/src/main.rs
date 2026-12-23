@@ -2529,6 +2529,7 @@ mod tests {
         assert!(help.contains("--moe-fast-path"), "{help}");
         assert!(help.contains("--host-expert-cache-mib"), "{help}");
         assert!(help.contains("--moe-host-cache-mib"), "{help}");
+        assert!(help.contains("--low-memory"), "{help}");
         assert!(help.contains("--mimo2-prefill-chunk"), "{help}");
         assert!(help.contains("device-side routing"), "{help}");
     }
@@ -2939,6 +2940,7 @@ mod tests {
             "experts",
             "--prefetch-slots",
             "3",
+            "--low-memory",
             "run",
             "model.gguf",
             "--prompt",
@@ -2951,6 +2953,7 @@ mod tests {
         assert_eq!(cli.moe_host_cache_mib, Some(1024));
         assert_eq!(cli.moe_expert_dir.as_deref(), Some(Path::new("experts")));
         assert_eq!(cli.prefetch_slots, Some(3));
+        assert!(cli.low_memory);
 
         let defaults =
             Cli::try_parse_from(["loki", "run", "model.gguf", "--prompt", "hi"]).unwrap();
@@ -2959,6 +2962,7 @@ mod tests {
         assert_eq!(defaults.moe_host_cache_mib, None);
         assert_eq!(defaults.moe_expert_dir, None);
         assert_eq!(defaults.prefetch_slots, None);
+        assert!(!defaults.low_memory);
 
         for (mode, expected) in [
             ("auto", CliOffloadMode::Auto),

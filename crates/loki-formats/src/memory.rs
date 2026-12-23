@@ -349,9 +349,12 @@ pub fn explicit_budget_warning(
 }
 
 /// Checked byte length for host staging buffers: returns `None` on usize
-/// overflow (instead of truncating/wrapping).
+/// overflow and for sizes no allocator can serve (above `isize::MAX`).
 pub fn checked_allocation_bytes(count: usize, unit_bytes: u64) -> Option<usize> {
-    usize::try_from(unit_bytes).ok()?.checked_mul(count)
+    usize::try_from(unit_bytes)
+        .ok()?
+        .checked_mul(count)
+        .filter(|&bytes| bytes <= isize::MAX as usize)
 }
 
 #[cfg(windows)]
@@ -688,7 +691,7 @@ mod tests {
         assert!(low_96.contains("low-memory profile cap"), "{low_96}");
         let unknown = HostMemory::from_total_bytes(None);
         let low_unknown =
-            explicit_budget_warning(&unknown, true, 512 * MIB, "host cache", cap).unwrap();
+            explicit_budget_warning(&unknown, true, 2 * GIB, "host cache", cap).unwrap();
         assert!(
             low_unknown.contains("physical RAM unknown"),
             "{low_unknown}"

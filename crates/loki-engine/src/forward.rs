@@ -9,6 +9,7 @@ use loki_gguf::{GgmlType, GgufFile};
 use rayon::prelude::*;
 
 use crate::config::{KvCacheType, ModelConfig, RopeScaling};
+use crate::dense_tier::DenseHostTier;
 use crate::moe::{route_logits, softmax_in_place};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model, LayerFlags};
 use crate::EngineError;
@@ -695,6 +696,9 @@ pub struct Runner {
     batch_scratch: Option<BatchScratch>,
     /// Optional host-RAM/disk routed-expert tier (standard MoE models only).
     expert_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
+    /// Optional explicit host-RAM LRU tier for dense weight tensors
+    /// (`gpu+ram`/`cpu+disk` dense runs with a RAM budget).
+    dense_tier: Option<Arc<DenseHostTier>>,
 }
 
 impl Runner {
@@ -788,7 +792,14 @@ impl Runner {
             scratch,
             batch_scratch: None,
             expert_tier,
+            dense_tier: None,
         })
+    }
+
+    /// Attach an explicit dense host-RAM LRU tier (shared across slots).
+    pub(crate) fn with_dense_tier(mut self, dense_tier: Option<Arc<DenseHostTier>>) -> Self {
+        self.dense_tier = dense_tier;
+        self
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -885,6 +896,7 @@ impl Runner {
             token,
             pos,
             self.expert_tier.as_deref(),
+            self.dense_tier.as_deref(),
         )?;
         Ok(self.scratch.x[..self.cfg.n_embd].to_vec())
     }
@@ -944,6 +956,7 @@ impl Runner {
             scratch,
             batch_scratch,
             expert_tier,
+            dense_tier,
         } = self;
         if batch_scratch.is_none() {
             *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity)?);
@@ -954,6 +967,7 @@ impl Runner {
         let layers: &[Layer1D] = layers;
         let rope_freqs: &[f32] = rope_freqs;
         let expert_tier = expert_tier.as_deref();
+        let dense_tier = dense_tier.as_deref();
 
         let mut pos = start_pos;
         let mut idx = 0usize;
@@ -972,6 +986,7 @@ impl Runner {
                 pos,
                 false,
                 expert_tier,
+                dense_tier,
             )?;
             pos += b;
             idx += b;
@@ -981,7 +996,7 @@ impl Runner {
         if need_last_logits {
             let last_off = (last_len - 1) * n_embd;
             scratch.x[..n_embd].copy_from_slice(&bs.x[last_off..last_off + n_embd]);
-            output_head_from_scratch(gguf, cfg, output_norm, *tied_output, scratch)?;
+            output_head_from_scratch(gguf, cfg, output_norm, *tied_output, scratch, dense_tier)?;
             Ok(Some(scratch.logits[..cfg.n_vocab].to_vec()))
         } else {
             Ok(None)
@@ -1025,6 +1040,7 @@ impl Runner {
             tied_output,
             batch_scratch,
             expert_tier,
+            dense_tier,
             ..
         } = self;
         if batch_scratch.is_none() {
@@ -1036,6 +1052,7 @@ impl Runner {
         let layers: &[Layer1D] = layers;
         let rope_freqs: &[f32] = rope_freqs;
         let expert_tier = expert_tier.as_deref();
+        let dense_tier = dense_tier.as_deref();
         let is_moe = cfg.is_moe();
         let out_name = if *tied_output {
             "token_embd.weight"
@@ -1058,6 +1075,7 @@ impl Runner {
                 pos,
                 true,
                 expert_tier,
+                dense_tier,
             )?;
             for j in 0..b {
                 let x = &bs.x[j * n_embd..(j + 1) * n_embd];
@@ -1075,7 +1093,15 @@ impl Runner {
                     dst,
                 )?;
             } else {
-                matmul_batch_ex(gguf, out_name, &bs.norm[..b * n_embd], b, dst, true)?;
+                matmul_batch_dense(
+                    dense_tier,
+                    gguf,
+                    out_name,
+                    &bs.norm[..b * n_embd],
+                    b,
+                    dst,
+                    true,
+                )?;
             }
             if let Some(s) = cfg.logit_scale {
                 for l in dst.iter_mut() {
@@ -1129,6 +1155,7 @@ impl Runner {
             rope_attn_factor,
             batch_scratch,
             expert_tier,
+            dense_tier,
             ..
         } = self;
         if batch_scratch.is_none() {
@@ -1139,6 +1166,7 @@ impl Runner {
         let cfg: &ModelConfig = cfg;
         let rope_freqs: &[f32] = rope_freqs;
         let expert_tier = expert_tier.as_deref();
+        let dense_tier = dense_tier.as_deref();
 
         let mut idx = 0usize;
         let mut pos = start_pos;
@@ -1156,6 +1184,7 @@ impl Runner {
                 pos,
                 false,
                 expert_tier,
+                dense_tier,
             )?;
             out[idx * n_embd..(idx + b) * n_embd].copy_from_slice(&bs.x[..b * n_embd]);
             idx += b;
@@ -1204,6 +1233,7 @@ impl Runner {
             pos,
             need_logits,
             self.expert_tier.as_deref(),
+            self.dense_tier.as_deref(),
         )
     }
 }
@@ -1298,8 +1328,13 @@ impl SendPtr {
 /// serial row loop (tiny K/V projections, small models' short matrices).
 pub(crate) const PARALLEL_MIN_BYTES: usize = 128 * 1024;
 
-pub(crate) fn mat_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<MatView<'a>, EngineError> {
-    let (info, bytes, rows, cols) = gguf.matrix(name)?;
+fn mat_view_from_matrix<'a>(
+    info: &loki_gguf::TensorInfo,
+    bytes: &'a [u8],
+    rows: usize,
+    cols: usize,
+    name: &str,
+) -> Result<MatView<'a>, EngineError> {
     let bs = info.ty.block_size();
     let ts = info.ty.type_size();
     if cols % bs != 0 {
@@ -1308,6 +1343,13 @@ pub(crate) fn mat_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<MatView<'a>
         )));
     }
     let row_bytes = cols / bs * ts;
+    let expected = rows.saturating_mul(row_bytes);
+    if bytes.len() < expected {
+        return Err(EngineError::Inference(format!(
+            "tensor '{name}' has {} bytes, expected at least {expected}",
+            bytes.len()
+        )));
+    }
     Ok(MatView {
         bytes,
         rows,
@@ -1315,6 +1357,11 @@ pub(crate) fn mat_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<MatView<'a>
         ty: info.ty,
         row_bytes,
     })
+}
+
+pub(crate) fn mat_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<MatView<'a>, EngineError> {
+    let (info, bytes, rows, cols) = gguf.matrix(name)?;
+    mat_view_from_matrix(info, bytes, rows, cols, name)
 }
 
 /// Build a matrix view over raw tensor bytes (for example a cached expert
@@ -1884,6 +1931,93 @@ fn matvec(gguf: &GgufFile, name: &str, x: &[f32], out: &mut [f32]) -> Result<(),
     matvec_view(&view, 0, x, out)
 }
 
+/// Dense matvec backed by the optional explicit host-RAM LRU tier. On a cache
+/// hit the matrix view is built over the cached exact raw bytes; on a miss
+/// the tensor is copied into the bounded LRU (or read directly from mmap when
+/// the tier is disabled or the tensor exceeds the whole budget).
+fn matvec_dense(
+    tier: Option<&DenseHostTier>,
+    gguf: &GgufFile,
+    name: &str,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), EngineError> {
+    if let Some(tier) = tier {
+        if tier.is_enabled() {
+            let (info, src, rows, cols) = gguf.matrix(name)?;
+            if let Some(cached) = tier.get_or_copy(name, src)? {
+                let view = mat_view_from_matrix(info, &cached, rows, cols, name)?;
+                if out.len() != view.rows {
+                    return Err(EngineError::Inference(format!(
+                        "matvec '{name}': output length {} does not match rows {}",
+                        out.len(),
+                        view.rows
+                    )));
+                }
+                return matvec_view(&view, 0, x, out);
+            }
+            let view = mat_view_from_matrix(info, src, rows, cols, name)?;
+            if out.len() != view.rows {
+                return Err(EngineError::Inference(format!(
+                    "matvec '{name}': output length {} does not match rows {}",
+                    out.len(),
+                    view.rows
+                )));
+            }
+            return matvec_view(&view, 0, x, out);
+        }
+    }
+    matvec(gguf, name, x, out)
+}
+
+fn matvec_many_dense(
+    tier: Option<&DenseHostTier>,
+    gguf: &GgufFile,
+    outputs: &mut [(&str, &mut [f32])],
+    x: &[f32],
+) -> Result<(), EngineError> {
+    match tier {
+        Some(t) if t.is_enabled() => {
+            for (name, out) in outputs.iter_mut() {
+                matvec_dense(Some(t), gguf, name, x, out)?;
+            }
+            Ok(())
+        }
+        _ => matvec_many(gguf, outputs, x),
+    }
+}
+
+fn matmul_batch_dense(
+    tier: Option<&DenseHostTier>,
+    gguf: &GgufFile,
+    name: &str,
+    x: &[f32],
+    batch: usize,
+    out: &mut [f32],
+    prefer_reuse: bool,
+) -> Result<(), EngineError> {
+    if let Some(tier) = tier {
+        if tier.is_enabled() {
+            let (info, src, rows, cols) = gguf.matrix(name)?;
+            let cached = tier.get_or_copy(name, src)?;
+            let bytes: &[u8] = cached.as_deref().map(|c| c.as_slice()).unwrap_or(src);
+            let view = mat_view_from_matrix(info, bytes, rows, cols, name)?;
+            let expected = view.rows.checked_mul(batch).ok_or_else(|| {
+                EngineError::Inference(format!("matmul '{name}': output size overflow"))
+            })?;
+            if out.len() != expected {
+                return Err(EngineError::Inference(format!(
+                    "matmul '{name}': output length {} does not match batch {batch} * rows {}",
+                    out.len(),
+                    view.rows
+                )));
+            }
+            return matmul_batch_view(&view, 0, x, batch, out, prefer_reuse);
+        }
+    }
+    matmul_batch_ex(gguf, name, x, batch, out, prefer_reuse)
+}
+
 fn add_in_place(a: &mut [f32], b: &[f32]) {
     for (x, y) in a.iter_mut().zip(b.iter()) {
         *x += *y;
@@ -2160,6 +2294,7 @@ fn forward_layers(
     token: u32,
     pos: usize,
     expert_tier: Option<&crate::expert_tier::ExpertTier>,
+    dense_tier: Option<&DenseHostTier>,
 ) -> Result<(), EngineError> {
     let n_embd = cfg.n_embd;
     let embed = gguf.tensor_row_f32("token_embd.weight", token as usize)?;
@@ -2185,7 +2320,8 @@ fn forward_layers(
         let q_name = format!("{lp}attn_q.weight");
         let k_name = format!("{lp}attn_k.weight");
         let v_name = format!("{lp}attn_v.weight");
-        matvec_many(
+        matvec_many_dense(
+            dense_tier,
             gguf,
             &mut [
                 (&q_name, &mut scratch.q[..cfg.q_dim()]),
@@ -2245,7 +2381,8 @@ fn forward_layers(
             &mut scratch.attn_k_f32,
             &mut scratch.attn_v_f32,
         );
-        matvec(
+        matvec_dense(
+            dense_tier,
             gguf,
             &format!("{lp}attn_output.weight"),
             &scratch.attn,
@@ -2375,7 +2512,8 @@ fn forward_layers(
             let ff = cfg.n_ff;
             let gate_name = format!("{lp}ffn_gate.weight");
             let up_name = format!("{lp}ffn_up.weight");
-            matvec_many(
+            matvec_many_dense(
+                dense_tier,
                 gguf,
                 &mut [
                     (&gate_name, &mut scratch.ffn_gate[..ff]),
@@ -2386,7 +2524,8 @@ fn forward_layers(
             for i in 0..ff {
                 scratch.ffn_act[i] = silu(scratch.ffn_gate[i]) * scratch.ffn_up[i];
             }
-            matvec(
+            matvec_dense(
+                dense_tier,
                 gguf,
                 &format!("{lp}ffn_down.weight"),
                 &scratch.ffn_act[..ff],
@@ -2407,6 +2546,7 @@ fn output_head_from_scratch(
     output_norm: &[f32],
     tied_output: bool,
     scratch: &mut Scratch,
+    dense_tier: Option<&DenseHostTier>,
 ) -> Result<(), EngineError> {
     let n_embd = cfg.n_embd;
     rmsnorm(
@@ -2420,7 +2560,8 @@ fn output_head_from_scratch(
     } else {
         "output.weight"
     };
-    matvec(
+    matvec_dense(
+        dense_tier,
         gguf,
         out_name,
         &scratch.norm[..n_embd],
@@ -2452,6 +2593,7 @@ fn run_batch_chunk(
     start_pos: usize,
     prefer_reuse: bool,
     expert_tier: Option<&crate::expert_tier::ExpertTier>,
+    dense_tier: Option<&DenseHostTier>,
 ) -> Result<(), EngineError> {
     let batch = tokens.len();
     debug_assert!(batch > 0 && batch <= CPU_BATCH_MAX);
@@ -2470,7 +2612,7 @@ fn run_batch_chunk(
             if is_moe {
                 crate::cpu_moe::matmul_batch_exact_ex(gguf, name, x, batch, out)
             } else {
-                matmul_batch_ex(gguf, name, x, batch, out, prefer_reuse)
+                matmul_batch_dense(dense_tier, gguf, name, x, batch, out, prefer_reuse)
             }
         };
 
@@ -2671,6 +2813,7 @@ fn forward_impl(
     pos: usize,
     need_logits: bool,
     expert_tier: Option<&crate::expert_tier::ExpertTier>,
+    dense_tier: Option<&DenseHostTier>,
 ) -> Result<(), EngineError> {
     forward_layers(
         gguf,
@@ -2683,11 +2826,12 @@ fn forward_impl(
         token,
         pos,
         expert_tier,
+        dense_tier,
     )?;
     if !need_logits {
         return Ok(());
     }
-    output_head_from_scratch(gguf, cfg, output_norm, tied_output, scratch)
+    output_head_from_scratch(gguf, cfg, output_norm, tied_output, scratch, dense_tier)
 }
 
 #[cfg(test)]

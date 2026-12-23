@@ -876,14 +876,54 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                 mib(GPU_PLANNING_SCRATCH_BYTES),
                 GPU_PLANNING_HEADROOM_PERCENT
             ));
+            if is_moe && (ram_budget_bytes > 0 || disk_dir.is_some()) {
+                // Full-GPU MoE may still attach a secondary host-RAM expert
+                // cache and/or NVMe expert pack for cache-miss/eviction loads.
+                ram_resident = ram_budget_bytes.min(total_expert);
+                if disk_dir.is_some() {
+                    disk_pack = align_up(
+                        record_bytes.saturating_mul((geom.n_layer * geom.n_expert) as u64),
+                        4096,
+                    );
+                    staging = record_bytes.saturating_mul(prefetch_slots as u64);
+                }
+                notes.push(format!(
+                    "full-GPU MoE secondary expert tier: host RAM LRU {} and disk pack {}{}",
+                    mib(ram_resident),
+                    mib(disk_pack),
+                    if staging > 0 {
+                        format!(" (staging ring {})", mib(staging))
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
         }
         OffloadMode::Cpu => {
             if !is_moe {
-                // Dense CPU weights are mmap-backed (OS page cache manages RAM).
-                stream_active = active;
-                notes.push(
-                    "dense CPU weights are mmap-backed; the OS page cache provides the RAM tier and demand-paged NVMe supplies misses".to_string(),
-                );
+                if ram_budget_bytes > 0 {
+                    // Explicit bounded dense host-RAM LRU tier over the
+                    // mmap-backed weights.
+                    ram_resident = ram_budget_bytes.min(geom.total_weight_bytes());
+                    let frac = if geom.total_weight_bytes() > 0 {
+                        (ram_resident as f64 / geom.total_weight_bytes() as f64).min(1.0)
+                    } else {
+                        0.0
+                    };
+                    ram_active = (active as f64 * frac).floor() as u64;
+                    stream_active = active.saturating_sub(ram_active);
+                    notes.push(format!(
+                        "explicit dense host-RAM LRU tier {} ({:.1}% of weight bytes); remaining weights stream through mmap/OS page cache",
+                        mib(ram_resident),
+                        frac * 100.0
+                    ));
+                } else {
+                    // Dense CPU weights are mmap-backed (OS page cache manages RAM).
+                    stream_active = active;
+                    notes.push(
+                        "dense CPU weights are mmap-backed; the OS page cache provides the RAM tier and demand-paged NVMe supplies misses".to_string(),
+                    );
+                }
             } else {
                 let host_capable = total_expert.min(geom.total_weight_bytes());
                 ram_resident = ram_budget_bytes.min(host_capable);
@@ -1053,45 +1093,82 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
             if is_moe {
                 let prefix_expert_total: u64 =
                     geom.layer_expert_bytes.iter().take(prefix_layers).sum();
-                ram_resident = ram_budget_bytes.min(prefix_expert_total);
-                if ram_resident == 0 && prefix_expert_total > 0 {
-                    return Err(OffloadError::Impossible {
-                        mode: resolved,
-                        message: format!(
-                            "host RAM budget is smaller than one routed expert record ({})",
-                            mib(record_bytes)
-                        ),
-                    });
-                }
-                let frac = expert_resident_fraction(prefix_expert_total, ram_resident);
-                let prefix_non_expert: u64 =
-                    geom.layer_non_expert_bytes.iter().take(prefix_layers).sum();
-                let prefix_expert_active = prefix_active.saturating_sub(prefix_non_expert);
-                ram_active = (prefix_expert_active as f64 * frac).floor() as u64;
-                stream_active = prefix_active
-                    .saturating_sub(ram_active)
-                    .saturating_add(gpu_missed);
-                if disk_dir.is_some() {
-                    disk_pack = align_up(
-                        record_bytes.saturating_mul((geom.n_layer * geom.n_expert) as u64),
-                        4096,
-                    );
-                    staging = record_bytes.saturating_mul(prefetch_slots as u64);
-                }
-                notes.push(format!(
-                    "GPU+RAM: last {} / {} layers + head in VRAM; {} CPU prefix layer(s) use a {} host RAM expert cache ({:.1}% of prefix expert bytes)",
-                    k,
-                    geom.n_layer,
-                    prefix_layers,
-                    mib(ram_resident),
-                    frac * 100.0
-                ));
-                if stream_active > 0 {
+                if prefix_layers == 0 {
+                    // Full-GPU outcome of gpu+ram: every layer is on the GPU,
+                    // but routed experts whose VRAM cache slots miss/evict can
+                    // still use the shared host-RAM expert cache.
+                    ram_resident = ram_budget_bytes.min(total_expert);
+                    let frac = expert_resident_fraction(total_expert, ram_resident);
+                    ram_active = (gpu_missed as f64 * frac).floor() as u64;
+                    ram_active = ram_active.min(gpu_missed);
+                    stream_active = gpu_missed.saturating_sub(ram_active);
+                    pcie_transfer = gpu_missed;
+                    if disk_dir.is_some() {
+                        disk_pack = align_up(
+                            record_bytes.saturating_mul((geom.n_layer * geom.n_expert) as u64),
+                            4096,
+                        );
+                        staging = record_bytes.saturating_mul(prefetch_slots as u64);
+                    }
                     notes.push(format!(
-                        "{} active bytes/token of CPU-prefix experts exceed the RAM cache and are streamed through the mmap page cache{}",
-                        stream_active,
-                        if disk_dir.is_some() { "/disk expert tier" } else { "" }
+                        "GPU+RAM: all {} layers + head in VRAM; full-GPU MoE expert cache misses use the {} host RAM expert tier ({:.1}% of routed-expert bytes){}",
+                        geom.n_layer,
+                        mib(ram_resident),
+                        frac * 100.0,
+                        if disk_dir.is_some() {
+                            format!(" plus a {} disk expert pack", mib(disk_pack))
+                        } else {
+                            String::new()
+                        }
                     ));
+                    if stream_active > 0 {
+                        notes.push(format!(
+                            "{} active GPU-expert bytes/token exceed the host RAM cache and are streamed from the mmap page cache{}",
+                            stream_active,
+                            if disk_dir.is_some() { "/disk expert tier" } else { "" }
+                        ));
+                    }
+                } else {
+                    ram_resident = ram_budget_bytes.min(prefix_expert_total);
+                    if ram_resident == 0 && prefix_expert_total > 0 {
+                        return Err(OffloadError::Impossible {
+                            mode: resolved,
+                            message: format!(
+                                "host RAM budget is smaller than one routed expert record ({})",
+                                mib(record_bytes)
+                            ),
+                        });
+                    }
+                    let frac = expert_resident_fraction(prefix_expert_total, ram_resident);
+                    let prefix_non_expert: u64 =
+                        geom.layer_non_expert_bytes.iter().take(prefix_layers).sum();
+                    let prefix_expert_active = prefix_active.saturating_sub(prefix_non_expert);
+                    ram_active = (prefix_expert_active as f64 * frac).floor() as u64;
+                    stream_active = prefix_active
+                        .saturating_sub(ram_active)
+                        .saturating_add(gpu_missed);
+                    if disk_dir.is_some() {
+                        disk_pack = align_up(
+                            record_bytes.saturating_mul((geom.n_layer * geom.n_expert) as u64),
+                            4096,
+                        );
+                        staging = record_bytes.saturating_mul(prefetch_slots as u64);
+                    }
+                    notes.push(format!(
+                        "GPU+RAM: last {} / {} layers + head in VRAM; {} CPU prefix layer(s) use a {} host RAM expert cache ({:.1}% of prefix expert bytes)",
+                        k,
+                        geom.n_layer,
+                        prefix_layers,
+                        mib(ram_resident),
+                        frac * 100.0
+                    ));
+                    if stream_active > 0 {
+                        notes.push(format!(
+                            "{} active bytes/token of CPU-prefix experts exceed the RAM cache and are streamed through the mmap page cache{}",
+                            stream_active,
+                            if disk_dir.is_some() { "/disk expert tier" } else { "" }
+                        ));
+                    }
                 }
             } else {
                 // Dense prefix weights + CPU prefix KV must fit the host RAM budget.
@@ -1115,9 +1192,10 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                     });
                 }
                 ram_resident = need_ram;
-                stream_active = prefix_active;
+                ram_active = prefix_active;
+                stream_active = 0;
                 notes.push(format!(
-                    "GPU+RAM dense: last {} / {} layers + head in VRAM; {} CPU prefix layer(s) fit the {} host RAM budget (mmap/OS page cache, not explicitly pinned)",
+                    "GPU+RAM dense: last {} / {} layers + head in VRAM; {} CPU prefix layer(s) fit the {} host RAM budget with the explicit dense host-RAM LRU tier (weights cached in RAM; OS page cache remains the fallback)",
                     k, geom.n_layer, prefix_layers, mib(ram_budget_bytes)
                 ));
             }
@@ -1212,16 +1290,23 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                 vram_active = non_expert_active_gpu
                     .saturating_add(hot_expert)
                     .min(active_gpu);
-                stream_active = active_gpu.saturating_sub(vram_active);
-                pcie_transfer = stream_active;
+                let remaining_active = active_gpu.saturating_sub(vram_active);
+                ram_resident = ram_budget_bytes.min(total_expert);
+                let ram_frac = expert_resident_fraction(total_expert, ram_resident);
+                ram_active = (remaining_active as f64 * ram_frac).floor() as u64;
+                ram_active = ram_active.min(remaining_active);
+                stream_active = remaining_active.saturating_sub(ram_active);
+                // Host-RAM and NVMe-resident experts both upload to VRAM.
+                pcie_transfer = ram_active.saturating_add(stream_active);
                 disk_pack = align_up(
                     record_bytes.saturating_mul((geom.n_layer * geom.n_expert) as u64),
                     4096,
                 );
                 staging = record_bytes.saturating_mul(prefetch_slots as u64);
                 notes.push(format!(
-                    "GPU+disk MoE: non-expert layers in VRAM, hot expert pool {} in leftover VRAM, remaining routed experts streamed from the {} NVMe pack through a {} staging ring ({} slots)",
+                    "GPU+disk MoE: non-expert layers in VRAM, hot expert pool {} in leftover VRAM, {} host RAM LRU expert cache, remaining routed experts streamed from the {} NVMe pack through a {} staging ring ({} slots)",
                     mib(leftover.min(total_expert_gpu)),
+                    mib(ram_resident),
                     mib(disk_pack),
                     mib(staging),
                     prefetch_slots
@@ -1269,10 +1354,26 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                     frac * 100.0
                 ));
             } else {
-                stream_active = active;
-                notes.push(
-                    "CPU+disk dense: weights are mmap-backed; the OS page cache is the RAM tier and NVMe supplies demand-paged misses (prefetch ring applies to MoE expert records)".to_string(),
-                );
+                if ram_budget_bytes > 0 {
+                    ram_resident = ram_budget_bytes.min(geom.total_weight_bytes());
+                    let frac = if geom.total_weight_bytes() > 0 {
+                        (ram_resident as f64 / geom.total_weight_bytes() as f64).min(1.0)
+                    } else {
+                        0.0
+                    };
+                    ram_active = (active as f64 * frac).floor() as u64;
+                    stream_active = active.saturating_sub(ram_active);
+                    notes.push(format!(
+                        "CPU+disk dense: explicit dense host-RAM LRU tier {} ({:.1}% of weight bytes); remaining weights use the mmap/OS page cache (the prefetch ring applies to MoE expert records)",
+                        mib(ram_resident),
+                        frac * 100.0
+                    ));
+                } else {
+                    stream_active = active;
+                    notes.push(
+                        "CPU+disk dense: weights are mmap-backed; the OS page cache is the RAM tier and NVMe supplies demand-paged misses (prefetch ring applies to MoE expert records)".to_string(),
+                    );
+                }
             }
         }
         OffloadMode::Auto => unreachable!("auto is resolved above"),
@@ -1409,8 +1510,8 @@ pub fn reconcile_plan_with_backend(
             let ring_bytes = moe_residency
                 .map(|m| m.upload_ring_bytes)
                 .unwrap_or(plan.moe_upload_ring_bytes);
-            let eff_pool = if plan.resolved_mode == OffloadMode::Gpu {
-                pool_bytes.max(total_expert_gpu).min(total_expert_gpu)
+            let eff_pool = if plan.resolved_mode == OffloadMode::Gpu && moe_residency.is_none() {
+                total_expert_gpu
             } else {
                 pool_bytes.min(total_expert_gpu)
             };
@@ -1426,8 +1527,13 @@ pub fn reconcile_plan_with_backend(
             let frac = expert_resident_fraction(total_expert_gpu, eff_pool);
             let hot = (expert_active as f64 * frac).floor() as u64;
             vram_active = non_expert_active.saturating_add(hot);
-            stream_active = expert_active.saturating_sub(hot);
-            pcie_transfer = stream_active;
+            let remaining = expert_active.saturating_sub(hot);
+            let ram_res = ram_resident.min(total_expert_disk);
+            let ram_frac = expert_resident_fraction(total_expert_disk, ram_res);
+            ram_active = (remaining as f64 * ram_frac).floor() as u64;
+            ram_active = ram_active.min(remaining);
+            stream_active = remaining.saturating_sub(ram_active);
+            pcie_transfer = remaining;
         } else {
             vram_active = active_gpu_for_layers(geom, k);
             vram_resident = gpu_weight_bytes_for_layers(geom, k, true);
@@ -1670,6 +1776,24 @@ mod tests {
         let plan = plan_offload(&geom, &p).unwrap();
         assert!(plan.ram_resident_bytes > 0);
         assert!(plan.ram_resident_bytes <= 8192 * MIB);
+        assert!(plan.ram_active_bytes > 0);
+        assert_eq!(plan.stream_active_bytes, 0);
+        let sum = plan.vram_active_bytes + plan.ram_active_bytes + plan.stream_active_bytes;
+        assert_eq!(sum, plan.active_bytes_per_token);
+
+        // Dense cpu+disk/cpu with an explicit RAM budget attributes the
+        // bounded dense host-RAM LRU fraction instead of pure mmap streaming.
+        for mode in [OffloadMode::Cpu, OffloadMode::CpuDisk] {
+            let mut dp = policy(mode);
+            dp.ram_budget_mib = Some(1024);
+            let dplan = plan_offload(&geom, &dp).unwrap();
+            assert_eq!(dplan.ram_resident_bytes, 1024 * MIB);
+            assert!(dplan.ram_active_bytes > 0);
+            assert!(dplan.stream_active_bytes > 0);
+            let sum = dplan.vram_active_bytes + dplan.ram_active_bytes + dplan.stream_active_bytes;
+            assert_eq!(sum, dplan.active_bytes_per_token);
+            assert!(dplan.notes.iter().any(|n| n.contains("dense host-RAM LRU")));
+        }
     }
 
     #[test]
@@ -1786,6 +1910,88 @@ mod tests {
                 || plan.estimate.bound == "pcie"
                 || plan.estimate.bound == "disk"
         );
+        // With a host RAM cache, part of the non-VRAM expert active bytes are
+        // attributed to the RAM LRU tier; the PCIe transfer includes both RAM
+        // and disk-served experts.
+        mp.moe_host_cache_mib = Some(1024);
+        let cached_plan = plan_offload(&moe, &mp).unwrap();
+        assert_eq!(cached_plan.ram_resident_bytes, 1024 * MIB);
+        assert!(cached_plan.ram_active_bytes > 0);
+        assert!(cached_plan.stream_active_bytes > 0);
+        assert_eq!(
+            cached_plan.pcie_transfer_bytes,
+            cached_plan.ram_active_bytes + cached_plan.stream_active_bytes
+        );
+        let sum = cached_plan.vram_active_bytes
+            + cached_plan.ram_active_bytes
+            + cached_plan.stream_active_bytes;
+        assert_eq!(sum, cached_plan.active_bytes_per_token);
+        assert!(cached_plan.notes.iter().any(|n| n.contains("host RAM LRU")));
+    }
+
+    #[test]
+    fn gpu_full_moe_secondary_host_disk_tier_is_planned_and_reconciled() {
+        let geom = moe_geom();
+        let mut p = policy(OffloadMode::Gpu);
+        p.vram_budget_mib = Some(8192);
+        p.moe_host_cache_mib = Some(1024);
+        p.disk_dir = Some(PathBuf::from("experts"));
+        p.prefetch_slots = 3;
+        let plan = plan_offload(&geom, &p).unwrap();
+        assert_eq!(plan.resolved_mode, OffloadMode::Gpu);
+        assert_eq!(plan.n_gpu_layers, geom.n_layer);
+        assert_eq!(plan.ram_resident_bytes, 1024 * MIB);
+        assert!(plan.disk_pack_bytes > 0 && plan.staging_bytes > 0);
+        assert!(plan
+            .notes
+            .iter()
+            .any(|n| n.contains("full-GPU MoE secondary expert tier")));
+        // Reconcile preserves the configured host/disk secondary tier and
+        // accounts non-resident active experts against the RAM/stream split.
+        let reconciled = reconcile_plan_with_backend(
+            &geom,
+            &plan,
+            geom.n_layer,
+            Some(MoeGpuResidency {
+                pool_bytes: geom.gpu_expert_bytes * 8,
+                upload_ring_bytes: geom.gpu_expert_bytes,
+            }),
+            true,
+            false,
+        );
+        assert!(reconciled.executed);
+        assert_eq!(reconciled.resolved_mode, OffloadMode::Gpu);
+        assert_eq!(reconciled.ram_resident_bytes, 1024 * MIB);
+        assert!(reconciled.ram_active_bytes > 0);
+        assert!(reconciled.stream_active_bytes > 0);
+        assert_eq!(
+            reconciled.pcie_transfer_bytes,
+            reconciled.ram_active_bytes + reconciled.stream_active_bytes
+        );
+        let sum = reconciled.vram_active_bytes
+            + reconciled.ram_active_bytes
+            + reconciled.stream_active_bytes;
+        assert_eq!(sum, reconciled.active_bytes_per_token);
+    }
+
+    #[test]
+    fn gpu_ram_full_gpu_moe_outcome_uses_host_tier_for_expert_misses() {
+        let geom = moe_geom();
+        let mut p = policy(OffloadMode::GpuRam);
+        p.vram_budget_mib = Some(2048);
+        p.ram_budget_mib = Some(1024);
+        let plan = plan_offload(&geom, &p).unwrap();
+        assert_eq!(plan.resolved_mode, OffloadMode::GpuRam);
+        assert_eq!(plan.n_gpu_layers, geom.n_layer, "full-GPU outcome");
+        assert_eq!(plan.ram_resident_bytes, 1024 * MIB);
+        assert!(plan.ram_active_bytes > 0);
+        assert!(plan.stream_active_bytes > 0);
+        let sum = plan.vram_active_bytes + plan.ram_active_bytes + plan.stream_active_bytes;
+        assert_eq!(sum, plan.active_bytes_per_token);
+        assert!(plan
+            .notes
+            .iter()
+            .any(|n| n.contains("full-GPU MoE expert cache misses")));
     }
 
     #[test]
