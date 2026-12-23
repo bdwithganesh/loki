@@ -34,6 +34,7 @@ use loki_gguf::{GgmlType, GgufFile};
 use wgpu::util::DeviceExt;
 
 use crate::gpu::{create_gpu_device, QUANT_SEGMENTS_WGSL};
+use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::lookahead::{Draft, Speculation, SpeculativeRunner};
 use crate::prompt_images::PromptImages;
@@ -3584,6 +3585,9 @@ fn build_scratch(cfg: &Qwen4ExpConfig, draft: bool) -> Result<ScratchOffsets, En
 }
 
 /// GPU/hybrid runner for one sequence slot of Qwen4-35B-A3B.
+/// `committed`, `written` and `draft_pos` of a checkpoint.
+type StateMarks = [usize; 3];
+
 pub struct Qwen4ExpGpuRunner {
     shared: Arc<Qwen4ExpGpuShared>,
     gpu_id: u64,
@@ -3609,6 +3613,7 @@ pub struct Qwen4ExpGpuRunner {
     index_ring: wgpu::Buffer,
     ple_ring: wgpu::Buffer,
     draft_state: wgpu::Buffer,
+    checkpoints: Checkpoints<StateMarks>,
     images: PromptImages,
     active_experts: wgpu::Buffer,
     batch_experts: wgpu::Buffer,
@@ -3714,6 +3719,7 @@ impl Qwen4ExpGpuRunner {
             index_ring,
             ple_ring,
             draft_state,
+            checkpoints: Checkpoints::default(),
             images: PromptImages::default(),
             active_experts,
             batch_experts,
@@ -3801,6 +3807,7 @@ impl Qwen4ExpGpuRunner {
             &[0u8; EXPERT_STAT_WORDS * 4],
         );
         batch.submit()?;
+        self.checkpoints.forget_after(0);
         self.pos = 0;
         self.committed = 0;
         self.written = 0;
@@ -4021,23 +4028,69 @@ impl Qwen4ExpGpuRunner {
         if pos == self.pos {
             return Ok(());
         }
-        if pos >= self.committed && self.written - pos <= RECENT_POSITIONS {
-            self.pos = pos;
-            self.tokens.truncate(pos);
-            self.draft_pos = self.draft_pos.min(pos);
-            if self.images.truncate(pos) {
-                self.write_rope_positions(pos);
-            }
-            return Ok(());
-        }
-        let prefix = self.tokens[..pos].to_vec();
-        let mut images = std::mem::take(&mut self.images);
-        self.reset();
-        if !images.is_empty() {
+        let tokens = self.tokens[..pos].to_vec();
+        let mut images = self.images.clone();
+        let start = self.wind_back(pos)?;
+        if start == 0 && !images.is_empty() {
             images.truncate(pos);
             self.set_images(images);
         }
-        self.forward_tokens(&prefix, 0, pos, LogitRows::None)
+        self.forward_tokens(&tokens[start..], start, pos, LogitRows::None)
+    }
+
+    /// Keep a copy of the state at this position, so that [`Self::wind_back`] can
+    /// return to it.
+    pub fn checkpoint(&mut self) {
+        let shared = &self.shared;
+        let state = [
+            &self.gdn_state,
+            &self.index_ring,
+            &self.ple_ring,
+            &self.draft_state,
+        ];
+        let marks = [self.committed, self.written, self.draft_pos];
+        self.checkpoints
+            .save(&shared.device, &shared.queue, self.pos, &state, marks);
+    }
+
+    /// Go back to `pos` or, if its state is gone, to the last checkpoint before
+    /// it, or to the start. Returns the position reached.
+    pub fn wind_back(&mut self, pos: usize) -> Result<usize, EngineError> {
+        if pos >= self.pos {
+            return Ok(self.pos);
+        }
+        let mut reached = pos;
+        if pos >= self.committed && self.written - pos <= RECENT_POSITIONS {
+            self.checkpoints.forget_after(pos);
+            self.draft_pos = self.draft_pos.min(pos);
+        } else {
+            let shared = &self.shared;
+            let state = [
+                &self.gdn_state,
+                &self.index_ring,
+                &self.ple_ring,
+                &self.draft_state,
+            ];
+            let restored = self
+                .checkpoints
+                .restore(&shared.device, &shared.queue, pos, &state);
+            let Some((saved, marks)) = restored else {
+                self.reset_state_gpu()?;
+                if !self.images.is_empty() {
+                    self.set_images(PromptImages::default());
+                }
+                return Ok(0);
+            };
+            reached = saved;
+            [self.committed, self.written, self.draft_pos] = marks;
+            self.ahead.clear();
+        }
+        self.pos = reached;
+        self.tokens.truncate(reached);
+        if self.images.truncate(pos) {
+            self.write_rope_positions(pos);
+        }
+        Ok(reached)
     }
 
     /// Diagnostics hook: force the next logits/router readback to fail so

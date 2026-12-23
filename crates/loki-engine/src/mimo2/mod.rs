@@ -51,11 +51,11 @@ pub use config::{LayerKind, Mimo2Config, Mimo2Summary};
 /// Maximum accepted host-RAM budget for routed experts (1 TiB).
 pub const MAX_HOST_EXPERT_CACHE_MIB: u64 = 1_048_576;
 /// Default prompt prefill chunk size (tokens) for batched GPU prefill.
-pub const DEFAULT_MIMO2_PREFILL_CHUNK: usize = 16;
+pub const DEFAULT_MIMO2_PREFILL_CHUNK: usize = 64;
 /// Low-memory profile prompt prefill chunk size (tokens).
 pub const LOW_MEMORY_PREFILL_CHUNK: usize = 4;
 /// Maximum supported prompt prefill chunk size.
-pub const MAX_MIMO2_PREFILL_CHUNK: usize = 32;
+pub const MAX_MIMO2_PREFILL_CHUNK: usize = 128;
 #[cfg(feature = "gpu")]
 pub use gpu::{Mimo2ExpertCacheStats, Mimo2GpuOptions, Mimo2GpuRunner, Mimo2HybridRunner};
 pub use runner::Mimo2Runner;

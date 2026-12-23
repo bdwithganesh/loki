@@ -2000,6 +2000,302 @@ unsafe fn dequant_q6_k(row: &[u8], out: &mut [f32]) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Blocks as 16-bit integers for `quant_batch`
+// ---------------------------------------------------------------------------
+
+/// Whether [`decode_i16`] knows `ty` on this CPU.
+pub(crate) fn decodes_i16(ty: GgmlType) -> bool {
+    match ty {
+        GgmlType::Q3_K
+        | GgmlType::Q4_K
+        | GgmlType::IQ4_XS
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ1_M => true,
+        GgmlType::IQ3_XXS => std::arch::is_x86_feature_detected!("avx512vbmi"),
+        _ => false,
+    }
+}
+
+/// Decode a block to integers in units of the returned scale, without the
+/// offsets of Q4_K.
+///
+/// # Safety
+/// The CPU must have the AVX-512 features of this module.
+pub(crate) unsafe fn decode_i16(ty: GgmlType, block: &[u8], out: &mut [i16; 256]) -> Option<f32> {
+    debug_assert_eq!(block.len(), ty.type_size());
+    let dst = out.as_mut_ptr();
+    decodes_i16(ty).then(|| match ty {
+        GgmlType::Q3_K => i16_q3_k(block, dst),
+        GgmlType::Q4_K => i16_q4_k(block, dst),
+        GgmlType::IQ4_XS => i16_iq4_xs(block, dst),
+        GgmlType::IQ2_XXS => i16_iq2_xxs(block, dst),
+        GgmlType::IQ2_XS => i16_iq2_xs(block, dst),
+        GgmlType::IQ1_M => i16_iq1_m(block, dst),
+        _ => i16_iq3_xxs(block, dst),
+    })
+}
+
+/// 32 signed bytes times `low` (first half) and `high`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn put32(values: __m256i, low: i16, high: i16, dst: *mut i16) {
+    let scale = _mm512_inserti64x4::<1>(
+        _mm512_castsi256_si512(_mm256_set1_epi16(low)),
+        _mm256_set1_epi16(high),
+    );
+    let product = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(values), scale);
+    _mm512_storeu_si512(dst.cast(), product);
+}
+
+/// The 32 signed bytes `j` of a block, times the scales of their groups of 16.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn put_groups(values: __m256i, scales: __m256i, j: usize, dst: *mut i16) {
+    const GROUPS: [[i16; 32]; 8] = {
+        let mut groups = [[0; 32]; 8];
+        let mut i = 0;
+        while i < 256 {
+            groups[i / 32][i % 32] = (i / 16) as i16;
+            i += 1;
+        }
+        groups
+    };
+    let groups = _mm512_loadu_si512(GROUPS[j].as_ptr().cast());
+    let scales = _mm512_permutexvar_epi16(groups, _mm512_castsi256_si512(scales));
+    let product = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(values), scales);
+    _mm512_storeu_si512(dst.add(32 * j).cast(), product);
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn i16_q3_k(blk: &[u8], dst: *mut i16) -> f32 {
+    // Four low bits of the 16 scales, then two high bits.
+    let low = _mm_loadl_epi64(blk.as_ptr().add(96).cast());
+    let low = _mm_unpacklo_epi64(low, _mm_srli_epi16::<4>(low));
+    let high = _mm_set1_epi32(load_u32(blk.as_ptr().add(104)) as i32);
+    let high = _mm_srlv_epi32(high, _mm_setr_epi32(0, 2, 4, 6));
+    let scales = _mm_or_si128(
+        _mm_and_si128(low, _mm_set1_epi8(0xF)),
+        _mm_slli_epi16::<4>(_mm_and_si128(high, _mm_set1_epi8(3))),
+    );
+    let scales = _mm256_sub_epi16(_mm256_cvtepu8_epi16(scales), _mm256_set1_epi16(32));
+
+    let pairs = _mm512_loadu_si512(blk.as_ptr().add(32).cast());
+    let high = _mm256_loadu_si256(blk.as_ptr().cast());
+    let high = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(high), _mm256_srli_epi16::<4>(high));
+    for j in 0..4usize {
+        let q = _mm512_srl_epi16(pairs, _mm_cvtsi32_si128(2 * j as i32));
+        let q = _mm512_and_si512(q, _mm512_set1_epi8(3));
+        // Four less where the high bit is not set.
+        let clear = _mm512_testn_epi8_mask(high, _mm512_set1_epi8(1 << j));
+        let q = _mm512_mask_sub_epi8(q, clear, q, _mm512_set1_epi8(4));
+        put_groups(_mm512_castsi512_si256(q), scales, j, dst);
+        put_groups(_mm512_extracti64x4_epi64::<1>(q), scales, j + 4, dst);
+    }
+    f16_le(blk, 108)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn i16_q4_k(blk: &[u8], dst: *mut i16) -> f32 {
+    let (scales, _) = crate::quant_batch::scales_offsets_k4(&blk[4..16]);
+    let scales = _mm_cvtsi64_si128(scales as i64);
+    let scales = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(scales, scales));
+    let low = _mm256_set1_epi8(0xF);
+    for j in 0..4usize {
+        let q = _mm256_loadu_si256(blk.as_ptr().add(16 + 32 * j).cast());
+        put_groups(_mm256_and_si256(q, low), scales, 2 * j, dst);
+        let q = _mm256_and_si256(_mm256_srli_epi16::<4>(q), low);
+        put_groups(q, scales, 2 * j + 1, dst);
+    }
+    f16_le(blk, 0)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn i16_iq4_xs(blk: &[u8], dst: *mut i16) -> f32 {
+    // Four low bits of the 8 scales, then two high bits.
+    let low = _mm_cvtsi32_si128(load_u32(blk.as_ptr().add(4)) as i32);
+    let low = _mm_unpacklo_epi8(low, _mm_srli_epi16::<4>(low));
+    let low = _mm_cvtepu8_epi16(_mm_and_si128(low, _mm_set1_epi8(0xF)));
+    let high = _mm_set1_epi16(load_u16(blk.as_ptr().add(2)) as i16);
+    let high = _mm_srlv_epi16(high, _mm_setr_epi16(0, 2, 4, 6, 8, 10, 12, 14));
+    let high = _mm_slli_epi16::<4>(_mm_and_si128(high, _mm_set1_epi16(3)));
+    let scales = _mm_sub_epi16(_mm_or_si128(low, high), _mm_set1_epi16(32));
+    let twice = _mm256_setr_epi16(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+    let scales = _mm256_permutexvar_epi16(twice, _mm256_castsi128_si256(scales));
+
+    let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr().cast()));
+    let shift = _mm256_setr_epi64x(0, 0, 0x0004_0004_0004_0004, 0x0004_0004_0004_0004);
+    for j in 0..8usize {
+        let q = _mm256_broadcastsi128_si256(_mm_loadu_si128(blk.as_ptr().add(8 + 16 * j).cast()));
+        let q = _mm256_and_si256(_mm256_srlv_epi16(q, shift), _mm256_set1_epi8(0xF));
+        put_groups(_mm256_shuffle_epi8(table, q), scales, j, dst);
+    }
+    f16_le(blk, 0)
+}
+
+/// Two pairs of 8-byte grid entries, negated where `signs` is set.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn signed_grid32(grid: &[u64], index: &[usize; 4], signs: u32) -> __m256i {
+    let entry = |k: usize| grid[index[k]] as i64;
+    let entries = _mm256_set_epi64x(entry(3), entry(2), entry(1), entry(0));
+    _mm256_mask_sub_epi8(entries, signs, _mm256_setzero_si256(), entries)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn i16_iq2_xxs(blk: &[u8], dst: *mut i16) -> f32 {
+    // Words alternate between four grid indices and their signs and scale.
+    let split = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    let words = _mm512_loadu_si512(blk.as_ptr().add(2).cast());
+    let words = _mm512_permutexvar_epi32(split, words);
+    let aux = _mm512_extracti64x4_epi64::<1>(words);
+    let mut index = [0u8; 32];
+    _mm256_storeu_si256(index.as_mut_ptr().cast(), _mm512_castsi512_si256(words));
+    let mut signs = [0u32; 8];
+    _mm256_storeu_si256(signs.as_mut_ptr().cast(), packed_signs(aux));
+    let mut scales = [0u32; 8];
+    _mm256_storeu_si256(scales.as_mut_ptr().cast(), _mm256_srli_epi32::<28>(aux));
+    for j in 0..8usize {
+        let at = [
+            index[4 * j] as usize,
+            index[4 * j + 1] as usize,
+            index[4 * j + 2] as usize,
+            index[4 * j + 3] as usize,
+        ];
+        let scale = 2 * scales[j] as i16 + 1;
+        put32(
+            signed_grid32(&IQ2XXS_GRID, &at, signs[j]),
+            scale,
+            scale,
+            dst.add(32 * j),
+        );
+    }
+    f16_le(blk, 0) * 0.125
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn i16_iq2_xs(blk: &[u8], dst: *mut i16) -> f32 {
+    // Nine bits of grid index and seven signs per 8-value group.
+    let words = _mm512_loadu_si512(blk.as_ptr().add(2).cast());
+    let mut index = [0u16; 32];
+    _mm512_storeu_si512(
+        index.as_mut_ptr().cast(),
+        _mm512_and_si512(words, _mm512_set1_epi16(511)),
+    );
+    let mut signs = [0u32; 8];
+    _mm256_storeu_si256(
+        signs.as_mut_ptr().cast(),
+        with_parity_sign(_mm512_cvtepi16_epi8(_mm512_srli_epi16::<9>(words))),
+    );
+    for j in 0..8usize {
+        let at = [
+            index[4 * j] as usize,
+            index[4 * j + 1] as usize,
+            index[4 * j + 2] as usize,
+            index[4 * j + 3] as usize,
+        ];
+        let scale = i16::from(blk[66 + j]);
+        put32(
+            signed_grid32(&IQ2XS_GRID, &at, signs[j]),
+            2 * (scale & 0xF) + 1,
+            2 * (scale >> 4) + 1,
+            dst.add(32 * j),
+        );
+    }
+    f16_le(blk, 0) * 0.125
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn i16_iq1_m(blk: &[u8], dst: *mut i16) -> f32 {
+    let scales = load_u64(blk.as_ptr().add(48));
+    for j in 0..8usize {
+        // Index bits 8-10 and the shift bit are nibbles.
+        let extra = load_u16(blk.as_ptr().add(32 + 2 * j)) as usize;
+        let value = |k: usize| {
+            let index = blk[4 * j + k] as usize | (extra >> (4 * k) & 0xF) << 8;
+            IQ1M_VALUES[index] as i64
+        };
+        let values = _mm256_set_epi64x(value(3), value(2), value(1), value(0));
+        let scale = (scales >> (16 * (j / 2) + 6 * (j % 2))) as i16;
+        put32(
+            values,
+            2 * (scale & 7) + 1,
+            2 * (scale >> 3 & 7) + 1,
+            dst.add(32 * j),
+        );
+    }
+    let bits = (scales >> 12 & 0x000f)
+        | (scales >> 24 & 0x00f0)
+        | (scales >> 36 & 0x0f00)
+        | (scales >> 48 & 0xf000);
+    f16_to_f32(bits as u16) * 0.125
+}
+
+/// See [`dot_iq3_xxs_vbmi`].
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx2,fma")]
+unsafe fn i16_iq3_xxs(blk: &[u8], dst: *mut i16) -> f32 {
+    let table = |p: usize, part: usize| {
+        _mm512_loadu_si512(IQ3XXS_PLANES[p].as_ptr().add(64 * part) as *const __m512i)
+    };
+    let planes: [[__m512i; 4]; 4] = [
+        [table(0, 0), table(0, 1), table(0, 2), table(0, 3)],
+        [table(1, 0), table(1, 1), table(1, 2), table(1, 3)],
+        [table(2, 0), table(2, 1), table(2, 2), table(2, 3)],
+        [table(3, 0), table(3, 1), table(3, 2), table(3, 3)],
+    ];
+    let zero = _mm512_setzero_si512();
+    // Sign halves in the order the unpacks below produce the values.
+    let sign_order = _mm256_setr_epi16(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    let idx = _mm512_loadu_si512(blk.as_ptr().add(2) as *const __m512i);
+    let aux = _mm256_loadu_si256(blk.as_ptr().add(66) as *const __m256i);
+    let signs = _mm256_permutexvar_epi16(sign_order, packed_signs(aux));
+    let mut masks = [0u64; 4];
+    _mm256_storeu_si256(masks.as_mut_ptr() as *mut __m256i, signs);
+    let mut scales = [0u32; 8];
+    _mm256_storeu_si256(scales.as_mut_ptr().cast(), _mm256_srli_epi32::<28>(aux));
+    let high = _mm512_movepi8_mask(idx);
+    let lookup = |t: &[__m512i; 4]| {
+        _mm512_mask_blend_epi8(
+            high,
+            _mm512_permutex2var_epi8(t[0], idx, t[1]),
+            _mm512_permutex2var_epi8(t[2], idx, t[3]),
+        )
+    };
+    let (b0, b1) = (lookup(&planes[0]), lookup(&planes[1]));
+    let (b2, b3) = (lookup(&planes[2]), lookup(&planes[3]));
+    let (lo01, hi01) = (_mm512_unpacklo_epi8(b0, b1), _mm512_unpackhi_epi8(b0, b1));
+    let (lo23, hi23) = (_mm512_unpacklo_epi8(b2, b3), _mm512_unpackhi_epi8(b2, b3));
+    // Lane `l` of `values[k]` holds values `64 l + 16 k ..` of the block.
+    let values = [
+        _mm512_unpacklo_epi16(lo01, lo23),
+        _mm512_unpackhi_epi16(lo01, lo23),
+        _mm512_unpacklo_epi16(hi01, hi23),
+        _mm512_unpackhi_epi16(hi01, hi23),
+    ];
+    let signed = |k: usize| _mm512_mask_sub_epi8(values[k], masks[k], zero, values[k]);
+    let values = [signed(0), signed(1), signed(2), signed(3)];
+    // Two rows of 128 values each from the lanes of the four registers.
+    let pairs = [
+        _mm512_shuffle_i64x2::<0b10_00_10_00>(values[0], values[1]),
+        _mm512_shuffle_i64x2::<0b10_00_10_00>(values[2], values[3]),
+        _mm512_shuffle_i64x2::<0b11_01_11_01>(values[0], values[1]),
+        _mm512_shuffle_i64x2::<0b11_01_11_01>(values[2], values[3]),
+    ];
+    let order = _mm512_setr_epi64(0, 1, 4, 5, 2, 3, 6, 7);
+    for (p, &pair) in pairs.iter().enumerate() {
+        // Lanes `l` and `l + 2` of a pair of registers.
+        let pair = _mm512_permutexvar_epi64(order, pair);
+        let at = 2 * (p / 2) + p % 2;
+        let scale = |j: usize| 2 * scales[j] as i16 + 1;
+        let low = _mm512_castsi512_si256(pair);
+        let high = _mm512_extracti64x4_epi64::<1>(pair);
+        put32(low, scale(at), scale(at), dst.add(32 * at));
+        put32(high, scale(at + 4), scale(at + 4), dst.add(32 * (at + 4)));
+    }
+    f16_le(blk, 0) * 0.25
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

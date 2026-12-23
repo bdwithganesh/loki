@@ -7,7 +7,8 @@
 //
 // The Rust side (`quant_gemv4_source`) prepends `quant_segments.wgsl` and
 // instantiates the LANES section per weight type and workgroup width. Backends
-// bind the parameters, weights and activations at 0, 1 and 2.
+// bind the parameters, weights and activations at 0, 1 and 2. `z` counts tokens,
+// whose inputs and outputs are `x_step` and `y_step` (multiples of 4) apart.
 
 struct Gemv4Params {
     rows: u32,
@@ -15,9 +16,9 @@ struct Gemv4Params {
     w_word_off: u32,
     x_off: u32,
     y_off: u32,
-    _p0: u32,
-    _p1: u32,
-    _p2: u32,
+    x_step: u32,
+    y_step: u32,
+    first_token: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Gemv4Params;
@@ -40,7 +41,8 @@ fn gemv4_KIND_LANES(
     let segs = P.cols >> 5u;
     let rows = vec4<u32>(group * 4u) + vec4<u32>(0u, 1u, 2u, 3u);
     let rb = vec4<u32>(P.w_word_off) + rows * row_words_KIND(P.cols);
-    let xb = P.x_off >> 2u;
+    let token = P.first_token + wg.z;
+    let xb = (P.x_off + token * P.x_step) >> 2u;
     var sum = vec4<f32>(0.0);
     for (var s: u32 = lane; s < segs; s = s + LANESu) {
         for (var k: u32 = 0u; k < 8u; k = k + 1u) {
@@ -61,6 +63,6 @@ fn gemv4_KIND_LANES(
         workgroupBarrier();
     }
     if (lane == 0u) {
-        X[(P.y_off >> 2u) + group] = red[0];
+        X[((P.y_off + token * P.y_step) >> 2u) + group] = red[0];
     }
 }

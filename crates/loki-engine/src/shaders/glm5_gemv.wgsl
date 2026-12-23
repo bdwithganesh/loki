@@ -34,9 +34,9 @@ struct GemvParams {
     x_rank_stride: u32,
     y_rank_stride: u32,
     head_words: u32,
-    _p0: u32,
-    _p1: u32,
-    _p2: u32,
+    x_step: u32,
+    y_step: u32,
+    first_token: u32,
     _p3: u32,
     _p4: u32,
     _p5: u32,
@@ -61,6 +61,10 @@ struct GemvParams {
 
 var<workgroup> red: array<f32, 32>;
 
+// The token of this invocation: `z` of the dense kernels counts tokens, whose
+// inputs and outputs are `x_step` and `y_step` apart.
+var<private> token: u32;
+
 fn fp(v: u32) -> f32 {
     return bitcast<f32>(v);
 }
@@ -71,7 +75,7 @@ fn silu(x: f32) -> f32 {
     return x * sigmoid(x);
 }
 fn xf(idx: u32) -> f32 {
-    return bitcast<f32>(B1[idx]);
+    return bitcast<f32>(B1[idx + token * P.x_step]);
 }
 
 fn byte_at(base: u32, off: u32) -> u32 {
@@ -123,7 +127,7 @@ fn warp_reduce_store(sum: f32, lane: u32, dst: u32) {
         workgroupBarrier();
     }
     if (lane == 0u) {
-        B2[dst] = bitcast<u32>(red[0]);
+        B2[dst + token * P.y_step] = bitcast<u32>(red[0]);
     }
 }
 
@@ -441,6 +445,7 @@ fn gemv_q8_0(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x + wg.y * 65535u;
     if (row >= P.rows) {
         return;
@@ -455,6 +460,7 @@ fn gemv_f32(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x + wg.y * 65535u;
     if (row >= P.rows) {
         return;
@@ -469,6 +475,7 @@ fn gemv_q4k(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x + wg.y * 65535u;
     if (row >= P.rows) {
         return;
@@ -483,6 +490,7 @@ fn gemv_q6k(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x + wg.y * 65535u;
     if (row >= P.rows) {
         return;
@@ -497,6 +505,7 @@ fn gemv_q3k(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x + wg.y * 65535u;
     if (row >= P.rows) {
         return;
@@ -511,6 +520,7 @@ fn gemv_iq4_xs(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x + wg.y * 65535u;
     if (row >= P.rows) {
         return;
@@ -525,6 +535,7 @@ fn gemv_iq3_xxs(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x + wg.y * 65535u;
     if (row >= P.rows) {
         return;
@@ -540,6 +551,7 @@ fn head_gemv_q8_0(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x;
     let h = wg.y;
     if (row >= P.rows) {
@@ -555,6 +567,7 @@ fn head_gemv_f32(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x;
     let h = wg.y;
     if (row >= P.rows) {
@@ -570,6 +583,7 @@ fn head_gemv_q4k(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x;
     let h = wg.y;
     if (row >= P.rows) {
@@ -585,6 +599,7 @@ fn head_gemv_q6k(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x;
     let h = wg.y;
     if (row >= P.rows) {
@@ -600,6 +615,7 @@ fn head_gemv_q3k(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x;
     let h = wg.y;
     if (row >= P.rows) {
@@ -615,6 +631,7 @@ fn head_gemv_iq4_xs(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x;
     let h = wg.y;
     if (row >= P.rows) {
@@ -630,6 +647,7 @@ fn head_gemv_iq3_xxs(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x;
     let h = wg.y;
     if (row >= P.rows) {

@@ -73,6 +73,15 @@ pub(crate) fn quant_gemv4_source(kinds: &[&str]) -> String {
     out
 }
 
+/// `gemm_q8_0.wgsl` with `bindings`, which declare its parameters `p`, `weight`
+/// and `act`, for a backend with another layout.
+pub(crate) fn gemm_q8_source(bindings: &str) -> String {
+    let (_, kernel) = include_str!("shaders/gemm_q8_0.wgsl")
+        .split_once("// ==== kernel ====")
+        .expect("gemm_q8_0.wgsl has a kernel section");
+    format!("{bindings}{kernel}")
+}
+
 /// Dot-product decoders shared by the raw quantized-weight kernels; prepended to
 /// shaders that declare the weight binding `B0`.
 pub(crate) const QUANT_SEGMENTS_WGSL: &str = include_str!("shaders/quant_segments.wgsl");

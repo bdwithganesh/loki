@@ -24,6 +24,7 @@ use loki_gguf::{GgmlType, GgufFile, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{join_rotary_pairs, KvCacheType};
+use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::muse_glimmer::config::{
     source_rotary_split_half, MuseGlimmerConfig, MuseGlimmerGpuSummary, RING_MARGIN,
@@ -1786,6 +1787,7 @@ impl MuseGlimmerGpuShared {
                 pos: 0,
                 high_water: 0,
                 kv_layers,
+                checkpoints: Checkpoints::default(),
                 act_layout: self.act_layout,
                 queued: VecDeque::new(),
                 act,
@@ -2075,6 +2077,8 @@ pub struct MuseGlimmerGpuRunner {
     high_water: usize,
     /// Rows of a key and a value per position of each GPU layer.
     kv_layers: Vec<wgpu::Buffer>,
+    /// Of the sliding layers, with `high_water`.
+    checkpoints: Checkpoints<usize>,
     act_layout: ActLayout,
     /// Tokens the GPU has not finished yet.
     queued: VecDeque<wgpu::SubmissionIndex>,
@@ -2115,6 +2119,7 @@ impl MuseGlimmerGpuRunner {
     }
 
     pub fn reset(&mut self) {
+        self.checkpoints.forget_after(0);
         self.pos = 0;
         self.high_water = 0;
         self.images = PromptImages::default();
@@ -2155,9 +2160,54 @@ impl MuseGlimmerGpuRunner {
             self.reset();
             return Ok(());
         }
+        self.checkpoints.forget_after(pos);
         self.images.truncate(pos);
         self.pos = pos;
         Ok(())
+    }
+
+    /// The layers that overwrite old positions.
+    fn sliding_layers(&self) -> Vec<&wgpu::Buffer> {
+        let layers = self.kv_layers.iter().zip(&self.shared.layers);
+        layers
+            .filter(|(_, layer)| layer.sliding)
+            .map(|(kv, _)| kv)
+            .collect()
+    }
+
+    /// Keep a copy of the state at this position, so that [`Self::wind_back`] can
+    /// return to it.
+    pub fn checkpoint(&mut self) {
+        let shared = Arc::clone(&self.shared);
+        let mut checkpoints = std::mem::take(&mut self.checkpoints);
+        let state = self.sliding_layers();
+        let info = self.high_water;
+        checkpoints.save(&shared.device, &shared.queue, self.pos, &state, info);
+        self.checkpoints = checkpoints;
+    }
+
+    /// Go back to `pos` or, if its state is gone, to the last checkpoint before
+    /// it, or to the start. Returns the position reached.
+    pub fn wind_back(&mut self, pos: usize) -> usize {
+        if pos >= self.pos {
+            return self.pos;
+        }
+        if self.rewind(pos).is_ok() {
+            return self.pos;
+        }
+        let shared = Arc::clone(&self.shared);
+        let mut checkpoints = std::mem::take(&mut self.checkpoints);
+        let state = self.sliding_layers();
+        let restored = checkpoints.restore(&shared.device, &shared.queue, pos, &state);
+        self.checkpoints = checkpoints;
+        let Some((reached, high_water)) = restored else {
+            self.reset();
+            return 0;
+        };
+        self.images.truncate(pos);
+        self.pos = reached;
+        self.high_water = high_water;
+        reached
     }
 
     pub fn position(&self) -> usize {

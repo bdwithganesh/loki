@@ -2,6 +2,7 @@
 
 pub mod builder;
 pub mod quant;
+pub mod quant_batch;
 pub mod quant_convert;
 mod quant_simd;
 #[cfg(target_arch = "x86_64")]

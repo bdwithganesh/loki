@@ -51,13 +51,13 @@ fn rms_norm(
     }
 }
 
-// x += a + b (b optional), all tokens at once.
+// x += a + b (b optional). Grid: (len / 64, rows).
 @compute @workgroup_size(64)
 fn residual(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if (i >= P.len * P.rows) {
+    if (id.x >= P.len || id.y >= P.rows) {
         return;
     }
+    let i = id.y * P.len + id.x;
     var add = X[P.a + i];
     if (P.b != NONE) {
         add = add + X[P.b + i];
@@ -65,13 +65,13 @@ fn residual(@builtin(global_invocation_id) id: vec3<u32>) {
     X[P.x + i] = X[P.x + i] + add;
 }
 
-// y = (clamp(b) + 1) * g * sigmoid(ALPHA * g) with g = min(a, LIMIT).
+// y = (clamp(b) + 1) * g * sigmoid(ALPHA * g) with g = min(a, LIMIT). Same grid.
 @compute @workgroup_size(64)
 fn swiglu(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if (i >= P.len * P.rows) {
+    if (id.x >= P.len || id.y >= P.rows) {
         return;
     }
+    let i = id.y * P.len + id.x;
     let g = min(X[P.a + i], vec4<f32>(LIMIT));
     let u = clamp(X[P.b + i], vec4<f32>(-LIMIT), vec4<f32>(LIMIT));
     X[P.y + i] = (u + 1.0) * g / (1.0 + exp(-ALPHA * g));

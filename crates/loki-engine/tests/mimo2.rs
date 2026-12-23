@@ -1071,6 +1071,58 @@ fn mimo2_gpu_kv_accounting_is_half_of_the_cpu_for_capacities() {
     assert_eq!(hs.kv_bytes_gpu + hs.kv_bytes_cpu, hybrid.kv_bytes());
 }
 
+/// Another turn of a conversation continues from the last checkpoint that it
+/// shares with the previous one.
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_checkpoints_continue_like_a_fresh_runner() {
+    use loki_engine::mimo2::{Mimo2GpuOptions, Mimo2GpuRunner};
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    let runner = |capacity| {
+        // Experts always run on the GPU, so not a bit may change.
+        let options = Mimo2GpuOptions {
+            host_expert_cache_mib: Some(0),
+            ..Mimo2GpuOptions::default()
+        };
+        let (gguf, cfg) = (Arc::clone(&gguf), cfg.clone());
+        let layers = cfg.text_layers;
+        Mimo2GpuRunner::new_with_options(gguf, cfg, capacity, layers, options)
+    };
+    let vocab = cfg.n_vocab as u32;
+    let mut text: Vec<u32> = (0..40).map(|i| (i * 23 + 5) % vocab).collect();
+    let test = "mimo2_gpu_checkpoints_continue_like_a_fresh_runner";
+    let Some(mut fresh) = skip_gpu_error(runner(44), test) else {
+        return;
+    };
+    let mut runner = runner(24).unwrap();
+    for pos in 0..40 {
+        if [10, 20, 30].contains(&pos) {
+            runner.checkpoint();
+        }
+        if pos == 24 {
+            // The checkpoints survive the move to larger buffers.
+            runner.resize(44).unwrap();
+        }
+        runner.forward_token(text[pos], pos).unwrap();
+    }
+    for (pos, reached) in [(35, 30), (29, 20), (12, 10), (9, 0)] {
+        assert_eq!(runner.wind_back(pos), reached);
+        assert_eq!(runner.position(), reached);
+        for token in &mut text[reached..] {
+            *token = (*token + 1) % vocab;
+        }
+        fresh.reset();
+        for (pos, &token) in text.iter().enumerate() {
+            let want = fresh.forward_token(token, pos).unwrap();
+            if pos >= reached {
+                let got = runner.forward_token(token, pos).unwrap();
+                assert_eq!(got, want, "from {reached}, position {pos}");
+            }
+        }
+    }
+}
+
 /// A context that grows with the sequence gives the logits of a roomy one, on
 /// the GPU, the CPU and both, and gives its memory back.
 #[cfg(feature = "gpu")]

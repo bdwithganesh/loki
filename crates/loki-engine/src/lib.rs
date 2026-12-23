@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(feature = "gpu"), allow(dead_code))]
 
+mod cancel;
 pub mod chat;
 pub mod config;
 mod context;
@@ -20,11 +21,19 @@ pub mod gpu;
 #[cfg(feature = "gpu")]
 mod gpu_awake;
 #[cfg(feature = "gpu")]
+mod gpu_checkpoint;
+#[cfg(feature = "gpu")]
 mod gpu_context;
+#[cfg(feature = "gpu")]
+mod gpu_gemm;
 #[cfg(feature = "gpu")]
 pub mod gpu_headless;
 #[cfg(feature = "gpu")]
 pub mod gpu_lru;
+#[cfg(feature = "gpu")]
+mod gpu_mapped;
+#[cfg(feature = "gpu")]
+mod gpu_stream;
 pub mod grammar;
 pub mod host_cache;
 mod host_experts;

@@ -117,6 +117,13 @@ pub const DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK: usize = 512;
 /// Prompt tokens between two looks at the cancel flag: a multiple of the batch
 /// of every backend, so that the pieces give the result of a single prefill.
 const PREFILL_PIECE: usize = 32;
+/// Prompt tokens after its last checkpoint. The next turn of a chat repeats the
+/// prompt except for the few tokens that open the answer.
+const CHECKPOINT_TAIL: usize = 16;
+/// Tokens that are worth a checkpoint after them.
+const CHECKPOINT_MIN_TOKENS: usize = 32;
+/// Tokens between the checkpoints of a long prompt.
+const CHECKPOINT_SPACING: usize = 8192;
 /// DeepSeek-V4.1 prefill chunk size in the low-memory profile.
 pub const LOW_MEMORY_DEEPSEEK_V41_PREFILL_CHUNK: usize = 128;
 /// Default DeepSeek-V4.1 expert I/O worker count (recorded; mmap path).
@@ -1239,6 +1246,87 @@ impl RunnerBackend {
         }
     }
 
+    /// Prompt tokens to hand over at once. Backends that run the experts on the
+    /// CPU read the weights once for all of them, and look themselves whether the
+    /// request was cancelled.
+    fn prefill_piece(&self) -> usize {
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Gpu(_) | RunnerBackend::Glm5NextGpu(_) => {
+                crate::host_experts::MAX_PROMPT_CHUNK
+            }
+            RunnerBackend::MinimaxM3(r) => r.prompt_chunk().max(PREFILL_PIECE),
+            _ => PREFILL_PIECE,
+        }
+    }
+
+    /// Have the next prompt leave a checkpoint when it passes `pos`. Returns
+    /// whether the backend is able to; see [`Self::checkpoint`].
+    fn checkpoint_at(&mut self, pos: usize) -> bool {
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Gpu(r) => r.checkpoint_at(pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextGpu(r) => r.checkpoint_at(pos),
+            _ => false,
+        }
+    }
+
+    /// Whether the backend can only return to an earlier position with a copy of
+    /// its state; see [`Self::checkpoint`].
+    fn keeps_checkpoints(&self) -> bool {
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_)
+            | RunnerBackend::DeepSeekV41Gpu(_)
+            | RunnerBackend::Glm5NextGpu(_)
+            | RunnerBackend::MuseGlimmerGpu(_)
+            | RunnerBackend::Mimo2Gpu(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Keep a copy of the state at this position for [`Self::wind_back`].
+    fn checkpoint(&mut self) {
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => r.checkpoint(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => r.checkpoint(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextGpu(r) => r.checkpoint(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => r.checkpoint(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Gpu(r) => r.checkpoint(),
+            _ => {}
+        }
+    }
+
+    /// Return to `pos` for a prompt that differs from there on. Backends that
+    /// lost its state stop at an earlier position, possibly 0. Returns the
+    /// position reached.
+    fn wind_back(&mut self, pos: usize) -> Result<usize, EngineError> {
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => return r.wind_back(pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => return Ok(r.wind_back(pos)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextGpu(r) => return r.wind_back(pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => return Ok(r.wind_back(pos)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Gpu(r) => return Ok(r.wind_back(pos)),
+            _ => self.rewind(pos),
+        }
+        if self.position() > pos {
+            // Its sliding window does not reach back that far.
+            self.reset();
+        }
+        Ok(self.position())
+    }
+
     /// Prefill in pieces, so that a cancelled request frees its slot soon. A
     /// cancelled prefill returns no logits; `position` tells how far it came.
     #[allow(clippy::too_many_arguments)]
@@ -1253,30 +1341,54 @@ impl RunnerBackend {
     ) -> Result<Option<Vec<f32>>, EngineError> {
         let mut pos = start_pos;
         let end = start_pos + tokens.len();
+        let mark = end.saturating_sub(CHECKPOINT_TAIL);
+        let copies = self.keeps_checkpoints();
+        let piece_tokens = self.prefill_piece();
+        let mut checkpoint = start_pos;
         while !cancelled() {
-            let next = end.min(pos + PREFILL_PIECE);
+            let unread = pos - checkpoint;
+            let due = pos == mark && unread >= CHECKPOINT_MIN_TOKENS;
+            if copies && (due || unread >= CHECKPOINT_SPACING) {
+                self.checkpoint();
+                checkpoint = pos;
+            }
+            let mut next = end.min(pos + piece_tokens);
+            let marked = pos < mark && mark < next && mark - checkpoint >= CHECKPOINT_MIN_TOKENS;
+            if copies && marked {
+                if self.checkpoint_at(mark) {
+                    checkpoint = mark;
+                } else {
+                    next = mark;
+                }
+            }
             let piece = &tokens[pos - start_pos..next - start_pos];
-            let logits = if embeds.is_empty() {
-                self.prefill_tokens(piece, pos, next == end)?
-            } else if matches!(self, RunnerBackend::MinimaxM3(_)) {
-                // Takes the rows of the tokens at hand; the other backends keep
-                // those of the whole prompt from the first piece on.
-                let from = embeds.partition_point(|(at, _)| *at < pos);
-                let to = embeds.partition_point(|(at, _)| *at < next);
-                let rows = &embeds[from..to];
-                self.prefill_tokens_with_embeddings(piece, pos, next == end, rows, &[], &[])?
-            } else if pos == start_pos {
-                self.prefill_tokens_with_embeddings(
-                    piece,
-                    pos,
-                    next == end,
-                    embeds,
-                    positions,
-                    router_bias,
-                )?
-            } else {
-                self.prefill_tokens(piece, pos, next == end)?
+            let run = || -> Result<Option<Vec<f32>>, EngineError> {
+                if embeds.is_empty() {
+                    self.prefill_tokens(piece, pos, next == end)
+                } else if matches!(self, RunnerBackend::MinimaxM3(_)) {
+                    // Takes the rows of the tokens at hand; the other backends keep
+                    // those of the whole prompt from the first piece on.
+                    let from = embeds.partition_point(|(at, _)| *at < pos);
+                    let to = embeds.partition_point(|(at, _)| *at < next);
+                    let rows = &embeds[from..to];
+                    self.prefill_tokens_with_embeddings(piece, pos, next == end, rows, &[], &[])
+                } else if pos == start_pos {
+                    self.prefill_tokens_with_embeddings(
+                        piece,
+                        pos,
+                        next == end,
+                        embeds,
+                        positions,
+                        router_bias,
+                    )
+                } else {
+                    self.prefill_tokens(piece, pos, next == end)
+                }
             };
+            let logits = crate::cancel::scope(&cancelled, run)?;
+            if self.position() != next {
+                break;
+            }
             if next == end {
                 return Ok(logits);
             }
@@ -6093,6 +6205,20 @@ fn affordable_context(
     positions.clamp(shortest, config.context_length)
 }
 
+/// The slot for a prompt among the free ones, given longest idle first with the
+/// tokens in their cache and how many of those the prompt repeats. A few shared
+/// tokens, such as a system prompt, are not worth another conversation.
+fn choose_slot(cached: impl ExactSizeIterator<Item = (usize, usize)>) -> usize {
+    let slots = cached.len();
+    let gain = |(at, (tokens, shared)): (usize, (usize, usize))| {
+        // The recently used conversations are more likely to go on.
+        let lost = (tokens - shared) * (at + 1) / (4 * slots);
+        (shared as i64 - lost as i64, std::cmp::Reverse(at))
+    };
+    let best = cached.enumerate().map(gain).max();
+    best.map_or(0, |(_, at)| at.0)
+}
+
 fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
     let mut pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -6111,17 +6237,15 @@ fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
             continue;
         }
         if !pool.free.is_empty() {
-            let mut best_pos = 0usize;
-            if inner.prompt_cache {
-                let mut best_lcp = 0usize;
-                for (pos, &idx) in pool.free.iter().enumerate() {
-                    let lcp = common_prefix_len(&pool.cache_tokens[idx], prompt_ids);
-                    if lcp > best_lcp {
-                        best_lcp = lcp;
-                        best_pos = pos;
-                    }
-                }
-            }
+            let cached = pool.free.iter().map(|&idx| {
+                let cached = &pool.cache_tokens[idx];
+                (cached.len(), common_prefix_len(cached, prompt_ids))
+            });
+            let best_pos = if inner.prompt_cache {
+                choose_slot(cached)
+            } else {
+                0
+            };
             let slot_idx = pool.free.remove(best_pos);
             pool.busy[slot_idx] = true;
             let cached = if inner.prompt_cache {
@@ -6365,7 +6489,7 @@ impl Engine {
             options.max_materialize_bytes.is_some(),
             minimaxm3,
         );
-        if options.mimo2_prefill_chunk.is_some()
+        if (options.mimo2_prefill_chunk.is_some() && !mimo2)
             || (options.host_expert_cache_mib.is_some() && !mimo2 && !deepseek_v41 && !glm5_next)
         {
             return Err(EngineError::UnsupportedFeature(
@@ -8297,21 +8421,12 @@ impl Engine {
             reused = lcp.min(prompt_ids.len().saturating_sub(1));
         }
         if reused > 0 {
-            slot.runner_mut().rewind(reused);
-            if slot.runner_mut().position() != reused {
-                // Bounded sliding-window rings cannot always retain an old
-                // prefix; fall back to a full prefill from position 0.
-                slot.runner_mut().reset();
-                reused = 0;
-                slot.kv_tokens.clear();
-            } else {
-                slot.kv_tokens.clear();
-                slot.kv_tokens.extend_from_slice(&prompt_ids[..reused]);
-            }
+            reused = slot.runner_mut().wind_back(reused)?;
         } else {
             slot.runner_mut().reset();
-            slot.kv_tokens.clear();
         }
+        slot.kv_tokens.clear();
+        slot.kv_tokens.extend_from_slice(&prompt_ids[..reused]);
         if reused == 0 {
             slot.give_back_room(prompt_ids.len() + limit.min(DECODE_ROOM))?;
         }
@@ -8364,7 +8479,9 @@ impl Engine {
                 vision.map_or(&[], |batch| &batch.router_bias),
             )?;
             let done = slot.runner_ref().position();
-            slot.kv_tokens.extend_from_slice(&prompt_ids[reused..done]);
+            // A cancelled prompt may even have lost some of the reused tokens.
+            slot.kv_tokens.clear();
+            slot.kv_tokens.extend_from_slice(&prompt_ids[..done]);
             if is_cancelled() {
                 cancelled = true;
             } else if let Some(l) = last {
@@ -9938,6 +10055,20 @@ mod tests {
         assert!(SlotOpGuard::reserve(inner, 0, ReserveMode::WaitPersistence).is_ok());
 
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn a_new_chat_leaves_long_conversations_alone() {
+        // Longest idle first: tokens in the cache, tokens that the prompt repeats.
+        let choose = |cached: &[(usize, usize)]| choose_slot(cached.iter().copied());
+        assert_eq!(choose(&[(0, 0), (0, 0)]), 0);
+        // The same conversation goes on, even without its last answer.
+        assert_eq!(choose(&[(0, 0), (90_000, 88_000)]), 1);
+        // A system prompt is not worth a conversation while a slot is empty.
+        assert_eq!(choose(&[(90_000, 40), (0, 0)]), 1);
+        assert_eq!(choose(&[(90_000, 40), (700, 40), (800, 40)]), 1);
+        // The longest idle of equal ones.
+        assert_eq!(choose(&[(500, 20), (500, 20), (500, 20)]), 0);
     }
 
     #[test]

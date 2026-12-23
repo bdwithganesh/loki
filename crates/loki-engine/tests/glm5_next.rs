@@ -618,6 +618,62 @@ fn gpu_state_bytes(cfg: &Glm5NextConfig, capacity: usize, layers: usize) -> u64 
     (full - halves * 2 + scores) as u64
 }
 
+/// Another turn of a conversation continues from the last checkpoint that it
+/// shares with the previous one.
+#[cfg(feature = "gpu")]
+#[test]
+fn glm5_gpu_checkpoints_continue_like_a_fresh_runner() {
+    use loki_engine::glm5_next::gpu::{
+        gpu_available, Glm5NextGpuOptions, Glm5NextGpuRunner, Glm5NextGpuShared,
+    };
+    let oracle: serde_json::Value = serde_json::from_str(TINY_ORACLE).unwrap();
+    let cfg = tiny_config(&oracle);
+    if !gpu_available() {
+        eprintln!("skipping glm5_gpu_checkpoints_continue_like_a_fresh_runner: no GPU adapter");
+        return;
+    }
+    let gguf = Arc::new(build_tiny_gguf(&oracle));
+    let runner = |capacity: usize| {
+        // Experts always run on the GPU, so not a bit may change.
+        let options = Glm5NextGpuOptions {
+            host_expert_cache_mib: Some(0),
+            ..Glm5NextGpuOptions::default()
+        };
+        let shared =
+            Glm5NextGpuShared::new(Arc::clone(&gguf), cfg.clone(), capacity, 1, 4, options);
+        Glm5NextGpuRunner::from_shared(shared.unwrap(), capacity).unwrap()
+    };
+    let vocab = cfg.n_vocab as u32;
+    let mut text: Vec<u32> = (0..40).map(|i| (i * 23 + 5) % vocab).collect();
+    let mut fresh = runner(44);
+    let mut runner = runner(24);
+    for pos in 0..40 {
+        if [10, 20, 30].contains(&pos) {
+            runner.checkpoint();
+        }
+        if pos == 24 {
+            // The checkpoints survive the move to larger buffers.
+            runner.resize(44).unwrap();
+        }
+        runner.forward_token(text[pos], pos).unwrap();
+    }
+    for (pos, reached) in [(35, 30), (29, 20), (12, 10), (9, 0)] {
+        assert_eq!(runner.wind_back(pos).unwrap(), reached);
+        assert_eq!(runner.position(), reached);
+        for token in &mut text[reached..] {
+            *token = (*token + 1) % vocab;
+        }
+        fresh.reset();
+        for (pos, &token) in text.iter().enumerate() {
+            let want = fresh.forward_token(token, pos).unwrap();
+            if pos >= reached {
+                let got = runner.forward_token(token, pos).unwrap();
+                assert_eq!(got, want, "from {reached}, position {pos}");
+            }
+        }
+    }
+}
+
 /// A context that grows with the sequence gives the logits of a roomy one, also
 /// when the cache moves to host memory, and gives its memory back.
 #[cfg(feature = "gpu")]

@@ -25,7 +25,9 @@ use wgpu::util::DeviceExt;
 use crate::config::{KvCacheType, MoeFastPath};
 use crate::gpu::QUANT_SEGMENTS_WGSL;
 use crate::gpu_awake::GpuKeepAwake;
+use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_stream::ExpertStream;
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertView, HostExperts, RoutedExpert, VramExperts,
@@ -370,7 +372,8 @@ struct GemvBatchParams {
     res_off: u32,
     row_start: u32,
     n_tokens: u32,
-    _p0: u32,
+    /// Distance between the results of two tokens.
+    out_step: u32,
 }
 
 #[repr(C)]
@@ -995,6 +998,8 @@ struct Mimo2Pipelines {
     gemv_q8: wgpu::ComputePipeline,
     /// One pipeline per entry of [`GEMV4_LANES`].
     gemv4_q8: [wgpu::ComputePipeline; 3],
+    /// Many tokens at once; see [`GEMM_MIN_ROWS`].
+    gemm_q8: wgpu::ComputePipeline,
     embed_f32: wgpu::ComputePipeline,
     embed_q8: wgpu::ComputePipeline,
     rmsnorm: wgpu::ComputePipeline,
@@ -1214,6 +1219,13 @@ fn build_pipelines(device: &wgpu::Device, layouts: &Mimo2Layouts) -> Mimo2Pipeli
             include_str!("../shaders/mimo2_gemv_q8.wgsl"),
             "main",
         ),
+        gemm_q8: make_pipeline(
+            device,
+            &layouts.gemv_layout,
+            "mimo2-gemm-q8",
+            include_str!("../shaders/gemm_q8_0.wgsl"),
+            "main",
+        ),
         gemv4_q8: GEMV4_LANES.map(|lanes| {
             make_pipeline(
                 device,
@@ -1370,6 +1382,9 @@ enum GemvKind {
     /// Q8_0 matrices whose rows and columns suit the four-row kernel.
     Q8Rows4,
 }
+
+/// Smaller matrices do not fill the GPU with the workgroups of `gemm_q8_0.wgsl`.
+const GEMM_MIN_ROWS: u32 = 2048;
 
 /// Workgroup widths of the four-row Q8_0 kernel.
 const GEMV4_LANES: [u32; 3] = [32, 64, 128];
@@ -2009,6 +2024,41 @@ struct GpuExecState {
     /// Weighted CPU expert outputs, `[tokens, n_embd]`.
     cpu_out: Vec<f32>,
     eval_scratch: EvalScratch,
+    long: Option<LongChunk>,
+}
+
+/// Buffers for the prompt tokens of one pass over all layers.
+struct LongChunk {
+    /// Residuals, `[tokens, n_embd]`.
+    hidden: wgpu::Buffer,
+    /// Runs the experts, on the CPU and the GPU at the same time.
+    stream: ExpertStream,
+    /// Router logits and expert inputs.
+    readback: wgpu::Buffer,
+}
+
+impl LongChunk {
+    fn new(
+        shared: &Mimo2GpuShared,
+        host: &HostExperts,
+        tokens: usize,
+    ) -> Result<Self, EngineError> {
+        let row = tokens as u64 * 4;
+        let hidden = shared.cfg.n_embd as u64 * row;
+        let stream = ExpertStream::new(&shared.device, &shared.queue, host, tokens)?;
+        let resize = Resize::begin(&shared.device, &shared.queue);
+        let readback = shared.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mimo2-long-readback"),
+            size: hidden + shared.cfg.n_expert as u64 * row,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Ok(Self {
+            hidden: resize.allocate("mimo2-long-hidden", hidden, Placement::Vram)?,
+            stream,
+            readback,
+        })
+    }
 }
 
 /// Selected experts and expert input of one MoE layer.
@@ -2017,6 +2067,19 @@ struct RoutedInputs {
     weights: Vec<f32>,
     /// Normalized FFN input, `[tokens, n_embd]`.
     x: Vec<f32>,
+}
+
+impl RoutedInputs {
+    fn routes(&self, used: usize) -> Vec<RoutedExpert> {
+        let picks = self.ids.iter().zip(&self.weights).enumerate();
+        picks
+            .map(|(index, (&expert, &weight))| RoutedExpert {
+                token: (index / used) as u32,
+                expert,
+                weight,
+            })
+            .collect()
+    }
 }
 
 pub(crate) struct Mimo2GpuShared {
@@ -3086,7 +3149,7 @@ impl Mimo2GpuShared {
                             res_off,
                             row_start: 0,
                             n_tokens: bmax,
-                            _p0: 0,
+                            out_step: rows,
                         }),
                     );
                     let bg = bind_group(
@@ -3861,6 +3924,7 @@ impl Mimo2GpuShared {
                 cpu_experts: Vec::new(),
                 cpu_out: Vec::new(),
                 eval_scratch: EvalScratch::default(),
+                long: None,
             }),
             awake,
             host,
@@ -3938,6 +4002,8 @@ impl Mimo2GpuShared {
         Ok(Mimo2GpuRunner {
             shared: Arc::clone(self),
             kv,
+            checkpoints: Checkpoints::default(),
+            mark: None,
             scores: None,
             layer_res,
             pos: 0,
@@ -4123,6 +4189,10 @@ pub struct Mimo2GpuRunner {
     shared: Arc<Mimo2GpuShared>,
     /// Rows of a key and a value of each GPU layer.
     kv: Vec<wgpu::Buffer>,
+    /// Of the sliding layers.
+    checkpoints: Checkpoints<()>,
+    /// Where the next prompt leaves a checkpoint.
+    mark: Option<usize>,
     scores: Option<ScoreBuffers>,
     layer_res: Vec<RunnerLayerRes>,
     pos: usize,
@@ -4198,6 +4268,7 @@ impl Mimo2GpuRunner {
     }
 
     pub fn reset(&mut self) {
+        self.checkpoints.forget_after(0);
         self.pos = 0;
         self.tokens.clear();
         self.images = PromptImages::default();
@@ -4226,17 +4297,59 @@ impl Mimo2GpuRunner {
                 ))
             })?
             .to_vec();
-        let mut images = std::mem::take(&mut self.images);
+        let mut images = self.images.clone();
         images.truncate(pos);
-        self.reset();
+        let start = self.wind_back(pos);
         self.images = images;
-        for (i, &token) in prefix.iter().enumerate() {
+        for (i, &token) in prefix.iter().enumerate().skip(start) {
             if let Err(error) = self.forward_gpu_inner(token, i, false) {
                 self.reset();
                 return Err(error);
             }
         }
         Ok(())
+    }
+
+    /// The layers that overwrite old positions.
+    fn sliding_layers(&self) -> Vec<&wgpu::Buffer> {
+        let cfg = &self.shared.cfg;
+        let layers = self.kv.iter().enumerate();
+        layers
+            .filter(|(layer, _)| cfg.is_swa(*layer))
+            .map(|(_, kv)| kv)
+            .collect()
+    }
+
+    /// Keep a copy of the state at this position, so that [`Self::wind_back`] can
+    /// return to it.
+    pub fn checkpoint(&mut self) {
+        let shared = Arc::clone(&self.shared);
+        let _exec = shared.exec.lock().unwrap_or_else(|p| p.into_inner());
+        let mut checkpoints = std::mem::take(&mut self.checkpoints);
+        let state = self.sliding_layers();
+        checkpoints.save(&shared.device, &shared.queue, self.pos, &state, ());
+        self.checkpoints = checkpoints;
+    }
+
+    /// Go back to `pos` or, if its state is gone, to the last checkpoint before
+    /// it, or to the start. Returns the position reached.
+    pub fn wind_back(&mut self, pos: usize) -> usize {
+        if pos >= self.pos {
+            return self.pos;
+        }
+        let shared = Arc::clone(&self.shared);
+        let mut checkpoints = std::mem::take(&mut self.checkpoints);
+        let state = self.sliding_layers();
+        let restored = checkpoints.restore(&shared.device, &shared.queue, pos, &state);
+        self.checkpoints = checkpoints;
+        let Some((reached, ())) = restored else {
+            self.reset();
+            return 0;
+        };
+        self.pos = reached;
+        self.tokens.truncate(reached);
+        self.images.truncate(pos);
+        reached
     }
 
     pub fn position(&self) -> usize {
@@ -4425,7 +4538,8 @@ impl Mimo2GpuRunner {
             });
         }
         if self.shared.batch.is_some() && tokens.len() > 1 {
-            let chunk_size = self.batch_tokens();
+            let long = self.long_chunk_tokens();
+            let chunk_size = long.unwrap_or_else(|| self.batch_tokens());
             let mut offset = 0usize;
             let mut last_logits = None;
             while offset < tokens.len() {
@@ -4438,7 +4552,13 @@ impl Mimo2GpuRunner {
                     }
                 }
                 let want = need_last_logits && chunk_end == tokens.len();
-                match self.execute_prefill_chunk(chunk, start_pos + offset, want) {
+                let result = if long.is_some() {
+                    self.execute_long_chunk(chunk, start_pos + offset, want)
+                        .map(PrefillChunkOut::Full)
+                } else {
+                    self.execute_prefill_chunk(chunk, start_pos + offset, want)
+                };
+                match result {
                     Ok(PrefillChunkOut::Full(logits)) => {
                         if want {
                             last_logits = logits;
@@ -4454,6 +4574,10 @@ impl Mimo2GpuRunner {
                     }
                 }
                 offset = chunk_end;
+                if self.pos < start_pos + offset {
+                    // Cancelled.
+                    return Ok(None);
+                }
             }
             return Ok(last_logits);
         }
@@ -4523,6 +4647,227 @@ impl Mimo2GpuRunner {
         }
     }
 
+    /// Encode the attention, the router and the dense part of `layer` for the
+    /// `len` tokens from `start_pos` on, whose residuals are in the batch buffer.
+    /// With `many`, tokens share the weights that the GPU loads, and results
+    /// differ from those of single tokens by rounding.
+    fn encode_batch_layer(
+        &self,
+        shared: &Mimo2GpuShared,
+        batch: &BatchOps,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: usize,
+        start_pos: usize,
+        len: usize,
+        many: bool,
+    ) -> Result<(), EngineError> {
+        let cfg = &shared.cfg;
+        let queue = &shared.queue;
+        let sl = &shared.layers_data[layer];
+        let bops = &batch.layers[layer];
+        let lr = &self.layer_res[layer];
+        let (q_rows, k_rows, v_rows) = cfg.qkv_layout(layer);
+        let qkv_stride = (q_rows + k_rows + v_rows) as u32;
+        let kv_heads = sl.kv_heads;
+        let k_tmp_stride = (kv_heads * cfg.head_dim) as u32;
+        let v_tmp_stride = (kv_heads * cfg.v_head_dim) as u32;
+        let store_temp = if sl.is_swa { 1u32 } else { 0u32 };
+        let rope_params = BatchRopeParams {
+            pos_start: start_pos as u32,
+            n_tokens: len as u32,
+            n_q_head: cfg.n_head as u32,
+            n_kv_head: kv_heads as u32,
+            head_dim: cfg.head_dim as u32,
+            v_head_dim: cfg.v_head_dim as u32,
+            rope_half: (cfg.rope_dim / 2) as u32,
+            q_off: batch.layout.qkv,
+            k_off: batch.layout.qkv + q_rows as u32,
+            v_off: batch.layout.qkv + (q_rows + k_rows) as u32,
+            qkv_stride,
+            k_cache_off: 0,
+            v_cache_off: sl.k_row,
+            k_row_stride: sl.kv_row,
+            v_row_stride: sl.kv_row,
+            value_scale: cfg.value_scale,
+            is_ring: if sl.is_swa { 1 } else { 0 },
+            span: sl.kv_span,
+            inv_off: sl.inv_off,
+            store_temp,
+            k_tmp_stride,
+            v_tmp_stride,
+            _p0: 0,
+            _p1: 0,
+        };
+        write_param(queue, &batch.rope_param, &rope_params);
+        let attn_params = AttnBatchParams {
+            pos_start: start_pos as u32,
+            n_tokens: len as u32,
+            n_q_head: cfg.n_head as u32,
+            n_kv_head: kv_heads as u32,
+            group: (cfg.n_head / kv_heads) as u32,
+            head_dim: cfg.head_dim as u32,
+            v_head_dim: cfg.v_head_dim as u32,
+            q_off: batch.layout.qkv,
+            out_off: batch.layout.attn_out,
+            qkv_stride,
+            out_stride: (cfg.n_head * cfg.v_head_dim) as u32,
+            k_cache_off: 0,
+            v_cache_off: sl.k_row,
+            k_row_stride: sl.kv_row,
+            v_row_stride: sl.kv_row,
+            score_stride: self.capacity as u32,
+            scale: 1.0 / (cfg.head_dim as f32).sqrt(),
+            sink_off: sl.sink_off.unwrap_or(u32::MAX),
+            is_ring: if sl.is_swa { 1 } else { 0 },
+            span: sl.kv_span,
+            temp_k_stride: k_tmp_stride,
+            temp_v_stride: v_tmp_stride,
+            store_temp,
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+            _p3: 0,
+        };
+        write_param(queue, &batch.attn_param, &attn_params);
+        let batch_rope_bg = lr
+            .batch_rope_bg
+            .as_ref()
+            .ok_or_else(|| gpu_err("missing batch rope bind group"))?;
+        let batch_attn_bg = lr
+            .batch_attn_bg
+            .as_ref()
+            .ok_or_else(|| gpu_err("missing batch attention bind group"))?;
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("mimo2-batch-layer-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&shared.pipelines.rmsnorm);
+            pass.set_bind_group(0, &bops.norm1.bg, &[]);
+            pass.dispatch_workgroups(len as u32, 1, 1);
+            encode_gemv_batch(&mut pass, shared, &bops.qkv, len, many);
+            let total_items = (cfg.n_head * (cfg.rope_dim / 2))
+                + (sl.kv_heads * (cfg.head_dim + cfg.v_head_dim) / 2);
+            pass.set_pipeline(&shared.pipelines.rope_batch);
+            pass.set_bind_group(0, batch_rope_bg, &[]);
+            pass.dispatch_workgroups((total_items as u32).div_ceil(128), len as u32, 1);
+            pass.set_pipeline(&shared.pipelines.attn_batch);
+            pass.set_bind_group(0, batch_attn_bg, &[]);
+            pass.dispatch_workgroups(cfg.n_head as u32, len as u32, 1);
+            encode_gemv_batch(&mut pass, shared, &bops.attn_out, len, many);
+            pass.set_pipeline(&shared.pipelines.rmsnorm);
+            pass.set_bind_group(0, &bops.norm2.bg, &[]);
+            pass.dispatch_workgroups(len as u32, 1, 1);
+            if let Some(dense) = bops.dense.as_ref() {
+                encode_gemv_batch(&mut pass, shared, &dense.gate, len, many);
+                encode_gemv_batch(&mut pass, shared, &dense.up, len, many);
+                pass.set_pipeline(&shared.pipelines.silu_batch);
+                pass.set_bind_group(0, &dense.silu.bg, &[]);
+                pass.dispatch_workgroups((cfg.n_ff_dense as u32).div_ceil(256), len as u32, 1);
+                encode_gemv_batch(&mut pass, shared, &dense.down, len, many);
+            }
+            if let Some(router) = bops.router.as_ref() {
+                encode_gemv_batch(&mut pass, shared, router, len, many);
+                if let (Some(route), None) = (bops.route.as_ref(), shared.host.as_ref()) {
+                    pass.set_pipeline(&shared.pipelines.route_select);
+                    pass.set_bind_group(0, &route.bg, &[]);
+                    pass.dispatch_workgroups(len as u32, 1, 1);
+                }
+            }
+        }
+        if sl.is_swa {
+            let span = cfg.swa_span;
+            let k_bytes = sl.k_row as u64 * 2;
+            let v_bytes = (sl.kv_row - sl.k_row) as u64 * 2;
+            for t in 0..len {
+                let pos = start_pos + t;
+                let slot = (pos % span) as u64;
+                let src_k = t as u64 * k_bytes;
+                let src_v = t as u64 * v_bytes;
+                let dst_k = slot * sl.kv_row as u64 * 2;
+                let dst_v = dst_k + k_bytes;
+                let kv = &self.kv[layer];
+                encoder.copy_buffer_to_buffer(&batch.bk_tmp, src_k, kv, dst_k, k_bytes);
+                encoder.copy_buffer_to_buffer(&batch.bv_tmp, src_v, kv, dst_v, v_bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Put the embeddings of `tokens` into the residuals of the batch buffer.
+    fn embed_batch(
+        &self,
+        shared: &Mimo2GpuShared,
+        batch: &BatchOps,
+        tokens: &[u32],
+        start_pos: usize,
+    ) {
+        let (cfg, device, queue) = (&shared.cfg, &shared.device, &shared.queue);
+        let len = tokens.len();
+        write_bytes(queue, &batch.tokens, 0, bytemuck::cast_slice(tokens));
+        {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mimo2-batch-embed"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("mimo2-batch-embed-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&shared.pipelines.embed_batch);
+                pass.set_bind_group(0, &batch.embed_bg, &[]);
+                pass.dispatch_workgroups((cfg.n_embd as u32).div_ceil(256), len as u32, 1);
+            }
+            queue.submit(Some(encoder.finish()));
+        }
+        // These writes take effect after the embedding pass.
+        for i in 0..len {
+            if let Some(row) = self.images.row(start_pos + i) {
+                let at = batch.layout.h as usize + i * cfg.n_embd;
+                queue.write_buffer(&batch.act, at as u64 * 4, bytemuck::cast_slice(row));
+            }
+        }
+    }
+
+    /// Logits of the token whose residual is at byte `offset` of `residuals`.
+    fn batch_logits(
+        &mut self,
+        shared: &Arc<Mimo2GpuShared>,
+        exec: &mut GpuExecState,
+        residuals: &wgpu::Buffer,
+        offset: u64,
+    ) -> Result<Vec<f32>, EngineError> {
+        let (cfg, device, queue) = (&shared.cfg, &shared.device, &shared.queue);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mimo2-batch-head"),
+        });
+        encoder.copy_buffer_to_buffer(
+            residuals,
+            offset,
+            &shared.act,
+            shared.act_layout.h as u64 * 4,
+            cfg.n_embd as u64 * 4,
+        );
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("mimo2-batch-head-pass"),
+                timestamp_writes: None,
+            });
+            if let Some(norm) = shared.output_norm.as_ref() {
+                pass.set_pipeline(&shared.pipelines.rmsnorm);
+                pass.set_bind_group(0, &norm.bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            if let Some(head) = shared.head.as_ref() {
+                encode_gemv(&mut pass, shared, head);
+            }
+        }
+        queue.submit(Some(encoder.finish()));
+        let values = read_act_f32(shared, exec, shared.act_layout.logits, cfg.n_vocab)?;
+        self.logits.copy_from_slice(&values);
+        Ok(values)
+    }
+
     fn execute_prefill_chunk(
         &mut self,
         tokens: &[u32],
@@ -4550,173 +4895,20 @@ impl Mimo2GpuRunner {
             .ok_or_else(|| gpu_err("batched prefill requires raw expert support"))?;
         let mut exec = shared.exec.lock().unwrap_or_else(|p| p.into_inner());
 
-        let mut tok_bytes = Vec::with_capacity(len * 4);
-        for &token in tokens {
-            tok_bytes.extend_from_slice(&token.to_le_bytes());
-        }
-        write_bytes(queue, &batch.tokens, 0, &tok_bytes);
         if let Some(host) = shared.host.as_ref() {
             host.begin_pass();
         }
         let _awake = shared.awake.as_ref().map(GpuKeepAwake::hold);
         exec.cpu_experts.clear();
 
-        // Embedding pass.
-        {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("mimo2-batch-embed"),
-            });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("mimo2-batch-embed-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&shared.pipelines.embed_batch);
-                pass.set_bind_group(0, &batch.embed_bg, &[]);
-                pass.dispatch_workgroups((cfg.n_embd as u32).div_ceil(256), len as u32, 1);
-            }
-            queue.submit(Some(encoder.finish()));
-        }
-        // These writes take effect after the embedding pass.
-        for i in 0..len {
-            if let Some(row) = self.images.row(start_pos + i) {
-                let at = batch.layout.h as usize + i * cfg.n_embd;
-                queue.write_buffer(&batch.act, at as u64 * 4, bytemuck::cast_slice(row));
-            }
-        }
+        self.embed_batch(&shared, batch, tokens, start_pos);
 
         for layer in 0..self.layers {
             let sl = &shared.layers_data[layer];
-            let bops = &batch.layers[layer];
-            let lr = &self.layer_res[layer];
-            let (q_rows, k_rows, v_rows) = cfg.qkv_layout(layer);
-            let qkv_stride = (q_rows + k_rows + v_rows) as u32;
-            let kv_heads = sl.kv_heads;
-            let k_tmp_stride = (kv_heads * cfg.head_dim) as u32;
-            let v_tmp_stride = (kv_heads * cfg.v_head_dim) as u32;
-            let store_temp = if sl.is_swa { 1u32 } else { 0u32 };
-            let rope_params = BatchRopeParams {
-                pos_start: start_pos as u32,
-                n_tokens: len as u32,
-                n_q_head: cfg.n_head as u32,
-                n_kv_head: kv_heads as u32,
-                head_dim: cfg.head_dim as u32,
-                v_head_dim: cfg.v_head_dim as u32,
-                rope_half: (cfg.rope_dim / 2) as u32,
-                q_off: batch.layout.qkv,
-                k_off: batch.layout.qkv + q_rows as u32,
-                v_off: batch.layout.qkv + (q_rows + k_rows) as u32,
-                qkv_stride,
-                k_cache_off: 0,
-                v_cache_off: sl.k_row,
-                k_row_stride: sl.kv_row,
-                v_row_stride: sl.kv_row,
-                value_scale: cfg.value_scale,
-                is_ring: if sl.is_swa { 1 } else { 0 },
-                span: sl.kv_span,
-                inv_off: sl.inv_off,
-                store_temp,
-                k_tmp_stride,
-                v_tmp_stride,
-                _p0: 0,
-                _p1: 0,
-            };
-            write_param(queue, &batch.rope_param, &rope_params);
-            let attn_params = AttnBatchParams {
-                pos_start: start_pos as u32,
-                n_tokens: len as u32,
-                n_q_head: cfg.n_head as u32,
-                n_kv_head: kv_heads as u32,
-                group: (cfg.n_head / kv_heads) as u32,
-                head_dim: cfg.head_dim as u32,
-                v_head_dim: cfg.v_head_dim as u32,
-                q_off: batch.layout.qkv,
-                out_off: batch.layout.attn_out,
-                qkv_stride,
-                out_stride: (cfg.n_head * cfg.v_head_dim) as u32,
-                k_cache_off: 0,
-                v_cache_off: sl.k_row,
-                k_row_stride: sl.kv_row,
-                v_row_stride: sl.kv_row,
-                score_stride: self.capacity as u32,
-                scale: 1.0 / (cfg.head_dim as f32).sqrt(),
-                sink_off: sl.sink_off.unwrap_or(u32::MAX),
-                is_ring: if sl.is_swa { 1 } else { 0 },
-                span: sl.kv_span,
-                temp_k_stride: k_tmp_stride,
-                temp_v_stride: v_tmp_stride,
-                store_temp,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
-                _p3: 0,
-            };
-            write_param(queue, &batch.attn_param, &attn_params);
-            let batch_rope_bg = lr
-                .batch_rope_bg
-                .as_ref()
-                .ok_or_else(|| gpu_err("missing batch rope bind group"))?;
-            let batch_attn_bg = lr
-                .batch_attn_bg
-                .as_ref()
-                .ok_or_else(|| gpu_err("missing batch attention bind group"))?;
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("mimo2-batch-layer"),
             });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("mimo2-batch-layer-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&shared.pipelines.rmsnorm);
-                pass.set_bind_group(0, &bops.norm1.bg, &[]);
-                pass.dispatch_workgroups(len as u32, 1, 1);
-                encode_gemv_batch(&mut pass, &shared, &bops.qkv, len);
-                let total_items = (cfg.n_head * (cfg.rope_dim / 2))
-                    + (sl.kv_heads * (cfg.head_dim + cfg.v_head_dim) / 2);
-                pass.set_pipeline(&shared.pipelines.rope_batch);
-                pass.set_bind_group(0, batch_rope_bg, &[]);
-                pass.dispatch_workgroups((total_items as u32).div_ceil(128), len as u32, 1);
-                pass.set_pipeline(&shared.pipelines.attn_batch);
-                pass.set_bind_group(0, batch_attn_bg, &[]);
-                pass.dispatch_workgroups(cfg.n_head as u32, len as u32, 1);
-                encode_gemv_batch(&mut pass, &shared, &bops.attn_out, len);
-                pass.set_pipeline(&shared.pipelines.rmsnorm);
-                pass.set_bind_group(0, &bops.norm2.bg, &[]);
-                pass.dispatch_workgroups(len as u32, 1, 1);
-                if let Some(dense) = bops.dense.as_ref() {
-                    encode_gemv_batch(&mut pass, &shared, &dense.gate, len);
-                    encode_gemv_batch(&mut pass, &shared, &dense.up, len);
-                    pass.set_pipeline(&shared.pipelines.silu_batch);
-                    pass.set_bind_group(0, &dense.silu.bg, &[]);
-                    pass.dispatch_workgroups((cfg.n_ff_dense as u32).div_ceil(256), len as u32, 1);
-                    encode_gemv_batch(&mut pass, &shared, &dense.down, len);
-                }
-                if let Some(router) = bops.router.as_ref() {
-                    encode_gemv_batch(&mut pass, &shared, router, len);
-                    if let (Some(route), None) = (bops.route.as_ref(), shared.host.as_ref()) {
-                        pass.set_pipeline(&shared.pipelines.route_select);
-                        pass.set_bind_group(0, &route.bg, &[]);
-                        pass.dispatch_workgroups(len as u32, 1, 1);
-                    }
-                }
-            }
-            if sl.is_swa {
-                let span = cfg.swa_span;
-                let k_bytes = sl.k_row as u64 * 2;
-                let v_bytes = (sl.kv_row - sl.k_row) as u64 * 2;
-                for t in 0..len {
-                    let pos = start_pos + t;
-                    let slot = (pos % span) as u64;
-                    let src_k = t as u64 * k_bytes;
-                    let src_v = t as u64 * v_bytes;
-                    let dst_k = slot * sl.kv_row as u64 * 2;
-                    let dst_v = dst_k + k_bytes;
-                    let kv = &self.kv[layer];
-                    encoder.copy_buffer_to_buffer(&batch.bk_tmp, src_k, kv, dst_k, k_bytes);
-                    encoder.copy_buffer_to_buffer(&batch.bv_tmp, src_v, kv, dst_v, v_bytes);
-                }
-            }
+            self.encode_batch_layer(&shared, batch, &mut encoder, layer, start_pos, len, false)?;
             if let (true, Some(host)) = (sl.is_moe, shared.host.as_ref()) {
                 let inputs = read_routed_inputs(
                     &shared,
@@ -4757,35 +4949,7 @@ impl Mimo2GpuRunner {
         if self.layers == shared.cfg.text_layers {
             let logits = if want_last_logits {
                 let last_off = (batch.layout.h as u64 + (len - 1) as u64 * cfg.n_embd as u64) * 4;
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("mimo2-batch-head"),
-                });
-                encoder.copy_buffer_to_buffer(
-                    &batch.act,
-                    last_off,
-                    &shared.act,
-                    shared.act_layout.h as u64 * 4,
-                    cfg.n_embd as u64 * 4,
-                );
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("mimo2-batch-head-pass"),
-                        timestamp_writes: None,
-                    });
-                    if let Some(norm) = shared.output_norm.as_ref() {
-                        pass.set_pipeline(&shared.pipelines.rmsnorm);
-                        pass.set_bind_group(0, &norm.bg, &[]);
-                        pass.dispatch_workgroups(1, 1, 1);
-                    }
-                    if let Some(head) = shared.head.as_ref() {
-                        encode_gemv(&mut pass, &shared, head);
-                    }
-                }
-                queue.submit(Some(encoder.finish()));
-                let values =
-                    read_act_f32(&shared, &mut exec, shared.act_layout.logits, cfg.n_vocab)?;
-                self.logits.copy_from_slice(&values);
-                Some(values)
+                Some(self.batch_logits(&shared, &mut exec, &batch.act, last_off)?)
             } else {
                 None
             };
@@ -4808,6 +4972,218 @@ impl Mimo2GpuRunner {
             self.tokens.extend_from_slice(tokens);
             Ok(PrefillChunkOut::Hybrid(hidden))
         }
+    }
+
+    /// Prompt tokens per [`Self::execute_long_chunk`], if the model allows it.
+    fn long_chunk_tokens(&self) -> Option<usize> {
+        let shared = &self.shared;
+        let host = shared.host.as_ref()?;
+        let whole = shared.batch.is_some() && self.layers == shared.cfg.text_layers;
+        whole.then(|| host.prompt_chunk_tokens())
+    }
+
+    /// Keep a copy of the state at `pos` when the next prompt passes it, as
+    /// [`Self::checkpoint`] does at the current position. Returns whether the
+    /// runner is able to.
+    pub fn checkpoint_at(&mut self, pos: usize) -> bool {
+        let able = self.long_chunk_tokens().is_some();
+        self.mark = able.then_some(pos);
+        able
+    }
+
+    /// Process a chunk of the prompt layer by layer. The GPU takes its part of a
+    /// layer in small batches; the experts of the layer then run once for the
+    /// whole chunk, so that their weights are read from disk and memory and
+    /// decoded once for all tokens that need them.
+    ///
+    /// When the request is cancelled midway, the position stays behind the end of
+    /// the chunk and there are no logits.
+    fn execute_long_chunk(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        want_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let cfg = &shared.cfg;
+        let (device, queue) = (&shared.device, &shared.queue);
+        let (Some(batch), Some(host)) = (shared.batch.as_ref(), shared.host.as_ref()) else {
+            return Err(gpu_err("long prefill chunks need the host expert tier"));
+        };
+        let mut exec = shared.exec.lock().unwrap_or_else(|p| p.into_inner());
+        let mut long = match exec.long.take() {
+            Some(long) => long,
+            None => LongChunk::new(&shared, host, host.prompt_chunk_tokens())?,
+        };
+        let _awake = shared.awake.as_ref().map(GpuKeepAwake::hold);
+        host.begin_scan();
+        exec.cpu_experts.clear();
+
+        let row = cfg.n_embd as u64 * 4;
+        let router_row = cfg.n_expert as u64 * 4;
+        let step = self.batch_tokens();
+        // A checkpoint within the chunk needs a batch that ends there.
+        let mark = self.mark.and_then(|mark| mark.checked_sub(start_pos));
+        let mark = mark.filter(|mark| (1..tokens.len()).contains(mark));
+        if mark.is_some() {
+            self.mark = None;
+        }
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for (from, to) in [(0, mark.unwrap_or(0)), (mark.unwrap_or(0), tokens.len())] {
+            let starts = (from..to).step_by(step);
+            parts.extend(starts.map(|at| (at, step.min(to - at))));
+        }
+        let mut checkpoints = std::mem::take(&mut self.checkpoints);
+        checkpoints.forget_after(start_pos);
+        let copies = mark.and_then(|mark| {
+            let state = self.sliding_layers();
+            checkpoints.begin(device, queue, start_pos + mark, &state, ())
+        });
+        let mut copies = copies.unwrap_or_default().iter();
+        let new_encoder = || {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mimo2-long-chunk"),
+            })
+        };
+        let residuals = batch.layout.h as u64 * 4;
+        write_bytes(
+            queue,
+            &batch.route_weights,
+            0,
+            bytemuck::cast_slice(&vec![1.0f32; step]),
+        );
+        for &(at, len) in &parts {
+            self.embed_batch(&shared, batch, &tokens[at..at + len], start_pos + at);
+            let mut encoder = new_encoder();
+            let to = at as u64 * row;
+            encoder.copy_buffer_to_buffer(
+                &batch.act,
+                residuals,
+                &long.hidden,
+                to,
+                len as u64 * row,
+            );
+            queue.submit(Some(encoder.finish()));
+        }
+        // Add the expert sums of the previous layer to the residuals.
+        let load = |encoder: &mut wgpu::CommandEncoder,
+                    long: &LongChunk,
+                    at: usize,
+                    len: usize,
+                    sums: bool| {
+            let (from, bytes) = (at as u64 * row, len as u64 * row);
+            encoder.copy_buffer_to_buffer(&long.hidden, from, &batch.act, residuals, bytes);
+            if !sums {
+                return;
+            }
+            encoder.copy_buffer_to_buffer(long.stream.sums(), from, &batch.moe_tmp, 0, bytes);
+            write_param(
+                queue,
+                &batch.raw.combine.param,
+                &CombineBatchParams {
+                    n: cfg.n_embd as u32,
+                    res_off: batch.layout.h,
+                    tmp_stride: cfg.n_embd as u32,
+                    topk: 1,
+                    token_start: 0,
+                    wave_tokens: len as u32,
+                    _p0: 0,
+                    _p1: 0,
+                },
+            );
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("mimo2-long-experts"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&shared.pipelines.combine_batch);
+            pass.set_bind_group(0, &batch.raw.combine.bg, &[]);
+            pass.dispatch_workgroups((cfg.n_embd as u32).div_ceil(256), len as u32, 1);
+        };
+        let mut sums = false;
+        // Experts that the previous layer needed.
+        let mut needed = 0;
+        for layer in 0..self.layers {
+            if crate::cancel::requested() {
+                // Sliding windows have lost what the chunk has overwritten.
+                checkpoints.forget_after(start_pos);
+                self.checkpoints = checkpoints;
+                exec.long = Some(long);
+                drop(exec);
+                self.pos = start_pos + tokens.len();
+                self.tokens.extend_from_slice(tokens);
+                self.wind_back(start_pos);
+                return Ok(None);
+            }
+            let moe = shared.layers_data[layer].is_moe;
+            if moe {
+                // The disk works while the GPU does.
+                host.prefetch_scan(layer, needed);
+            }
+            let copy = shared.cfg.is_swa(layer).then(|| copies.next()).flatten();
+            for &(at, len) in &parts {
+                let mut encoder = new_encoder();
+                load(&mut encoder, &long, at, len, sums);
+                let pos = start_pos + at;
+                self.encode_batch_layer(&shared, batch, &mut encoder, layer, pos, len, true)?;
+                let (first, count) = (at as u64, len as u64);
+                let act = &batch.act;
+                encoder.copy_buffer_to_buffer(
+                    act,
+                    residuals,
+                    &long.hidden,
+                    first * row,
+                    count * row,
+                );
+                if moe {
+                    let router = batch.layout.router as u64 * 4;
+                    let to = first * router_row;
+                    let bytes = count * router_row;
+                    encoder.copy_buffer_to_buffer(act, router, &long.readback, to, bytes);
+                    let normed = batch.layout.normed as u64 * 4;
+                    let to = tokens.len() as u64 * router_row + first * row;
+                    encoder.copy_buffer_to_buffer(act, normed, &long.readback, to, count * row);
+                    let inputs = long.stream.inputs();
+                    encoder.copy_buffer_to_buffer(act, normed, inputs, first * row, count * row);
+                }
+                if let (Some(copy), true) = (copy, mark == Some(at + len)) {
+                    let window = &self.kv[layer];
+                    encoder.copy_buffer_to_buffer(window, 0, copy, 0, window.size());
+                }
+                queue.submit(Some(encoder.finish()));
+            }
+            sums = moe;
+            if moe {
+                let t = std::time::Instant::now();
+                let inputs = map_routed_inputs(&shared, &long.readback, layer, tokens.len())?;
+                crate::host_experts::tic(if layer % 6 == 5 || layer == 0 { 5 } else { 3 }, t);
+                let t = std::time::Instant::now();
+                let routes = inputs.routes(cfg.n_expert_used);
+                needed = long.stream.evaluate(host, layer, &inputs.x, &routes)?;
+                crate::host_experts::tic(4, t);
+            }
+        }
+        eprintln!(
+            "TIC {} tokens: [_, wait, visit, gpu, eval] {:?} {:?}",
+            tokens.len(),
+            crate::host_experts::tics(),
+            host.stats()
+        );
+        let logits = if want_last_logits {
+            // Only the last token matters now.
+            let last = tokens.len() - 1;
+            let mut encoder = new_encoder();
+            load(&mut encoder, &long, last, 1, sums);
+            queue.submit(Some(encoder.finish()));
+            Some(self.batch_logits(&shared, &mut exec, &batch.act, residuals)?)
+        } else {
+            None
+        };
+        long.stream.shrink();
+        exec.long = Some(long);
+        self.checkpoints = checkpoints;
+        self.pos = start_pos + tokens.len();
+        self.tokens.extend_from_slice(tokens);
+        Ok(logits)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5631,7 +6007,15 @@ fn encode_gemv_batch<'a>(
     shared: &'a Mimo2GpuShared,
     op: &'a GemvOp,
     n_tokens: usize,
+    many: bool,
 ) {
+    if many && op.kind == GemvKind::Q8Rows4 && op.rows >= GEMM_MIN_ROWS {
+        // 64 rows and 16 tokens per workgroup.
+        pass.set_pipeline(&shared.pipelines.gemm_q8);
+        pass.set_bind_group(0, &op.bg, &[]);
+        pass.dispatch_workgroups((n_tokens as u32).div_ceil(16), op.rows.div_ceil(64), 1);
+        return;
+    }
     let pipeline = match op.kind {
         GemvKind::F32 => &shared.pipelines.gemv_batch_f32,
         GemvKind::Q8 => &shared.pipelines.gemv_batch_q8,
@@ -5726,12 +6110,6 @@ fn read_routed_inputs(
     tokens: usize,
 ) -> Result<RoutedInputs, EngineError> {
     let cfg = &shared.cfg;
-    let bias = shared.aux_layout.bias_off[layer]
-        .and_then(|at| {
-            let at = at as usize;
-            shared.aux_layout.values.get(at..at + cfg.n_expert)
-        })
-        .ok_or_else(|| gpu_err(format!("missing router bias for layer {layer}")))?;
     let logits = tokens * cfg.n_expert;
     let values = tokens * cfg.n_embd;
     let total = logits + values;
@@ -5752,7 +6130,27 @@ fn read_routed_inputs(
         bytes(values),
     );
     shared.queue.submit(Some(encoder.finish()));
-    let slice = target.slice(0..bytes(total));
+    map_routed_inputs(shared, target, layer, tokens)
+}
+
+/// Read the router logits and expert inputs of `tokens` tokens from `target` and
+/// select their experts.
+fn map_routed_inputs(
+    shared: &Mimo2GpuShared,
+    target: &wgpu::Buffer,
+    layer: usize,
+    tokens: usize,
+) -> Result<RoutedInputs, EngineError> {
+    let cfg = &shared.cfg;
+    let bias = shared.aux_layout.bias_off[layer]
+        .and_then(|at| {
+            let at = at as usize;
+            shared.aux_layout.values.get(at..at + cfg.n_expert)
+        })
+        .ok_or_else(|| gpu_err(format!("missing router bias for layer {layer}")))?;
+    let logits = tokens * cfg.n_expert;
+    let bytes = ((logits + tokens * cfg.n_embd) * 4) as u64;
+    let slice = target.slice(0..bytes);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
@@ -5785,6 +6183,28 @@ fn read_routed_inputs(
     Ok(inputs)
 }
 
+/// Leave the weighted sums of the experts of `len` tokens in `exec.cpu_out`.
+fn evaluate_batch(
+    shared: &Mimo2GpuShared,
+    exec: &mut GpuExecState,
+    host: &HostExperts,
+    layer: usize,
+    inputs: &RoutedInputs,
+    len: usize,
+) -> Result<(), EngineError> {
+    let cfg = &shared.cfg;
+    let routes = inputs.routes(cfg.n_expert_used);
+    host.touch(layer, &inputs.ids);
+    exec.cpu_out.resize(len * cfg.n_embd, 0.0);
+    host.evaluate(
+        layer,
+        &inputs.x,
+        &routes,
+        &mut exec.cpu_out,
+        &mut exec.eval_scratch,
+    )
+}
+
 /// Evaluate every routed expert of a prefill chunk on the CPU (each expert's
 /// rows are read once for all its tokens) and add the sums to the residuals.
 fn host_batch_experts(
@@ -5798,26 +6218,7 @@ fn host_batch_experts(
 ) -> Result<(), EngineError> {
     let cfg = &shared.cfg;
     let queue = &shared.queue;
-    let routes: Vec<RoutedExpert> = inputs
-        .ids
-        .iter()
-        .zip(&inputs.weights)
-        .enumerate()
-        .map(|(index, (&expert, &weight))| RoutedExpert {
-            token: (index / cfg.n_expert_used) as u32,
-            expert,
-            weight,
-        })
-        .collect();
-    host.touch(layer, &inputs.ids);
-    exec.cpu_out.resize(len * cfg.n_embd, 0.0);
-    host.evaluate(
-        layer,
-        &inputs.x,
-        &routes,
-        &mut exec.cpu_out,
-        &mut exec.eval_scratch,
-    )?;
+    evaluate_batch(shared, exec, host, layer, inputs, len)?;
     let ones = vec![1.0f32; len];
     write_bytes(queue, &batch.route_weights, 0, bytemuck::cast_slice(&ones));
     write_bytes(

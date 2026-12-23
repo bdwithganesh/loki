@@ -514,6 +514,16 @@ pub(crate) fn parallel_for<F>(n: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
+    let chunk = n / ((pool().threads.len() + 1) * 8);
+    parallel_chunks(n, chunk, f);
+}
+
+/// [`parallel_for`] in which a worker takes `chunk` indices at a time: few if
+/// the calls take long or unequal times.
+pub(crate) fn parallel_chunks<F>(n: usize, chunk: usize, f: F)
+where
+    F: Fn(usize) + Sync,
+{
     if n == 0 {
         return;
     }
@@ -527,14 +537,11 @@ where
 
     let _guard = pool.submit.lock().unwrap_or_else(|e| e.into_inner());
     let shared = &pool.shared;
-    let workers = pool.threads.len();
-    let total_threads = workers + 1;
-    let chunk = (n / (total_threads * 8)).max(1);
     let job = Job {
         data: (&f as *const F).cast::<()>(),
         exec: trampoline::<F>,
         n,
-        chunk,
+        chunk: chunk.max(1),
     };
 
     // Reset per-job state and publish the job with release semantics.

@@ -1720,6 +1720,54 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
     }
 }
 
+/// Another turn of a conversation continues from the last checkpoint that it
+/// shares with the previous one.
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_checkpoints_continue_like_a_fresh_runner() {
+    let spec = TinySpec::main();
+    let gguf = Arc::new(tiny_gguf(&spec));
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    let runner = |capacity| {
+        MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), capacity, spec.n_layer, None)
+    };
+    let mut fresh = match runner(256) {
+        Err(e) if is_gpu_unavailable(&e) => {
+            eprintln!("skipping gpu_checkpoints_continue_like_a_fresh_runner: {e}");
+            return;
+        }
+        fresh => fresh.unwrap(),
+    };
+    let mut runner = runner(100).unwrap();
+    // The sliding rings hold 68 positions.
+    let mut text: Vec<u32> = (0..240).map(|i| (i * 23 + 5) % 64).collect();
+    for pos in 0..240 {
+        if [40, 90, 160].contains(&pos) {
+            runner.checkpoint();
+        }
+        if pos == 100 {
+            // The checkpoints survive the move to larger buffers.
+            runner.resize(256).unwrap();
+        }
+        runner.forward_token(text[pos], pos).unwrap();
+    }
+    for (pos, reached) in [(230, 230), (165, 160), (120, 90), (45, 40), (30, 0)] {
+        assert_eq!(runner.wind_back(pos), reached);
+        assert_eq!(runner.position(), reached);
+        for token in &mut text[reached..] {
+            *token = (*token + 1) % 64;
+        }
+        fresh.reset();
+        for (pos, &token) in text.iter().enumerate() {
+            let want = fresh.forward_token(token, pos).unwrap();
+            if pos >= reached {
+                let got = runner.forward_token(token, pos).unwrap();
+                assert_eq!(got, want, "from {reached}, position {pos}");
+            }
+        }
+    }
+}
+
 /// A context that grows with the sequence gives the logits of a roomy one, on
 /// the GPU, the CPU and both, and gives its memory back.
 #[test]

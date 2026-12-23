@@ -21,6 +21,8 @@
 //!   the CPU tail executes layers `N..45` plus output head with the unchanged
 //!   CPU kernels (`Glm5NextCpuTailRunner`).
 
+mod prefill;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +43,9 @@ use crate::gpu::{
     create_gpu_device, fits_gemv4, gemv4_width, quant_gemv4_source, QUANT_SEGMENTS_WGSL,
 };
 use crate::gpu_awake::GpuKeepAwake;
+use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_gemm::{self, DenseParams};
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertView, HostExperts, RoutedExpert, VramExperts,
@@ -60,6 +64,8 @@ pub use crate::glm5_next::MAX_GLM5_EXPERT_CACHE_MIB;
 /// Maximum number of attended MLA positions supported by the attention
 /// kernel shared score buffer.
 pub const MAX_GLM5_ATTENDED: usize = 2056;
+/// Words between the attention probabilities of two heads.
+const PROBS_STRIDE: usize = MAX_GLM5_ATTENDED.next_multiple_of(64);
 const GEMV_UNIFORM_WORDS: usize = 24;
 const OPS_UNIFORM_WORDS: usize = 32;
 const BATCH_UNIFORM_SLOTS: usize = 2048;
@@ -265,6 +271,26 @@ impl DenseKind {
             DenseKind::Iq3Xxs => "iq3_xxs",
             DenseKind::Iq4Xs => "iq4_xs",
         }
+    }
+
+    /// Kernel for the vectors of many tokens.
+    fn gemm_entry(self) -> &'static str {
+        match self {
+            DenseKind::F32 => "gemm_f32",
+            DenseKind::Q8_0 => "gemm_q8_0",
+            DenseKind::Q3K => "gemm_q3k",
+            DenseKind::Q4K => "gemm_q4k",
+            DenseKind::Q6K => "gemm_q6k",
+            DenseKind::Iq3Xxs => "gemm_iq3_xxs",
+            DenseKind::Iq4Xs => "gemm_iq4_xs",
+        }
+    }
+
+    /// Whether [`Self::gemm_entry`] handles matrices of this shape.
+    fn fits_gemm(self, rows: usize, cols: usize) -> bool {
+        rows % 4 == 0
+            && cols % self.block_size().max(64) == 0
+            && self.row_bytes(cols).is_ok_and(|bytes| bytes % 4 == 0)
     }
 
     fn block_size(self) -> usize {
@@ -1021,6 +1047,20 @@ fn state_layout(cfg: &Glm5NextConfig, gpu_layers: usize) -> Result<StateLayout, 
     })
 }
 
+impl StateLayout {
+    /// Words of the state of `layer`.
+    fn range(&self, cfg: &Glm5NextConfig, layer: usize) -> (u64, u64) {
+        let start = |layer: usize| {
+            self.layers.get(layer).map(|at| match cfg.is_mla(layer) {
+                true => u64::from(at.mla_tail_k),
+                false => u64::from(at.kda_conv),
+            })
+        };
+        let end = start(layer + 1).unwrap_or(self.total_words);
+        (start(layer).unwrap_or(end), end)
+    }
+}
+
 /// Bytes of the buffers that grow with the context.
 #[derive(Clone, Copy, Debug)]
 struct PositionBytes {
@@ -1139,6 +1179,13 @@ fn to_u32_words(v: u64, what: &str) -> Result<u32, EngineError> {
     Ok(v as u32)
 }
 
+/// A field of the scratch arena in words, for one token.
+#[derive(Clone, Copy)]
+struct ScratchField {
+    at: u32,
+    words: u32,
+}
+
 #[derive(Clone, Copy)]
 struct ScratchOffsets {
     stack: u32,
@@ -1176,6 +1223,7 @@ struct ScratchOffsets {
     mla_positions: u32,
     mla_qabs: u32,
     mla_agg: u32,
+    mla_probs: u32,
     mla_attnout: u32,
     gate_ff: u32,
     up_ff: u32,
@@ -1190,7 +1238,14 @@ struct ScratchOffsets {
     total_words: u32,
 }
 
-fn build_scratch(cfg: &Glm5NextConfig) -> Result<ScratchOffsets, EngineError> {
+/// The scratch arena of one token and its fields, by offset. An arena for more
+/// tokens has the same fields, each holding all tokens in a row.
+/// Whether the shapes suit the kernels of `glm5_attn.wgsl`.
+fn attends_by_products(cfg: &Glm5NextConfig) -> bool {
+    cfg.mla.heads % 16 == 0 && cfg.mla.kv_lora % 64 == 0
+}
+
+fn build_scratch(cfg: &Glm5NextConfig) -> Result<(ScratchOffsets, Vec<ScratchField>), EngineError> {
     let hidden = cfg.n_embd;
     let width = cfg.hc_width();
     let qkv = cfg.kda.qkv_dim;
@@ -1204,6 +1259,7 @@ fn build_scratch(cfg: &Glm5NextConfig) -> Result<ScratchOffsets, EngineError> {
     let top_k = cfg.moe.used.max(1);
     let ff = cfg.dense_ff.max(cfg.moe.shared_ff);
     let mut cur: u64 = 0;
+    let mut fields = Vec::new();
     macro_rules! alloc {
         ($n:expr) => {{
             let off = to_u32_words(cur, "scratch arena")?;
@@ -1218,10 +1274,14 @@ fn build_scratch(cfg: &Glm5NextConfig) -> Result<ScratchOffsets, EngineError> {
                     "glm5-next gpu: activation scratch arena exceeds u32 word offsets".into(),
                 ));
             }
+            fields.push(ScratchField {
+                at: off,
+                words: cur as u32 - off,
+            });
             off
         }};
     }
-    Ok(ScratchOffsets {
+    let offsets = ScratchOffsets {
         stack: alloc!(width),
         xnorm: alloc!(width),
         hc_proj: alloc!(32),
@@ -1257,6 +1317,11 @@ fn build_scratch(cfg: &Glm5NextConfig) -> Result<ScratchOffsets, EngineError> {
         mla_positions: alloc!(MAX_GLM5_ATTENDED),
         mla_qabs: alloc!(cfg.mla.heads * kv_lora),
         mla_agg: alloc!(cfg.mla.heads * kv_lora),
+        mla_probs: alloc!(if attends_by_products(cfg) {
+            cfg.mla.heads * PROBS_STRIDE
+        } else {
+            4
+        }),
         mla_attnout: alloc!(cfg.mla.heads * vdim),
         gate_ff: alloc!(ff),
         up_ff: alloc!(ff),
@@ -1273,20 +1338,22 @@ fn build_scratch(cfg: &Glm5NextConfig) -> Result<ScratchOffsets, EngineError> {
                 "glm5-next gpu: activation scratch arena exceeds u32 word offsets".into(),
             )
         })?,
-    })
+    };
+    Ok((offsets, fields))
 }
 
 fn scratch_total_words(cfg: &Glm5NextConfig) -> Result<u64, EngineError> {
-    Ok(build_scratch(cfg)?.total_words as u64)
+    Ok(build_scratch(cfg)?.0.total_words as u64)
 }
 
-/// Uniform parameter helper for `glm5_ops.wgsl`.
+/// Uniform parameter helper for `glm5_ops.wgsl`, with a bit for every offset
+/// that names a field of the scratch arena.
 #[derive(Clone, Copy)]
-struct OpParams([u32; OPS_UNIFORM_WORDS]);
+struct OpParams([u32; OPS_UNIFORM_WORDS], u8);
 
 impl OpParams {
     fn new() -> Self {
-        Self([0; OPS_UNIFORM_WORDS])
+        Self([0; OPS_UNIFORM_WORDS], 0)
     }
     fn set(mut self, idx: usize, v: u32) -> Self {
         self.0[idx] = v;
@@ -1301,8 +1368,28 @@ impl OpParams {
     fn groups(self, v: usize) -> Self {
         self.set(2, v as u32)
     }
+    /// An offset that all tokens share.
     fn off(self, idx: usize, v: u32) -> Self {
         self.set(4 + idx, v)
+    }
+    /// An offset in the scratch arena, where every token has its own words.
+    fn at(mut self, idx: usize, v: u32) -> Self {
+        self.1 |= 1 << idx;
+        self.off(idx, v)
+    }
+    /// The distance from one token to the next at offset `idx`.
+    fn step(self, idx: usize, v: usize) -> Self {
+        self.set(24 + idx, v as u32)
+    }
+    fn n_step(self, v: usize) -> Self {
+        self.set(17, v as u32)
+    }
+    /// Position of the first token and positions per group.
+    fn positions(self, pos: usize, group: usize) -> Self {
+        self.set(18, pos as u32).set(19, group as u32)
+    }
+    fn tokens(self, first: u32, count: u32) -> Self {
+        self.set(15, first).set(16, count)
     }
     fn a(self, v: u32) -> Self {
         self.set(12, v)
@@ -1357,14 +1444,40 @@ impl GemvParams {
     fn head_words(self, v: u32) -> Self {
         self.set(10, v)
     }
+    /// Distances between the inputs and results of the tokens, for the kernels
+    /// of `glm5_gemv.wgsl`.
+    fn steps(self, first: u32, x_step: u32, y_step: u32) -> Self {
+        self.set(11, x_step).set(12, y_step).set(13, first)
+    }
+    /// The same for `quant_gemv4.wgsl`.
+    fn steps4(self, first: u32, x_step: u32, y_step: u32) -> Self {
+        self.set(5, x_step).set(6, y_step).set(7, first)
+    }
 }
+
+/// Smaller matrices and batches do not fill the GPU with workgroups that take 64
+/// rows and 16 tokens each.
+const GEMM_MIN_ROWS: usize = 256;
+const GEMM_MIN_TOKENS: u32 = 8;
+
+/// The binding layout of this backend for the kernels of `gpu_gemm.rs`.
+const GEMM_BINDINGS: &str = "
+@group(0) @binding(1) var<storage, read_write> B0: array<u32>;
+@group(0) @binding(2) var<storage, read_write> X: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> Y: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> TABLES: array<u32>;
+";
+
+type ProfKey = (&'static str, (u32, u32, u32));
+pub(super) static PROF: Mutex<std::collections::BTreeMap<ProfKey, (f64, usize)>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 struct DispatchRec {
     entry: &'static str,
     bg: Arc<wgpu::BindGroup>,
     /// Byte offset inside the batch's uniform region (made absolute at submit).
     offset: u32,
-    grid: (u32, u32),
+    grid: (u32, u32, u32),
 }
 
 struct Batch<'a> {
@@ -1374,12 +1487,41 @@ struct Batch<'a> {
     uniform: Vec<u8>,
     records: Vec<DispatchRec>,
     encoder: wgpu::CommandEncoder,
+    /// Copies after the compute pass.
+    copies: Vec<BufferCopy<'a>>,
     error: Option<String>,
+    /// Tokens that `scratch` has room for.
+    room: u32,
+    /// Tokens of the dispatches: the first and their number.
+    first: u32,
+    len: u32,
+}
+
+/// Bytes to copy from one buffer and offset to another.
+struct BufferCopy<'a> {
+    from: (&'a wgpu::Buffer, u64),
+    to: (&'a wgpu::Buffer, u64),
+    size: u64,
 }
 
 impl<'a> Batch<'a> {
     fn new(shared: &'a Glm5NextGpuShared, gpu_id: u64, scratch: &'a wgpu::Buffer) -> Self {
+        Self::many(shared, gpu_id, scratch, 1, 1)
+    }
+
+    /// A batch for the first `len` tokens of a scratch arena for `room` tokens.
+    fn many(
+        shared: &'a Glm5NextGpuShared,
+        gpu_id: u64,
+        scratch: &'a wgpu::Buffer,
+        room: usize,
+        len: usize,
+    ) -> Self {
         Self {
+            room: room as u32,
+            first: 0,
+            len: len as u32,
+            copies: Vec::new(),
             shared,
             scratch,
             gpu_id,
@@ -1392,6 +1534,20 @@ impl<'a> Batch<'a> {
                 }),
             error: None,
         }
+    }
+
+    /// Where the first token has the scratch word `offset` of a single token, and
+    /// how far the tokens are apart.
+    fn place(&self, offset: u32) -> (u32, u32) {
+        let fields = &self.shared.scratch_fields;
+        let field = fields[fields.partition_point(|field| field.at <= offset) - 1];
+        (field.at * self.room + (offset - field.at), field.words)
+    }
+
+    /// Have the next dispatches handle `len` tokens from `first` on.
+    fn select(&mut self, first: usize, len: usize) {
+        self.first = first as u32;
+        self.len = len as u32;
     }
 
     /// Encode a buffer-to-buffer copy that runs before the compute pass at
@@ -1415,9 +1571,9 @@ impl<'a> Batch<'a> {
         entry: &'static str,
         uniform: &[u32],
         buffers: [&wgpu::Buffer; 8],
-        grid: (u32, u32),
+        grid: (u32, u32, u32),
     ) {
-        if grid.0 == 0 || grid.1 == 0 {
+        if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
             return;
         }
         if self.error.is_some() {
@@ -1449,9 +1605,31 @@ impl<'a> Batch<'a> {
         entry: &'static str,
         params: OpParams,
         buffers: [&wgpu::Buffer; 8],
-        grid: (u32, u32),
+        (x, y): (u32, u32),
     ) {
-        self.dispatch(entry, &params.0, buffers, grid);
+        let params = self.placed(params);
+        self.dispatch(entry, &params.0, buffers, (x, y, self.len));
+    }
+
+    /// A kernel that passes state from token to token, which takes them itself.
+    fn ops_in_order(
+        &mut self,
+        entry: &'static str,
+        params: OpParams,
+        buffers: [&wgpu::Buffer; 8],
+        (x, y): (u32, u32),
+    ) {
+        let params = self.placed(params);
+        self.dispatch(entry, &params.0, buffers, (x, y, 1));
+    }
+
+    fn placed(&self, params: OpParams) -> OpParams {
+        let scratch = (0..8).filter(|idx| params.1 >> idx & 1 == 1);
+        let placed = scratch.fold(params, |placed, idx| {
+            let (at, step) = self.place(params.0[4 + idx]);
+            placed.off(idx, at).step(idx, step as usize)
+        });
+        placed.tokens(self.first, self.len)
     }
 
     fn gemv(
@@ -1464,12 +1642,33 @@ impl<'a> Batch<'a> {
         x_off: u32,
         y_off: u32,
     ) {
+        if rows >= GEMM_MIN_ROWS
+            && self.gemm(kind, weight, (rows, cols), w_word_off, 0, (x_off, y_off), 1)
+        {
+            return;
+        }
+        let (x_off, x_step) = self.place(x_off);
+        let (y_off, y_step) = self.place(y_off);
         let p = GemvParams::new(rows, cols, w_word_off, x_off, y_off);
         let d = &self.shared.dummy;
         let tables = &self.shared.tables;
-        let (entry, grid) = match kind.gemv4_entry(rows) {
-            Some(entry) if fits_gemv4(rows, cols, [x_off, y_off]) => (entry, row_grid(rows / 4)),
-            _ => (kind.gemv_entry(), row_grid(rows)),
+        let four_rows = kind
+            .gemv4_entry(rows)
+            .filter(|_| fits_gemv4(rows, cols, [x_off, y_off]));
+        let (entry, p, grid) = match four_rows {
+            Some(entry) => {
+                let (x, y) = row_grid(rows / 4);
+                (
+                    entry,
+                    p.steps4(self.first, x_step, y_step),
+                    (x, y, self.len),
+                )
+            }
+            None => {
+                let (x, y) = row_grid(rows);
+                let p = p.steps(self.first, x_step, y_step);
+                (kind.gemv_entry(), p, (x, y, self.len))
+            }
         };
         self.dispatch(
             entry,
@@ -1477,6 +1676,49 @@ impl<'a> Batch<'a> {
             [weight, self.scratch, self.scratch, tables, d, d, d, d],
             grid,
         );
+    }
+
+    /// The products of `heads` matrices, which are `head_words` apart, with the
+    /// vectors of all tokens, unless that needs too few tokens or another shape.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(
+        &mut self,
+        kind: DenseKind,
+        weight: &wgpu::Buffer,
+        (rows, cols): (usize, usize),
+        weights: u32,
+        head_words: u32,
+        (x, y): (u32, u32),
+        heads: usize,
+    ) -> bool {
+        let (x, x_step) = self.place(x);
+        let (y, y_step) = self.place(y);
+        let aligned = [x, y, x_step, y_step].iter().all(|word| word % 4 == 0);
+        if self.first != 0 || self.len < GEMM_MIN_TOKENS || !aligned || !kind.fits_gemm(rows, cols)
+        {
+            return false;
+        }
+        let p = DenseParams {
+            rows: rows as u32,
+            cols: cols as u32,
+            weights,
+            x,
+            y,
+            x_step,
+            y_step,
+            tokens: self.len,
+            head_words,
+            padding: [0; 3],
+        };
+        let (s, d) = (self.scratch, &self.shared.dummy);
+        let tables = &self.shared.gemm_tables;
+        self.dispatch(
+            kind.gemm_entry(),
+            bytemuck::cast_slice(&[p]),
+            [weight, s, s, tables, d, d, d, d],
+            gpu_gemm::dense_grid(self.len as usize, rows, heads),
+        );
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1491,14 +1733,22 @@ impl<'a> Batch<'a> {
         y_off: u32,
         heads: usize,
     ) {
-        let p = GemvParams::new(rows, cols, 0, x_off, y_off).head_words(head_words);
+        let shape = (rows, cols);
+        if self.gemm(kind, weight, shape, 0, head_words, (x_off, y_off), heads) {
+            return;
+        }
+        let (x_off, x_step) = self.place(x_off);
+        let (y_off, y_step) = self.place(y_off);
+        let p = GemvParams::new(rows, cols, 0, x_off, y_off)
+            .head_words(head_words)
+            .steps(self.first, x_step, y_step);
         let d = &self.shared.dummy;
         let tables = &self.shared.tables;
         self.dispatch(
             kind.head_gemv_entry(),
             &p.0,
             [weight, self.scratch, self.scratch, tables, d, d, d, d],
-            (rows as u32, heads as u32),
+            (rows as u32, heads as u32, self.len),
         );
     }
 
@@ -1532,7 +1782,7 @@ impl<'a> Batch<'a> {
             entry,
             &p.0,
             [active, self.scratch, self.scratch, tables, d, d, d, d],
-            (groups as u32, top_k as u32),
+            (groups as u32, top_k as u32, 1),
         );
     }
 
@@ -1564,8 +1814,122 @@ impl<'a> Batch<'a> {
             entry,
             &p.0,
             [active, self.scratch, self.scratch, tables, d, d, d, d],
-            (groups as u32, top_k as u32),
+            (groups as u32, top_k as u32, 1),
         );
+    }
+
+    /// Start the residual streams of the selected token, with the row of an image
+    /// for its embedding if there is one.
+    fn embed(&mut self, image: Option<&[f32]>, token: u32, so: ScratchOffsets) {
+        let sh = self.shared;
+        let hidden = sh.cfg.n_embd;
+        if let Some(row) = image {
+            // Nothing of this token is submitted yet, so the write comes first.
+            let (at, step) = self.place(so.stack);
+            let at = (at + self.first * step) as u64 * 4;
+            let stack = row.repeat(HC_COUNT);
+            sh.queue
+                .write_buffer(self.scratch, at, bytemuck::cast_slice(&stack));
+            return;
+        }
+        let emb = &sh.dense[sh.embed];
+        let entry = match emb.kind {
+            DenseKind::Q8_0 => "embed_q8_0",
+            _ => "embed_f32",
+        };
+        let p = OpParams::new()
+            .n(hidden)
+            .a(token)
+            .groups(HC_COUNT)
+            .off(0, 0)
+            .at(1, so.stack);
+        let d = &sh.dummy;
+        self.ops(
+            entry,
+            p,
+            [&emb.buf, self.scratch, d, d, d, d, d, d],
+            (grid_ceil(hidden, 256), 1),
+        );
+    }
+
+    /// The part of a layer up to the output of its feed-forward network or, in a
+    /// MoE layer, up to the router and the shared expert.
+    fn layer(
+        &mut self,
+        layer: usize,
+        state: &wgpu::Buffer,
+        positions: &PositionBuffers,
+        pos: usize,
+        so: ScratchOffsets,
+    ) -> Result<(), EngineError> {
+        let sh = self.shared;
+        let lw = &sh.layers[layer];
+        let hc = &lw.hc;
+        self.hc_read(
+            so,
+            hc.attn_fn,
+            hc.attn_base,
+            hc.attn_scale,
+            lw.attn_norm_off,
+            so.normed,
+        );
+        match &lw.mixer {
+            MixerW::Kda(kda) => self.kda_mixer(kda, state, so),
+            MixerW::Mla(mla) => self.mla_mixer(mla, state, positions, pos, so)?,
+        }
+        self.hc_combine(so, so.attn_out);
+        self.hc_read(
+            so,
+            hc.ffn_fn,
+            hc.ffn_base,
+            hc.ffn_scale,
+            lw.ffn_norm_off,
+            so.normed,
+        );
+        if let Some(mlp) = &lw.dense_mlp {
+            self.dense_mlp(layer, mlp, so);
+            self.hc_combine(so, so.ffn_out);
+        } else {
+            let moe = lw.moe.as_ref().ok_or_else(|| {
+                EngineError::Inference(format!("missing MoE weights for layer {layer}"))
+            })?;
+            self.moe_shared_and_router(layer, moe, so);
+        }
+        Ok(())
+    }
+
+    /// The logits of the token whose residual streams are finished.
+    fn output(&mut self, so: ScratchOffsets) -> Result<(), EngineError> {
+        let sh = self.shared;
+        let (s, d) = (self.scratch, &sh.dummy);
+        let hidden = sh.cfg.n_embd;
+        let p = OpParams::new()
+            .n(hidden)
+            .at(0, so.stack)
+            .at(1, so.hc_collapsed);
+        self.ops(
+            "stream_mean",
+            p,
+            [s, s, d, d, d, d, d, d],
+            (grid_ceil(hidden, 256), 1),
+        );
+        let out_norm = sh.output_norm_off.ok_or_else(|| {
+            EngineError::Inference("missing output_norm weights on the full GPU runner".into())
+        })?;
+        let p = OpParams::new()
+            .n(hidden)
+            .groups(1)
+            .at(0, so.hc_collapsed)
+            .off(1, out_norm)
+            .at(2, so.normed)
+            .f0(sh.cfg.rms_eps);
+        self.ops("rmsnorm", p, [s, &sh.aux, s, d, d, d, d, d], (1, 1));
+        let head = sh
+            .head
+            .ok_or_else(|| EngineError::Inference("missing output head on GPU runner".into()))?;
+        let w = &sh.dense[head];
+        self.gemv(w.kind, &w.buf, w.rows, w.cols, 0, so.normed, so.logits);
+        Ok(())
     }
 
     fn hc_read(
@@ -1586,27 +1950,27 @@ impl<'a> Batch<'a> {
         let hidden = cfg.n_embd;
         let p = OpParams::new()
             .n(width)
-            .off(0, so.stack)
-            .off(1, so.xnorm)
+            .at(0, so.stack)
+            .at(1, so.xnorm)
             .f0(cfg.rms_eps);
         self.ops("rmsnorm_unweighted", p, [s, s, d, d, d, d, d, d], (1, 1));
         let fw = &sh.dense[fn_idx];
         self.gemv(fw.kind, &fw.buf, fw.rows, fw.cols, 0, so.xnorm, so.hc_proj);
         let p = OpParams::new()
             .a(cfg.hc_iters as u32)
-            .off(0, so.hc_proj)
+            .at(0, so.hc_proj)
             .off(1, base_off)
             .off(2, scale_off)
-            .off(3, so.hc_pre)
-            .off(4, so.hc_post)
-            .off(5, so.hc_comb)
+            .at(3, so.hc_pre)
+            .at(4, so.hc_post)
+            .at(5, so.hc_comb)
             .f0(cfg.hc_eps);
         self.ops("hc_plan", p, [s, aux, d, d, d, d, d, d], (1, 1));
         let p = OpParams::new()
             .n(hidden)
-            .off(0, so.stack)
-            .off(1, so.hc_pre)
-            .off(2, so.hc_collapsed);
+            .at(0, so.stack)
+            .at(1, so.hc_pre)
+            .at(2, so.hc_collapsed);
         self.ops(
             "hc_collapse",
             p,
@@ -1616,9 +1980,9 @@ impl<'a> Batch<'a> {
         let p = OpParams::new()
             .n(hidden)
             .groups(1)
-            .off(0, so.hc_collapsed)
+            .at(0, so.hc_collapsed)
             .off(1, norm_off)
-            .off(2, normed_off)
+            .at(2, normed_off)
             .f0(cfg.rms_eps);
         self.ops("rmsnorm", p, [s, aux, s, d, d, d, d, d], (1, 1));
     }
@@ -1631,10 +1995,10 @@ impl<'a> Batch<'a> {
         let hidden = cfg.n_embd;
         let p = OpParams::new()
             .n(hidden)
-            .off(0, so.stack)
-            .off(1, block_out_off)
-            .off(2, so.hc_post)
-            .off(3, so.hc_comb);
+            .at(0, so.stack)
+            .at(1, block_out_off)
+            .at(2, so.hc_post)
+            .at(3, so.hc_comb);
         self.ops(
             "hc_combine",
             p,
@@ -1643,7 +2007,7 @@ impl<'a> Batch<'a> {
         );
     }
 
-    fn kda_mixer(&mut self, layer: usize, kda: &KdaW, state: &wgpu::Buffer, so: ScratchOffsets) {
+    fn kda_mixer(&mut self, kda: &KdaW, state: &wgpu::Buffer, so: ScratchOffsets) {
         let sh = self.shared;
         let cfg = &sh.cfg;
         let s = self.scratch;
@@ -1663,11 +2027,11 @@ impl<'a> Batch<'a> {
         let channels = 3 * qkv;
         let p = OpParams::new()
             .n(channels)
-            .off(0, so.kda_qkv)
+            .at(0, so.kda_qkv)
             .off(1, kda.conv_taps)
             .off(2, kda.conv_off)
-            .off(3, so.kda_conv);
-        self.ops(
+            .at(3, so.kda_conv);
+        self.ops_in_order(
             "kda_conv",
             p,
             [s, aux, state, s, d, d, d, d],
@@ -1676,10 +2040,10 @@ impl<'a> Batch<'a> {
         let p = OpParams::new()
             .n(heads)
             .k(hd)
-            .off(0, so.kda_conv)
-            .off(1, so.kda_conv + qkv as u32)
-            .off(2, so.kda_qn)
-            .off(3, so.kda_kn)
+            .at(0, so.kda_conv)
+            .at(1, so.kda_conv + qkv as u32)
+            .at(2, so.kda_qn)
+            .at(3, so.kda_kn)
             .f0(1e-6)
             .f1(1.0 / (hd as f32).sqrt());
         self.ops("l2norm_qk", p, [s, d, d, d, d, d, d, d], (heads as u32, 1));
@@ -1691,10 +2055,10 @@ impl<'a> Batch<'a> {
             .n(qkv)
             .k(hd)
             .a(heads as u32)
-            .off(0, so.kda_f)
+            .at(0, so.kda_f)
             .off(1, kda.ssm_a)
             .off(2, kda.dt_bias)
-            .off(3, so.kda_decay)
+            .at(3, so.kda_decay)
             .f0(cfg.gate_lower_bound);
         self.ops(
             "kda_gate_decay",
@@ -1707,14 +2071,14 @@ impl<'a> Batch<'a> {
         let p = OpParams::new()
             .n(heads)
             .k(hd)
-            .off(0, so.kda_qn)
-            .off(1, so.kda_kn)
-            .off(2, so.kda_conv + 2 * qkv as u32)
-            .off(3, so.kda_decay)
-            .off(4, so.kda_beta)
-            .off(5, so.kda_core)
+            .at(0, so.kda_qn)
+            .at(1, so.kda_kn)
+            .at(2, so.kda_conv + 2 * qkv as u32)
+            .at(3, so.kda_decay)
+            .at(4, so.kda_beta)
+            .at(5, so.kda_core)
             .off(6, kda.ssm_off);
-        self.ops(
+        self.ops_in_order(
             "kda_delta",
             p,
             [s, state, d, d, d, d, d, d],
@@ -1727,10 +2091,10 @@ impl<'a> Batch<'a> {
         let p = OpParams::new()
             .n(heads)
             .k(hd)
-            .off(0, so.kda_core)
-            .off(1, so.kda_gate)
+            .at(0, so.kda_core)
+            .at(1, so.kda_gate)
             .off(2, kda.ssm_norm)
-            .off(3, so.kda_normed)
+            .at(3, so.kda_normed)
             .f0(cfg.rms_eps);
         self.ops(
             "kda_gated_norm",
@@ -1748,12 +2112,10 @@ impl<'a> Batch<'a> {
             so.kda_normed,
             so.attn_out,
         );
-        let _ = layer;
     }
 
     fn mla_mixer(
         &mut self,
-        layer: usize,
         mla: &MlaW,
         state: &wgpu::Buffer,
         positions: &PositionBuffers,
@@ -1766,23 +2128,21 @@ impl<'a> Batch<'a> {
         let aux = &sh.aux;
         let d = &sh.dummy;
         let cache = &positions.layers[mla.cache];
-        let scores = &positions.scores;
         let heads = cfg.mla.heads;
         let q_lora = cfg.mla.q_lora;
         let kv_lora = cfg.mla.kv_lora;
         let nope = cfg.mla.nope_dim;
         let vdim = cfg.mla.v_head_dim;
         let idx_dim = cfg.indexer.dim;
-        let idx_heads = cfg.indexer.heads;
         let kpool = cfg.indexer.kpool.max(1);
         let w = &sh.dense[mla.q_a];
         self.gemv(w.kind, &w.buf, w.rows, w.cols, 0, so.normed, so.mla_qa);
         let p = OpParams::new()
             .n(q_lora)
             .groups(1)
-            .off(0, so.mla_qa)
+            .at(0, so.mla_qa)
             .off(1, mla.q_a_norm)
-            .off(2, so.mla_qresid)
+            .at(2, so.mla_qresid)
             .f0(cfg.rms_eps);
         self.ops("rmsnorm", p, [s, aux, s, d, d, d, d, d], (1, 1));
         let w = &sh.dense[mla.q_b];
@@ -1792,14 +2152,18 @@ impl<'a> Batch<'a> {
         let p = OpParams::new()
             .n(kv_lora)
             .groups(1)
-            .off(0, so.mla_kva)
+            .at(0, so.mla_kva)
             .off(1, mla.kv_a_norm)
-            .off(2, so.mla_latent)
+            .at(2, so.mla_latent)
             .f0(cfg.rms_eps);
         self.ops("rmsnorm", p, [s, aux, s, d, d, d, d, d], (1, 1));
         let row = u32::try_from(pos.saturating_mul(kv_lora))
             .map_err(|_| EngineError::Inference("glm5-next gpu: latent offset overflow".into()))?;
-        let p = OpParams::new().n(kv_lora).off(0, so.mla_latent).off(1, row);
+        let p = OpParams::new()
+            .n(kv_lora)
+            .at(0, so.mla_latent)
+            .off(1, row)
+            .step(1, kv_lora);
         self.ops(
             "store_halves",
             p,
@@ -1810,34 +2174,26 @@ impl<'a> Batch<'a> {
         self.gemv(w.kind, &w.buf, w.rows, w.cols, 0, so.normed, so.mla_kraw);
         let p = OpParams::new()
             .n(idx_dim)
-            .off(0, so.mla_kraw)
+            .at(0, so.mla_kraw)
             .off(1, mla.idx_k_norm_w)
             .off(2, mla.idx_k_norm_b)
-            .off(3, so.mla_knorm)
+            .at(3, so.mla_knorm)
             .f0(cfg.layer_norm_eps);
         self.ops("layernorm", p, [s, aux, aux, s, d, d, d, d], (1, 1));
         let w = &sh.dense[mla.idx_gate];
         self.gemv(w.kind, &w.buf, w.rows, w.cols, 0, so.normed, so.mla_gates);
-        let tail_row = pos % kpool;
-        let completing = u32::from((pos + 1) % kpool == 0);
-        let group_idx = if completing != 0 {
-            (pos / kpool) as u32
-        } else {
-            0
-        };
         let p = OpParams::new()
             .n(idx_dim)
             .groups(kpool)
-            .a(tail_row as u32)
-            .b(completing)
-            .c(group_idx)
-            .off(0, so.mla_knorm)
-            .off(1, so.mla_gates)
+            .a((pos % kpool) as u32)
+            .c((pos / kpool) as u32)
+            .at(0, so.mla_knorm)
+            .at(1, so.mla_gates)
             .off(2, mla.tail_k_off)
             .off(3, mla.tail_gate_off)
             .off(5, mla.idx_ape);
         let keys = &cache.idx_keys;
-        self.ops(
+        self.ops_in_order(
             "indexer_update",
             p,
             [s, state, aux, keys, d, d, d, d],
@@ -1855,56 +2211,6 @@ impl<'a> Batch<'a> {
         );
         let w = &sh.dense[mla.idx_proj];
         self.gemv(w.kind, &w.buf, w.rows, w.cols, 0, so.normed, so.mla_idxw);
-        let _ = layer;
-        let complete_groups = (pos + 1) / kpool;
-        let tail_after = (pos + 1) % kpool;
-        let budget = cfg.indexer_group_budget();
-        let (n_att, indirect) = if complete_groups == 0 {
-            (tail_after, false)
-        } else if complete_groups <= budget {
-            (complete_groups * kpool + tail_after, false)
-        } else {
-            (budget * kpool + tail_after, true)
-        };
-        if complete_groups > 0 {
-            let p = OpParams::new()
-                .n(complete_groups)
-                .k(idx_dim)
-                .a(idx_heads as u32)
-                .off(0, so.mla_idxq)
-                .off(1, so.mla_idxw)
-                .f0(1.0 / (idx_dim as f32).sqrt())
-                .f1(1.0 / (idx_heads as f32).sqrt());
-            self.ops(
-                "indexer_scores",
-                p,
-                [s, keys, scores, d, d, d, d, d],
-                (
-                    complete_groups.min(65535) as u32,
-                    complete_groups.div_ceil(65535).max(1) as u32,
-                ),
-            );
-        }
-        if indirect {
-            let p = OpParams::new()
-                .n(complete_groups)
-                .k(budget)
-                .a(kpool as u32)
-                .b(tail_after as u32)
-                .c((complete_groups * kpool) as u32)
-                .off(1, so.mla_positions);
-            self.ops(
-                "indexer_select_attended",
-                p,
-                [scores, s, d, d, d, d, d, d],
-                (1, 1),
-            );
-        }
-        if n_att == 0 {
-            return Err(EngineError::Inference(format!(
-                "glm5-next gpu: layer {layer} indexer selected no attended positions"
-            )));
-        }
         let kb = &sh.dense[mla.k_b];
         let kb_head_words = cfg
             .mla
@@ -1924,38 +2230,37 @@ impl<'a> Batch<'a> {
             so.mla_qabs,
             heads,
         );
-        let (rows, indirect) = match &positions.gathered {
-            Some(rows) => {
-                let p = OpParams::new()
-                    .n(n_att)
-                    .k(kv_lora / 2)
-                    .c(u32::from(indirect))
-                    .off(1, so.mla_positions);
-                self.ops(
-                    "gather_rows",
-                    p,
-                    [s, &cache.latent, rows, d, d, d, d, d],
-                    (n_att as u32, 1),
-                );
-                (rows, false)
-            }
-            None => (&cache.latent, indirect),
-        };
-        let p = OpParams::new()
-            .n(n_att)
+        let attend = OpParams::new()
             .k(kv_lora)
             .a(heads as u32)
-            .c(u32::from(indirect))
-            .off(0, so.mla_qabs)
-            .off(1, so.mla_positions)
-            .off(2, so.mla_agg)
+            .at(0, so.mla_qabs)
+            .at(1, so.mla_positions)
+            .at(2, so.mla_agg)
             .f0(1.0 / (nope as f32).sqrt());
-        self.ops(
-            "mla_attention",
-            p,
-            [s, rows, d, d, d, d, d, d],
-            (heads as u32, 1),
-        );
+        let len = self.len as usize;
+        let budget = cfg.indexer_group_budget();
+        if attends_by_products(cfg) && positions.gathered.is_none() {
+            for token in 0..len {
+                self.select(token, 1);
+                self.select_positions(positions, mla, pos + token, so);
+            }
+            self.select(0, len);
+            self.attend_by_products(&cache.latent, pos, false, so);
+        } else if (pos + len) / kpool <= budget && positions.gathered.is_none() {
+            // Every token attends to all positions up to its own.
+            self.ops(
+                "mla_attention",
+                attend.n(pos + 1).n_step(1),
+                [s, &cache.latent, d, d, d, d, d, d],
+                (heads as u32, 1),
+            );
+        } else {
+            for token in 0..len {
+                self.select(token, 1);
+                self.attend_selected(positions, mla, pos, attend, so);
+            }
+            self.select(0, len);
+        }
         let vb = &sh.dense[mla.v_b];
         let vb_head_words = cfg
             .mla
@@ -1988,6 +2293,152 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
+    /// The attention of the selected tokens to `latents`, which holds the attended
+    /// rows only if they are `gathered`. Token 0 is at position `pos`.
+    fn attend_by_products(
+        &mut self,
+        latents: &wgpu::Buffer,
+        pos: usize,
+        gathered: bool,
+        so: ScratchOffsets,
+    ) {
+        let cfg = &self.shared.cfg;
+        let kpool = cfg.indexer.kpool.max(1);
+        let budget = cfg.indexer_group_budget();
+        let (heads, kv) = (cfg.mla.heads, cfg.mla.kv_lora);
+        let tokens = self.first as usize..(self.first + self.len) as usize;
+        let most = tokens
+            .map(|token| (pos + token + 1).min(budget * kpool + (pos + token + 1) % kpool))
+            .max()
+            .unwrap_or(0);
+        let p = OpParams::new()
+            .n(most)
+            .k(kv)
+            .groups(budget)
+            .a(heads as u32)
+            .b(PROBS_STRIDE as u32)
+            .c(u32::from(gathered))
+            .positions(pos, kpool)
+            .at(0, so.mla_qabs)
+            .at(1, so.mla_positions)
+            .at(2, so.mla_agg)
+            .at(3, so.mla_probs)
+            .f0(1.0 / (cfg.mla.nope_dim as f32).sqrt());
+        let queries = self.len * heads as u32;
+        let (s, d) = (self.scratch, &self.shared.dummy);
+        for (entry, x, y) in [
+            ("attn_scores", queries / 16, most.div_ceil(64)),
+            ("attn_softmax", queries, 1),
+            ("attn_values", queries / 16, kv / 64),
+        ] {
+            let buffers = [s, latents, s, d, d, d, d, d];
+            self.ops_in_order(entry, p, buffers, (x, y as u32));
+        }
+    }
+
+    /// Choose the groups of positions with the best scores for the token at `pos`,
+    /// if there are more than the budget. The unfinished group is always attended.
+    fn select_positions(
+        &mut self,
+        positions: &PositionBuffers,
+        mla: &MlaW,
+        pos: usize,
+        so: ScratchOffsets,
+    ) -> bool {
+        let sh = self.shared;
+        let cfg = &sh.cfg;
+        let s = self.scratch;
+        let d = &sh.dummy;
+        let cache = &positions.layers[mla.cache];
+        let scores = &positions.scores;
+        let (idx_dim, idx_heads) = (cfg.indexer.dim, cfg.indexer.heads);
+        let kpool = cfg.indexer.kpool.max(1);
+        let budget = cfg.indexer_group_budget();
+        let complete_groups = (pos + 1) / kpool;
+        let tail_after = (pos + 1) % kpool;
+        let indirect = complete_groups > budget;
+        if indirect {
+            let p = OpParams::new()
+                .n(complete_groups)
+                .k(idx_dim)
+                .a(idx_heads as u32)
+                .at(0, so.mla_idxq)
+                .at(1, so.mla_idxw)
+                .f0(1.0 / (idx_dim as f32).sqrt())
+                .f1(1.0 / (idx_heads as f32).sqrt());
+            self.ops(
+                "indexer_scores",
+                p,
+                [s, &cache.idx_keys, scores, d, d, d, d, d],
+                (
+                    complete_groups.min(65535) as u32,
+                    complete_groups.div_ceil(65535).max(1) as u32,
+                ),
+            );
+            let p = OpParams::new()
+                .n(complete_groups)
+                .k(budget)
+                .a(kpool as u32)
+                .b(tail_after as u32)
+                .c((complete_groups * kpool) as u32)
+                .at(1, so.mla_positions);
+            self.ops(
+                "indexer_select_attended",
+                p,
+                [scores, s, d, d, d, d, d, d],
+                (1, 1),
+            );
+        }
+        indirect
+    }
+
+    /// The attention of one token, with token 0 at position `start`.
+    fn attend_selected(
+        &mut self,
+        positions: &PositionBuffers,
+        mla: &MlaW,
+        start: usize,
+        attend: OpParams,
+        so: ScratchOffsets,
+    ) {
+        let pos = start + self.first as usize;
+        let indirect = self.select_positions(positions, mla, pos, so);
+        let sh = self.shared;
+        let cfg = &sh.cfg;
+        let s = self.scratch;
+        let d = &sh.dummy;
+        let cache = &positions.layers[mla.cache];
+        let kpool = cfg.indexer.kpool.max(1);
+        let groups = ((pos + 1) / kpool).min(cfg.indexer_group_budget());
+        let n_att = groups * kpool + (pos + 1) % kpool;
+        let (rows, indirect) = match &positions.gathered {
+            Some(rows) => {
+                let p = OpParams::new()
+                    .n(n_att)
+                    .k(cfg.mla.kv_lora / 2)
+                    .c(u32::from(indirect))
+                    .at(1, so.mla_positions);
+                self.ops(
+                    "gather_rows",
+                    p,
+                    [s, &cache.latent, rows, d, d, d, d, d],
+                    (n_att as u32, 1),
+                );
+                if attends_by_products(cfg) {
+                    return self.attend_by_products(rows, start, true, so);
+                }
+                (rows, false)
+            }
+            None => (&cache.latent, indirect),
+        };
+        self.ops(
+            "mla_attention",
+            attend.n(n_att).c(u32::from(indirect)),
+            [s, rows, d, d, d, d, d, d],
+            (cfg.mla.heads as u32, 1),
+        );
+    }
+
     fn dense_mlp(&mut self, layer: usize, mlp: &DenseMlpW, so: ScratchOffsets) {
         let sh = self.shared;
         let cfg = &sh.cfg;
@@ -2000,9 +2451,9 @@ impl<'a> Batch<'a> {
         self.gemv(w.kind, &w.buf, w.rows, w.cols, 0, so.normed, so.up_ff);
         let p = OpParams::new()
             .n(ff)
-            .off(0, so.gate_ff)
-            .off(1, so.up_ff)
-            .off(2, so.h_ff)
+            .at(0, so.gate_ff)
+            .at(1, so.up_ff)
+            .at(2, so.h_ff)
             .f0(cfg.clamp_exp[layer]);
         self.ops(
             "clamped_swiglu",
@@ -2027,9 +2478,9 @@ impl<'a> Batch<'a> {
         self.gemv(w.kind, &w.buf, w.rows, w.cols, 0, so.normed, so.up_ff);
         let p = OpParams::new()
             .n(shared_ff)
-            .off(0, so.gate_ff)
-            .off(1, so.up_ff)
-            .off(2, so.h_ff)
+            .at(0, so.gate_ff)
+            .at(1, so.up_ff)
+            .at(2, so.h_ff)
             .f0(cfg.clamp_shexp[layer]);
         self.ops(
             "clamped_swiglu",
@@ -2054,10 +2505,10 @@ impl<'a> Batch<'a> {
             let p = OpParams::new()
                 .n(cfg.moe.experts)
                 .a(cfg.moe.used.max(1) as u32)
-                .off(0, so.router_logits)
+                .at(0, so.router_logits)
                 .off(1, moe.router_bias)
-                .off(2, so.top_idx)
-                .off(3, so.top_w)
+                .at(2, so.top_idx)
+                .at(3, so.top_w)
                 .f0(cfg.moe.scale);
             self.ops("moe_route", p, [s, aux, s, s, d, d, d, d], (1, 1));
         }
@@ -2106,7 +2557,41 @@ impl<'a> Batch<'a> {
                 self.shared
                     .queue
                     .write_buffer(&self.shared.uniform_arena, base, &self.uniform);
-                {
+                let slow = std::env::var("LOKI_PROF").is_ok() && self.len > 1;
+                if slow {
+                    let enc = std::mem::replace(
+                        &mut self.encoder,
+                        self.shared
+                            .device
+                            .create_command_encoder(&Default::default()),
+                    );
+                    self.shared.queue.submit(Some(enc.finish()));
+                    self.shared.device.poll(wgpu::Maintain::Wait);
+                    for rec in &self.records {
+                        let mut e = self
+                            .shared
+                            .device
+                            .create_command_encoder(&Default::default());
+                        {
+                            let mut pass = e.begin_compute_pass(&Default::default());
+                            pass.set_pipeline(&self.shared.pipes[rec.entry]);
+                            pass.set_bind_group(
+                                0,
+                                rec.bg.as_ref(),
+                                &[(base + rec.offset as u64) as u32],
+                            );
+                            pass.dispatch_workgroups(rec.grid.0, rec.grid.1, rec.grid.2);
+                        }
+                        let t = std::time::Instant::now();
+                        self.shared.queue.submit(Some(e.finish()));
+                        self.shared.device.poll(wgpu::Maintain::Wait);
+                        let mut prof = PROF.lock().unwrap();
+                        let e = prof.entry((rec.entry, rec.grid)).or_insert((0.0, 0));
+                        e.0 += t.elapsed().as_secs_f64();
+                        e.1 += 1;
+                    }
+                }
+                if !slow {
                     let mut pass = self
                         .encoder
                         .begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2124,9 +2609,14 @@ impl<'a> Batch<'a> {
                         })?;
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, rec.bg.as_ref(), &[offset]);
-                        pass.dispatch_workgroups(rec.grid.0, rec.grid.1, 1);
+                        pass.dispatch_workgroups(rec.grid.0, rec.grid.1, rec.grid.2);
                     }
                 }
+            }
+            for copy in self.copies.drain(..) {
+                let ((from, at), (to, to_at)) = (copy.from, copy.to);
+                self.encoder
+                    .copy_buffer_to_buffer(from, at, to, to_at, copy.size);
             }
             let next = self
                 .shared
@@ -2546,6 +3036,8 @@ pub struct Glm5NextGpuShared {
     dummy: wgpu::Buffer,
     aux: wgpu::Buffer,
     tables: wgpu::Buffer,
+    /// Tables of the kernels of `gpu_gemm.rs`.
+    gemm_tables: wgpu::Buffer,
     dense: Vec<DenseW>,
     layers: Vec<LayerW>,
     expert_metas: Vec<Option<ExpertMeta>>,
@@ -2554,6 +3046,9 @@ pub struct Glm5NextGpuShared {
     head: Option<usize>,
     state_words: u64,
     scratch: ScratchOffsets,
+    scratch_fields: Vec<ScratchField>,
+    /// Buffers of [`prefill`], made for the first long prompt.
+    long_chunk: Mutex<Option<prefill::LongChunk>>,
     slot_bytes: usize,
     slot_words: u32,
     cache: Mutex<ExpertCache>,
@@ -2664,7 +3159,7 @@ impl Glm5NextGpuShared {
             ((cfg.moe.used.max(1) + cfg.n_vocab + if full_gpu { 0 } else { cfg.hc_width() }) * 4)
                 as u64;
         let est = estimate_prefix(gguf.as_ref(), &cfg, capacity, gpu_layers, readback_bytes)?;
-        let scratch = build_scratch(&cfg)?;
+        let (scratch, scratch_fields) = build_scratch(&cfg)?;
         let scratch_bytes = scratch.total_words as u64 * 4;
         let state_bytes_per_slot = est.state_words * 4 + est.positions.total();
         let table_bytes = 288u64 * 4;
@@ -3139,6 +3634,11 @@ impl Glm5NextGpuShared {
             "loki-glm5-iq-tables",
             bytemuck::cast_slice(&table_data),
         );
+        let gemm_tables = storage_init(
+            &device,
+            "loki-glm5-gemm-tables",
+            bytemuck::cast_slice(&gpu_gemm::table_words()),
+        );
         let dummy = storage_init(&device, "loki-glm5-dummy", &[0u8; 16]);
         let slot_bytes = est.slot_bytes.max(4);
         let slot_words = u32::try_from(slot_bytes / 4).map_err(|_| {
@@ -3223,6 +3723,19 @@ impl Glm5NextGpuShared {
         for entry in GEMV4_ENTRIES {
             pipes.insert(entry, make_pipe(&device, &layout, &gemv4_module, entry));
         }
+        for w in &dense {
+            let entry = w.kind.gemm_entry();
+            if pipes.contains_key(entry) {
+                continue;
+            }
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(entry),
+                source: wgpu::ShaderSource::Wgsl(
+                    gpu_gemm::dense(w.kind.label(), GEMM_BINDINGS).into(),
+                ),
+            });
+            pipes.insert(entry, make_pipe(&device, &layout, &module, "dense"));
+        }
         for entry in QUANT_ENTRIES {
             pipes.insert(entry, make_pipe(&device, &layout, &quant_module, entry));
         }
@@ -3258,6 +3771,13 @@ impl Glm5NextGpuShared {
         ] {
             pipes.insert(entry, make_pipe(&device, &layout, &gemv_module, entry));
         }
+        let attn_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loki-glm5-attn"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/glm5_attn.wgsl").into()),
+        });
+        for entry in ["attn_scores", "attn_softmax", "attn_values"] {
+            pipes.insert(entry, make_pipe(&device, &layout, &attn_module, entry));
+        }
         for entry in [
             "embed_q8_0",
             "embed_f32",
@@ -3281,6 +3801,7 @@ impl Glm5NextGpuShared {
             "hc_collapse",
             "hc_combine",
             "stream_mean",
+            "add",
             "store_halves",
             "zero_f32",
         ] {
@@ -3367,6 +3888,7 @@ impl Glm5NextGpuShared {
             dummy,
             aux: aux_buf,
             tables,
+            gemm_tables,
             dense,
             layers,
             expert_metas,
@@ -3375,6 +3897,8 @@ impl Glm5NextGpuShared {
             head,
             state_words: est.state_words,
             scratch,
+            scratch_fields,
+            long_chunk: Mutex::new(None),
             slot_bytes,
             slot_words,
             cache: Mutex::new(cache),
@@ -3563,12 +4087,7 @@ fn map_read_u32(
     };
     map_result
         .map_err(|e| EngineError::Inference(format!("glm5-next gpu: readback map failed: {e}")))?;
-    let out: Vec<u32> = {
-        let view = rb.slice(0..bytes).get_mapped_range();
-        view.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
-    };
+    let out = bytemuck::cast_slice(&rb.slice(0..bytes).get_mapped_range()).to_vec();
     rb.unmap();
     Ok(out)
 }
@@ -3823,10 +4342,10 @@ fn combine_experts(
     let p = OpParams::new()
         .n(hidden)
         .a(count as u32)
-        .off(0, so.shared_out)
-        .off(1, so.exp_down)
-        .off(2, so.top_w)
-        .off(3, so.ffn_out);
+        .at(0, so.shared_out)
+        .at(1, so.exp_down)
+        .at(2, so.top_w)
+        .at(3, so.ffn_out);
     batch.ops(
         "moe_combine",
         p,
@@ -4017,6 +4536,9 @@ pub struct Glm5NextGpuRunner {
     logits: Vec<f32>,
     scratch: wgpu::Buffer,
     state: wgpu::Buffer,
+    checkpoints: Checkpoints<()>,
+    /// Position at which the next long prompt leaves a checkpoint.
+    mark: Option<usize>,
     positions: PositionBuffers,
     active_experts: wgpu::Buffer,
     router_rb: wgpu::Buffer,
@@ -4133,6 +4655,8 @@ impl Glm5NextGpuRunner {
             logits: vec![0.0f32; cfg.n_vocab],
             scratch,
             state,
+            checkpoints: Checkpoints::default(),
+            mark: None,
             positions,
             active_experts,
             router_rb,
@@ -4167,6 +4691,7 @@ impl Glm5NextGpuRunner {
     }
 
     fn reset_state_gpu(&mut self) -> Result<(), EngineError> {
+        self.checkpoints.forget_after(0);
         let shared = Arc::clone(&self.shared);
         let op_guard = shared
             .device_op_lock
@@ -4395,6 +4920,13 @@ impl Glm5NextGpuRunner {
                 capacity: self.capacity,
             });
         }
+        if tokens.len() >= prefill::MIN_TOKENS && self.long_chunk_tokens().is_some() {
+            let result = self.prefill_long(tokens, need_last_logits);
+            if result.is_err() {
+                self.reset();
+            }
+            return result;
+        }
         for (i, &token) in tokens.iter().enumerate() {
             let want = need_last_logits && i + 1 == tokens.len();
             if let Err(error) = self.forward_inner(token, start_pos + i, want, false) {
@@ -4432,17 +4964,50 @@ impl Glm5NextGpuRunner {
                 ))
             })?
             .to_vec();
-        let mut images = std::mem::take(&mut self.images);
+        let mut images = self.images.clone();
         images.truncate(pos);
-        self.reset();
+        let start = self.wind_back(pos)?;
         self.images = images;
-        for (i, &token) in prefix.iter().enumerate() {
+        for (i, &token) in prefix.iter().enumerate().skip(start) {
             if let Err(error) = self.forward_inner(token, i, false, false) {
                 self.reset();
                 return Err(error);
             }
         }
         Ok(())
+    }
+
+    /// Keep a copy of the state at this position, so that [`Self::wind_back`] can
+    /// return to it.
+    pub fn checkpoint(&mut self) {
+        let shared = Arc::clone(&self.shared);
+        let _ops = shared
+            .device_op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.checkpoints
+            .save(&shared.device, &shared.queue, self.pos, &[&self.state], ());
+    }
+
+    /// Go back to `pos` or, if its state is gone, to the last checkpoint before
+    /// it, or to the start. Returns the position reached.
+    pub fn wind_back(&mut self, pos: usize) -> Result<usize, EngineError> {
+        if pos >= self.pos {
+            return Ok(self.pos);
+        }
+        let shared = &self.shared;
+        let restored = self
+            .checkpoints
+            .restore(&shared.device, &shared.queue, pos, &[&self.state]);
+        let Some((reached, ())) = restored else {
+            self.reset_state_gpu()?;
+            self.images = PromptImages::default();
+            return Ok(0);
+        };
+        self.pos = reached;
+        self.tokens.truncate(reached);
+        self.images.truncate(pos);
+        Ok(reached)
     }
 
     fn forward_inner(
@@ -4501,8 +5066,6 @@ impl Glm5NextGpuRunner {
         let scratch = &self.scratch;
         let state = &self.state;
         let active = &self.active_experts;
-        let aux = &shared.aux;
-        let d = &shared.dummy;
         if let Some(host) = &shared.host {
             host.begin_pass();
         }
@@ -4512,65 +5075,11 @@ impl Glm5NextGpuRunner {
         if self.fail_next_gpu_op.replace(false) {
             batch.copy_before(scratch, 0, scratch, 0, scratch.size().saturating_add(4));
         }
-        if let Some(row) = self.images.row(pos) {
-            // Nothing of this token is recorded yet, so the write comes first.
-            let stack = row.repeat(HC_COUNT);
-            let at = so.stack as u64 * 4;
-            shared
-                .queue
-                .write_buffer(scratch, at, bytemuck::cast_slice(&stack));
-        } else {
-            let emb = &shared.dense[shared.embed];
-            let embed_entry = if emb.kind == DenseKind::Q8_0 {
-                "embed_q8_0"
-            } else {
-                "embed_f32"
-            };
-            let p = OpParams::new()
-                .n(hidden)
-                .a(token)
-                .groups(HC_COUNT)
-                .off(0, 0)
-                .off(1, so.stack);
-            batch.ops(
-                embed_entry,
-                p,
-                [&emb.buf, scratch, d, d, d, d, d, d],
-                (grid_ceil(hidden, 256), 1),
-            );
-        }
+        batch.embed(self.images.row(pos), token, so);
         let mut out_stack: Option<Vec<f32>> = None;
         for layer in 0..shared.gpu_layers {
-            let lw = &shared.layers[layer];
-            batch.hc_read(
-                so,
-                lw.hc.attn_fn,
-                lw.hc.attn_base,
-                lw.hc.attn_scale,
-                lw.attn_norm_off,
-                so.normed,
-            );
-            match &lw.mixer {
-                MixerW::Kda(kda) => batch.kda_mixer(layer, kda, state, so),
-                MixerW::Mla(mla) => batch.mla_mixer(layer, mla, state, &self.positions, pos, so)?,
-            }
-            batch.hc_combine(so, so.attn_out);
-            batch.hc_read(
-                so,
-                lw.hc.ffn_fn,
-                lw.hc.ffn_base,
-                lw.hc.ffn_scale,
-                lw.ffn_norm_off,
-                so.normed,
-            );
-            if let Some(mlp) = &lw.dense_mlp {
-                batch.dense_mlp(layer, mlp, so);
-                batch.hc_combine(so, so.ffn_out);
-            } else {
-                let moe = lw.moe.as_ref().ok_or_else(|| {
-                    EngineError::Inference(format!("missing MoE weights for layer {layer}"))
-                })?;
-                batch.moe_shared_and_router(layer, moe, so);
+            batch.layer(layer, state, &self.positions, pos, so)?;
+            if let Some(moe) = &shared.layers[layer].moe {
                 batch.submit()?;
                 if self.fail_next_readback.replace(false) {
                     return Err(EngineError::Inference(
@@ -4660,32 +5169,7 @@ impl Glm5NextGpuRunner {
                     "glm5-next gpu: hybrid prefix cannot produce logits".into(),
                 ));
             }
-            let p = OpParams::new()
-                .n(hidden)
-                .off(0, so.stack)
-                .off(1, so.hc_collapsed);
-            batch.ops(
-                "stream_mean",
-                p,
-                [scratch, scratch, d, d, d, d, d, d],
-                (grid_ceil(hidden, 256), 1),
-            );
-            let out_norm = shared.output_norm_off.ok_or_else(|| {
-                EngineError::Inference("missing output_norm weights on the full GPU runner".into())
-            })?;
-            let p = OpParams::new()
-                .n(hidden)
-                .groups(1)
-                .off(0, so.hc_collapsed)
-                .off(1, out_norm)
-                .off(2, so.normed)
-                .f0(cfg.rms_eps);
-            batch.ops("rmsnorm", p, [scratch, aux, scratch, d, d, d, d, d], (1, 1));
-            let head_idx = shared.head.ok_or_else(|| {
-                EngineError::Inference("missing output head on GPU runner".into())
-            })?;
-            let hw = &shared.dense[head_idx];
-            batch.gemv(hw.kind, &hw.buf, hw.rows, hw.cols, 0, so.normed, so.logits);
+            batch.output(so)?;
             batch.submit()?;
             if self.fail_next_readback.replace(false) {
                 return Err(EngineError::Inference(
@@ -5433,6 +5917,107 @@ mod tests {
                 got[i],
                 cpu_dense[i]
             );
+        }
+    }
+
+    /// Several tokens at once, before and after the point from which on they only
+    /// attend to selected groups.
+    #[test]
+    fn gpu_attention_by_products_matches_cpu() {
+        let Some(t) = TestGpu::new("gpu_attention_by_products_matches_cpu") else {
+            return;
+        };
+        const HEADS: usize = 32;
+        const KV: usize = 128;
+        const TOKENS: usize = 5;
+        const GROUP: usize = 4;
+        const BUDGET: usize = 20;
+        const STRIDE: usize = 128;
+        const ROWS: usize = 400;
+        let mut state = 31u64;
+        let halves: Vec<half::f16> = (0..ROWS * KV)
+            .map(|_| half::f16::from_f32(lcg(&mut state)))
+            .collect();
+        let latents: Vec<f32> = halves.iter().map(|v| v.to_f32()).collect();
+        let words: Vec<u32> = halves
+            .chunks_exact(2)
+            .map(|pair| pair[0].to_bits() as u32 | (pair[1].to_bits() as u32) << 16)
+            .collect();
+        let cache = storage_rw(&t.device, "products-cache", words.len() as u64 * 4);
+        write_words(&cache, &t.queue, &words);
+        let module = t.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/glm5_attn.wgsl").into()),
+        });
+        // Per token: queries, positions, results, probabilities.
+        let list = BUDGET * GROUP + GROUP;
+        let fields = [HEADS * KV, list, HEADS * KV, HEADS * STRIDE];
+        let at = [0, 1, 2, 3].map(|i| fields[..i].iter().sum::<usize>());
+        let step = fields.iter().sum::<usize>();
+        let scale = 0.7f32;
+        for pos in [0, 61, 77, 200] {
+            let mut scratch: Vec<u32> = (0..TOKENS * step)
+                .map(|_| lcg(&mut state).to_bits())
+                .collect();
+            let mut want = Vec::new();
+            let mut most = 0;
+            for token in 0..TOKENS {
+                let end = pos + token + 1;
+                let mut attended: Vec<usize> = (0..end).collect();
+                if end / GROUP > BUDGET {
+                    // Every other group, and the unfinished one.
+                    attended = (0..BUDGET)
+                        .flat_map(|g| (0..GROUP).map(move |i| g * 2 * GROUP + i))
+                        .chain(end / GROUP * GROUP..end)
+                        .collect();
+                }
+                let base = token * step;
+                for (slot, &position) in scratch[base + at[1]..].iter_mut().zip(&attended) {
+                    *slot = position as u32;
+                }
+                let queries: Vec<f32> = scratch[base..base + HEADS * KV]
+                    .iter()
+                    .map(|&v| f32::from_bits(v))
+                    .collect();
+                let mut out = vec![0.0f32; HEADS * KV];
+                ops::mla_attention(&queries, &latents, &attended, HEADS, KV, scale, &mut out);
+                want.push(out);
+                most = most.max(attended.len());
+            }
+            let b0 = storage_rw(&t.device, "products-scratch", scratch.len() as u64 * 4);
+            write_words(&b0, &t.queue, &scratch);
+            let mut p = OpParams::new()
+                .n(most)
+                .k(KV)
+                .groups(BUDGET)
+                .a(HEADS as u32)
+                .b(STRIDE as u32)
+                .positions(pos, GROUP)
+                .tokens(0, TOKENS as u32)
+                .f0(scale);
+            for (idx, at) in at.into_iter().enumerate() {
+                p = p.off(idx, at as u32).step(idx, step);
+            }
+            let d = &t.dummy;
+            let queries = (TOKENS * HEADS) as u32;
+            for (entry, grid) in [
+                ("attn_scores", (queries / 16, most.div_ceil(64) as u32)),
+                ("attn_softmax", (queries, 1)),
+                ("attn_values", (queries / 16, (KV / 64) as u32)),
+            ] {
+                let buffers = [&b0, &cache, &b0, d, d, d, d, d];
+                t.run(&module, entry, &p.0, buffers, grid);
+            }
+            for (token, want) in want.iter().enumerate() {
+                let got = t.read_f32(&b0, (token * step + at[2]) as u32, HEADS * KV);
+                for (i, (got, want)) in got.iter().zip(want).enumerate() {
+                    assert!(
+                        (got - want).abs() < 2e-5,
+                        "position {}, value {i}: {got} instead of {want}",
+                        pos + token
+                    );
+                }
+            }
         }
     }
 

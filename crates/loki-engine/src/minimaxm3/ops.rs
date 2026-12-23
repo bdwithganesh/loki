@@ -9,7 +9,8 @@ use half::f16;
 use loki_gguf::quant::{simd_backend, SimdBackend};
 
 use crate::forward::SendPtr;
-use crate::minimaxm3::config::{MinimaxM3Config, MOE_NORM_MIN_SUM, SWIGLU_ALPHA, SWIGLU_LIMIT};
+pub(crate) use crate::minimaxm3::config::SWIGLU_LIMIT;
+use crate::minimaxm3::config::{MinimaxM3Config, MOE_NORM_MIN_SUM, SWIGLU_ALPHA};
 use crate::minimaxm3::state::MsaLayerState;
 use crate::par::parallel_for;
 use crate::EngineError;

@@ -46,6 +46,20 @@ impl<'a> Resize<'a> {
         bytes: u64,
         placement: Placement,
     ) -> Result<wgpu::Buffer, EngineError> {
+        let usage = match placement {
+            Placement::Vram => wgpu::BufferUsages::empty(),
+            Placement::Host => wgpu::BufferUsages::MAP_WRITE,
+        };
+        self.allocate_for(label, bytes, usage)
+    }
+
+    /// [`Self::allocate`] for more than storage and copies.
+    pub(crate) fn allocate_for(
+        &self,
+        label: &str,
+        bytes: u64,
+        more: wgpu::BufferUsages,
+    ) -> Result<wgpu::Buffer, EngineError> {
         use wgpu::BufferUsages as Usage;
         let bytes = bytes.max(16).next_multiple_of(16);
         let limits = self.device.limits();
@@ -59,8 +73,8 @@ impl<'a> Resize<'a> {
                 gib(largest)
             )));
         }
-        let mut usage = Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST;
-        if placement == Placement::Host {
+        let usage = Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST | more;
+        if usage.contains(Usage::MAP_WRITE) {
             if !self
                 .device
                 .features()
@@ -71,7 +85,6 @@ impl<'a> Resize<'a> {
                 ));
             }
             require_host_memory(bytes)?;
-            usage |= Usage::MAP_WRITE;
         }
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);

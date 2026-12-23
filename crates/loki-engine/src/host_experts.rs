@@ -18,6 +18,7 @@
 //! expert output is written to its own row and combined in routing order.
 
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use loki_gguf::quant::{dot_row, tensor_byte_len};
+use loki_gguf::quant_batch::{dot_rows, min_vectors, BatchScratch, VectorBatch, BATCH_ROWS};
 use loki_gguf::{GgmlType, GgufFile, TensorInfo};
 
 use crate::forward::{silu, SendPtr};
@@ -33,7 +35,7 @@ use crate::memory::{
     default_host_expert_cache_mib_for, effective_low_memory, HostMemory,
     LOW_MEMORY_HOST_CACHE_CAP_MIB,
 };
-use crate::par::parallel_for;
+use crate::par::{parallel_chunks, parallel_for};
 use crate::planner::MIB;
 use crate::EngineError;
 
@@ -208,6 +210,21 @@ struct Projection {
 }
 
 impl Projection {
+    /// Row `row` of an expert whose bytes are `bytes`.
+    #[inline]
+    fn row<'a>(&self, bytes: &'a [u8], row: usize) -> &'a [u8] {
+        &bytes[row * self.row_bytes..(row + 1) * self.row_bytes]
+    }
+
+    /// The rows from `row` on, which are empty after the last one.
+    #[inline]
+    fn rows<'a>(&self, bytes: &'a [u8], row: usize) -> [&'a [u8]; BATCH_ROWS] {
+        std::array::from_fn(|r| match row + r < self.rows {
+            true => self.row(bytes, row + r),
+            false => &[],
+        })
+    }
+
     /// Aligned byte window of `expert`: `(window start, window length, offset
     /// of the first tensor byte within the window)`.
     fn window(&self, base: u64, expert: usize) -> (u64, usize, usize) {
@@ -218,6 +235,15 @@ impl Projection {
     }
 }
 
+/// Weights of one projection of an expert.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpertShape {
+    pub ty: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
+    pub row_bytes: usize,
+}
+
 struct Layer {
     parts: [Projection; 3],
     activation: ExpertActivation,
@@ -225,6 +251,19 @@ struct Layer {
     regions: [usize; 3],
     /// Storage of one expert of this layer.
     slot_bytes: usize,
+}
+
+impl Layer {
+    fn shape(&self) -> ([ExpertShape; 3], ExpertActivation) {
+        let shape = |part: &Projection| ExpertShape {
+            ty: part.ty,
+            rows: part.rows,
+            cols: part.cols,
+            row_bytes: part.row_bytes,
+        };
+        let [gate, up, down] = &self.parts;
+        ([shape(gate), shape(up), shape(down)], self.activation)
+    }
 }
 
 /// Page-aligned storage of one expert. Contents are written by exactly one
@@ -276,6 +315,8 @@ struct Slot {
     /// Forward pass for which the expert was predicted. Such a slot is only
     /// displaced during that pass when nothing else is left.
     predicted_in: f32,
+    /// Forward pass in which the expert was last evaluated.
+    used_in: f32,
     buf: Option<SlotBuf>,
 }
 
@@ -305,6 +346,9 @@ struct Directory {
     /// current heat without being aged one by one.
     heat: Vec<f32>,
     clock: f32,
+    /// The pass needs nearly all experts, each once. See
+    /// [`HostExperts::begin_scan`].
+    scan: bool,
     /// Unfinished loads per [`LoadClass`].
     in_flight: [usize; LOAD_CLASSES],
     stats: HostExpertStats,
@@ -327,6 +371,7 @@ impl Directory {
                         error: None,
                         pins: 0,
                         predicted_in: f32::NEG_INFINITY,
+                        used_in: f32::NEG_INFINITY,
                         buf: None,
                     });
                     self.slots.len() - 1
@@ -335,7 +380,7 @@ impl Directory {
                 self.bytes += need as u64;
                 return Some(index);
             }
-            let mut best: Option<((bool, f32), usize)> = None;
+            let mut best: Option<((Need, f32), usize)> = None;
             let mut same_size = None;
             for (index, slot) in self.slots.iter().enumerate() {
                 let heat = match slot.state {
@@ -343,10 +388,17 @@ impl Directory {
                     SlotState::Failed(_) => f32::NEG_INFINITY,
                     SlotState::Loading(_) | SlotState::Empty => continue,
                 };
-                let rank = (slot.predicted_in == self.clock, heat);
                 if slot.pins > 0 {
                     continue;
                 }
+                let when = if self.scan && slot.used_in == self.clock {
+                    Need::NextPass
+                } else if slot.predicted_in == self.clock {
+                    Need::Soon
+                } else {
+                    Need::Unknown
+                };
+                let rank = (when, heat);
                 if best.is_none_or(|(lowest, _)| rank < lowest) {
                     best = Some((rank, index));
                 }
@@ -358,8 +410,8 @@ impl Directory {
             }
             let (coldest, index) = best?;
             let index = match same_size {
-                Some(((predicted, heat), index))
-                    if predicted == coldest.0 && heat <= coldest.1 + REUSE_HEAT_SLACK =>
+                Some(((when, heat), index))
+                    if when == coldest.0 && heat <= coldest.1 + REUSE_HEAT_SLACK =>
                 {
                     index
                 }
@@ -383,7 +435,17 @@ impl Directory {
 
     fn unpin(&mut self, slot: usize) {
         self.slots[slot].pins -= 1;
+        self.slots[slot].used_in = self.clock;
     }
+}
+
+/// When an expert is likely to be needed again: the first ones make room first.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+enum Need {
+    /// Not in this pass.
+    NextPass,
+    Unknown,
+    Soon,
 }
 
 /// Why an expert is loaded, in the order in which readers serve the requests.
@@ -473,6 +535,8 @@ pub(crate) struct RoutedExpert {
     pub weight: f32,
 }
 
+/// Most tokens of [`HostExperts::prompt_chunk_tokens`].
+pub(crate) const MAX_PROMPT_CHUNK: usize = 2048;
 /// Bytes uploaded per forward pass while the VRAM cache still has free slots.
 const FILL_BYTES_PER_PASS: u64 = 512 * MIB;
 /// Bytes exchanged per forward pass once the VRAM cache is full.
@@ -496,6 +560,18 @@ pub(crate) trait VramExperts {
 pub(crate) struct EvalScratch {
     act: Vec<f32>,
     down: Vec<f32>,
+    /// `x` and `act` rounded for the experts that serve several tokens.
+    inputs: VectorBatch,
+    acts: VectorBatch,
+}
+
+impl EvalScratch {
+    /// Return the memory that only long prompts need.
+    pub(crate) fn shrink(&mut self) {
+        if self.act.len() + self.down.len() > 16 << 20 {
+            *self = Self::default();
+        }
+    }
 }
 
 pub(crate) struct HostExperts {
@@ -603,6 +679,7 @@ impl HostExperts {
                 bytes: 0,
                 budget,
                 heat: vec![f32::NEG_INFINITY; keys],
+                scan: false,
                 clock: 0.0,
                 in_flight: [0; LOAD_CLASSES],
                 stats: HostExpertStats {
@@ -648,6 +725,19 @@ impl HostExperts {
         self.shared.lock_dir().budget
     }
 
+    /// Gate, up and down projections of the experts of `layer`.
+    pub(crate) fn shape(
+        &self,
+        layer: usize,
+    ) -> Result<([ExpertShape; 3], ExpertActivation), EngineError> {
+        Ok(self.shared.layer(layer)?.shape())
+    }
+
+    /// [`Self::shape`] of every layer that has experts.
+    pub(crate) fn shapes(&self) -> impl Iterator<Item = ([ExpertShape; 3], ExpertActivation)> + '_ {
+        self.shared.layers.iter().flatten().map(Layer::shape)
+    }
+
     pub(crate) fn stats(&self) -> HostExpertStats {
         let dir = self.shared.lock_dir();
         let resident = dir
@@ -664,7 +754,19 @@ impl HostExperts {
 
     /// Advance the forward-pass clock that ages expert heat.
     pub(crate) fn begin_pass(&self) {
-        self.shared.lock_dir().clock += 1.0;
+        let mut dir = self.shared.lock_dir();
+        dir.clock += 1.0;
+        dir.scan = false;
+    }
+
+    /// [`Self::begin_pass`] for a pass over many tokens. It needs nearly every
+    /// expert, but each one only once, so the first ones to go are those that it is
+    /// done with. Giving up the coldest of all instead would hit the experts of the
+    /// next layers, and with too little memory for the model every expert would be
+    /// read from the file in every pass.
+    pub(crate) fn begin_scan(&self) {
+        self.begin_pass();
+        self.shared.lock_dir().scan = true;
     }
 
     /// Record that `experts` of `layer` were routed to.
@@ -685,13 +787,51 @@ impl HostExperts {
     /// layers before it are still being computed. Predictions only affect
     /// timing: a wrong one costs a read, a missing one is loaded on demand.
     pub(crate) fn prefetch(&self, layer: usize, experts: &[u32]) {
+        self.prefetch_up_to(layer, experts, PREFETCH_IN_FLIGHT);
+    }
+
+    /// [`Self::prefetch`] the `count` experts of `layer` and of the layers after it
+    /// that were needed most so far. A prompt needs most experts of every layer, so
+    /// nearly all of these predictions come true.
+    pub(crate) fn prefetch_scan(&self, layer: usize, count: usize) {
+        // Without room for several layers they would displace each other.
+        let ahead = (self.shared.capacity / self.shared.n_expert.max(1) / 4).min(2);
+        for ahead in 0..=ahead {
+            self.prefetch_hottest(layer + ahead, count, count * (ahead + 1));
+        }
+    }
+
+    fn prefetch_hottest(&self, layer: usize, count: usize, in_flight: usize) {
+        if self.shared.layer(layer).is_err() {
+            return;
+        }
+        let first = (layer * self.shared.n_expert) as u32;
+        let mut experts: Vec<u32> = (0..self.shared.n_expert as u32).collect();
+        let keys: Vec<u32> = experts.iter().map(|expert| first + expert).collect();
+        let heats = self.heats(&keys);
+        experts.sort_by(|&a, &b| heats[b as usize].total_cmp(&heats[a as usize]));
+        experts.truncate(count);
+        self.prefetch_up_to(layer, &experts, in_flight);
+    }
+
+    /// Tokens of a prompt to evaluate together: the more, the fewer passes over
+    /// the weights. The buffers for 2048 tokens take about half a GiB.
+    pub(crate) fn prompt_chunk_tokens(&self) -> usize {
+        if self.budget_bytes() >= 24 * 1024 * MIB {
+            MAX_PROMPT_CHUNK
+        } else {
+            MAX_PROMPT_CHUNK / 4
+        }
+    }
+
+    fn prefetch_up_to(&self, layer: usize, experts: &[u32], in_flight: usize) {
         if self.shared.layer(layer).is_err() {
             return;
         }
         let mut dir = self.shared.lock_dir();
         for &expert in experts {
             if expert as usize >= self.shared.n_expert
-                || dir.in_flight[LoadClass::Prefetch as usize] >= PREFETCH_IN_FLIGHT
+                || dir.in_flight[LoadClass::Prefetch as usize] >= in_flight
             {
                 return;
             }
@@ -762,10 +902,12 @@ impl HostExperts {
                     if !ready.is_empty() {
                         break;
                     }
+                    let t = std::time::Instant::now();
                     dir = shared
                         .changed
                         .wait(dir)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    tic(1, t);
                 }
                 for &(index, slot) in &ready {
                     let buf = dir.slots[slot]
@@ -779,7 +921,9 @@ impl HostExperts {
                     }));
                 }
             }
+            let t = std::time::Instant::now();
             visit(&views)?;
+            tic(2, t);
             drop(views);
             let mut dir = shared.lock_dir();
             pinned.slots.retain(|entry| {
@@ -880,6 +1024,7 @@ impl HostExperts {
         Ok(())
     }
 
+    /// TEMP
     /// `out[t] = sum over routes of t: weight * expert(x[t])`.
     ///
     /// `x` and `out` are `[tokens, n_embd]`; routes are combined in slice
@@ -920,16 +1065,55 @@ impl HostExperts {
         }
         starts.push(order.len());
 
+        // Experts that serve several tokens decode their rows once for all.
+        let min_tokens = if n_embd % 256 == 0 && n_ff % 256 == 0 {
+            let [gate, up, down] = [gate.ty, up.ty, down.ty].map(min_vectors);
+            gate.zip(up).zip(down).map(|((g, u), d)| g.max(u).max(d))
+        } else {
+            None
+        };
+        let members = |group: usize| &order[starts[group]..starts[group + 1]];
+        let shares = |group: usize| min_tokens.is_some_and(|min| members(group).len() >= min);
+        let any_shared = (0..experts.len()).any(shares);
+
         grow(&mut scratch.act, routes.len() * n_ff);
         grow(&mut scratch.down, routes.len() * n_embd);
+        let token_of: Vec<usize> = order.iter().map(|&r| routes[r].token as usize).collect();
+        if any_shared {
+            scratch.inputs.resize(tokens, n_embd);
+            scratch.acts.resize(routes.len(), n_ff);
+            let inputs = &scratch.inputs;
+            parallel_for(tokens, |token| {
+                // SAFETY: every task writes its own vector.
+                unsafe { inputs.set(token, &x[token * n_embd..(token + 1) * n_embd]) }
+            });
+        }
+        let (inputs, acts) = (&scratch.inputs, &scratch.acts);
         let act_ptr = SendPtr(scratch.act.as_mut_ptr());
         let down_ptr = SendPtr(scratch.down.as_mut_ptr());
         let activation = info.activation;
-        let members = |group: usize| &order[starts[group]..starts[group + 1]];
         let token_x = |route: usize| {
             let token = routes[route].token as usize;
             &x[token * n_embd..(token + 1) * n_embd]
         };
+        // SAFETY of the calls: nobody writes the activations of `route` meanwhile.
+        let act_of = |route: usize| unsafe {
+            std::slice::from_raw_parts(act_ptr.get().add(route * n_ff), n_ff)
+        };
+        if std::env::var("HIST").is_ok() {
+            let mut sizes: Vec<usize> = (0..experts.len())
+                .map(|g| starts[g + 1] - starts[g])
+                .collect();
+            sizes.sort_unstable();
+            eprintln!(
+                "layer {layer}: {} experts, sizes {:?}",
+                sizes.len(),
+                sizes
+                    .iter()
+                    .step_by((sizes.len() / 16).max(1))
+                    .collect::<Vec<_>>()
+            );
+        }
         self.for_each_ready(layer, &experts, |ready| {
             let failed: Mutex<Option<EngineError>> = Mutex::new(None);
             let record = |error: EngineError| {
@@ -938,40 +1122,124 @@ impl HostExperts {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get_or_insert(error);
             };
-            parallel_for(ready.len() * n_ff, |task| {
-                let (group, view) = &ready[task / n_ff];
-                let row = task % n_ff;
-                let gate_row = &view.gate[row * gate.row_bytes..(row + 1) * gate.row_bytes];
-                let up_row = &view.up[row * up.row_bytes..(row + 1) * up.row_bytes];
-                for &route in members(*group) {
-                    let x = token_x(route);
-                    match (dot_row(gate.ty, gate_row, x), dot_row(up.ty, up_row, x)) {
-                        // SAFETY: `(route, row)` belongs to exactly one task
-                        // and `act` holds `routes * n_ff` values.
-                        (Ok(g), Ok(u)) => unsafe {
-                            act_ptr.write(route * n_ff + row, activation.apply(g, u))
-                        },
-                        (Err(e), _) | (_, Err(e)) => record(e.into()),
+            let t = std::time::Instant::now();
+            let routed = |index: usize| members(ready[index].0).len();
+            let pieces = split_rows(ready.len(), n_ff, 2 * n_embd, routed);
+            parallel_chunks(pieces.len(), 1, |piece| {
+                let (index, rows) = pieces[piece].clone();
+                let (group, view) = &ready[index];
+                let routes_here = members(*group);
+                for first in rows.step_by(BATCH_ROWS) {
+                    if shares(*group) {
+                        let tokens_here = &token_of[starts[*group]..starts[*group + 1]];
+                        let result = with_batch_scratch(|scratch, gates| {
+                            gates.clear();
+                            gates.resize(routes_here.len(), [0.0; BATCH_ROWS]);
+                            let next = first + BATCH_ROWS;
+                            let [rows, ahead] = [first, next].map(|row| gate.rows(view.gate, row));
+                            dot_rows(
+                                gate.ty,
+                                rows,
+                                ahead,
+                                inputs,
+                                tokens_here,
+                                scratch,
+                                |at, g| {
+                                    gates[at] = g;
+                                },
+                            )?;
+                            let [rows, ahead] = [first, next].map(|row| up.rows(view.up, row));
+                            dot_rows(up.ty, rows, ahead, inputs, tokens_here, scratch, |at, u| {
+                                for r in 0..BATCH_ROWS {
+                                    let value = activation.apply(gates[at][r], u[r]);
+                                    // SAFETY: `(route, row)` belongs to exactly one
+                                    // task and `act` holds `routes * n_ff` values.
+                                    unsafe {
+                                        act_ptr.write(routes_here[at] * n_ff + first + r, value)
+                                    }
+                                }
+                            })
+                        });
+                        if let Err(error) = result {
+                            record(error.into());
+                        }
+                        continue;
+                    }
+                    for row in first..n_ff.min(first + BATCH_ROWS) {
+                        let (gate_row, up_row) = (gate.row(view.gate, row), up.row(view.up, row));
+                        for &route in routes_here {
+                            let x = token_x(route);
+                            match (dot_row(gate.ty, gate_row, x), dot_row(up.ty, up_row, x)) {
+                                // SAFETY: as above.
+                                (Ok(g), Ok(u)) => unsafe {
+                                    act_ptr.write(route * n_ff + row, activation.apply(g, u))
+                                },
+                                (Err(e), _) | (_, Err(e)) => record(e.into()),
+                            }
+                        }
                     }
                 }
             });
-            parallel_for(ready.len() * n_embd, |task| {
-                let (group, view) = &ready[task / n_embd];
-                let row = task % n_embd;
-                let down_row = &view.down[row * down.row_bytes..(row + 1) * down.row_bytes];
-                for &route in members(*group) {
-                    // SAFETY: the previous phase finished writing this route's
-                    // activations, and no task writes them during this one.
-                    let act = unsafe {
-                        std::slice::from_raw_parts(act_ptr.get().add(route * n_ff), n_ff)
-                    };
-                    match dot_row(down.ty, down_row, act) {
-                        // SAFETY: as above, with `routes * n_embd` values.
-                        Ok(value) => unsafe { down_ptr.write(route * n_embd + row, value) },
-                        Err(e) => record(e.into()),
+            tic(6, t);
+            let t = std::time::Instant::now();
+            let shared_routes: Vec<usize> = ready
+                .iter()
+                .filter(|(group, _)| shares(*group))
+                .flat_map(|(group, _)| members(*group).iter().copied())
+                .collect();
+            parallel_for(shared_routes.len(), |task| {
+                let route = shared_routes[task];
+                // SAFETY: every task writes its own vector.
+                unsafe { acts.set(route, act_of(route)) }
+            });
+            tic(0, t);
+            let t = std::time::Instant::now();
+            let pieces = split_rows(ready.len(), n_embd, n_ff, routed);
+            parallel_chunks(pieces.len(), 1, |piece| {
+                let (index, rows) = pieces[piece].clone();
+                let (group, view) = &ready[index];
+                let routes_here = members(*group);
+                for first in rows.step_by(BATCH_ROWS) {
+                    if shares(*group) {
+                        let result = with_batch_scratch(|scratch, _| {
+                            let next = first + BATCH_ROWS;
+                            let [rows, ahead] = [first, next].map(|row| down.rows(view.down, row));
+                            dot_rows(
+                                down.ty,
+                                rows,
+                                ahead,
+                                acts,
+                                routes_here,
+                                scratch,
+                                |at, values| {
+                                    for (r, value) in values.into_iter().enumerate() {
+                                        // SAFETY: as above, with `routes * n_embd` values.
+                                        unsafe {
+                                            down_ptr
+                                                .write(routes_here[at] * n_embd + first + r, value)
+                                        }
+                                    }
+                                },
+                            )
+                        });
+                        if let Err(error) = result {
+                            record(error.into());
+                        }
+                        continue;
+                    }
+                    for row in first..n_embd.min(first + BATCH_ROWS) {
+                        let down_row = down.row(view.down, row);
+                        for &route in routes_here {
+                            match dot_row(down.ty, down_row, act_of(route)) {
+                                // SAFETY: as above.
+                                Ok(value) => unsafe { down_ptr.write(route * n_embd + row, value) },
+                                Err(e) => record(e.into()),
+                            }
+                        }
                     }
                 }
             });
+            tic(7, t);
             match failed
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -980,16 +1248,81 @@ impl HostExperts {
                 None => Ok(()),
             }
         })?;
-        for (index, route) in routes.iter().enumerate() {
-            let token = route.token as usize;
-            let src = &scratch.down[index * n_embd..(index + 1) * n_embd];
-            let dst = &mut out[token * n_embd..(token + 1) * n_embd];
-            for (sum, &value) in dst.iter_mut().zip(src) {
-                *sum += route.weight * value;
-            }
+        // Routes come in token order: sum up the experts of every token.
+        let mut by_token: Vec<usize> = (0..routes.len()).collect();
+        by_token.sort_by_key(|&index| (routes[index].token, index));
+        let mut ends = vec![0usize; tokens + 1];
+        for route in routes {
+            ends[route.token as usize + 1] += 1;
         }
+        for token in 0..tokens {
+            ends[token + 1] += ends[token];
+        }
+        let outputs = &scratch.down;
+        let out_ptr = SendPtr(out.as_mut_ptr());
+        parallel_for(tokens, |token| {
+            // SAFETY: every task has its own token.
+            let sum = unsafe {
+                std::slice::from_raw_parts_mut(out_ptr.get().add(token * n_embd), n_embd)
+            };
+            for &index in &by_token[ends[token]..ends[token + 1]] {
+                let weight = routes[index].weight;
+                let value = &outputs[index * n_embd..(index + 1) * n_embd];
+                for (sum, &value) in sum.iter_mut().zip(value) {
+                    *sum += weight * value;
+                }
+            }
+        });
         Ok(())
     }
+}
+
+/// Divide the rows of `experts` experts into pieces that take about as long,
+/// each `(expert, rows)`. An expert may serve a single token or most of them.
+fn split_rows(
+    experts: usize,
+    rows: usize,
+    cols: usize,
+    tokens: impl Fn(usize) -> usize,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    /// Products of a piece in a large batch: about a millisecond.
+    const PIECE: usize = 64 << 20;
+    /// Pieces of a small batch, for up to 16 cores.
+    const PIECES: usize = 256;
+    let total: usize = (0..experts).map(&tokens).sum::<usize>() * rows * cols;
+    let piece = PIECE.min(total / PIECES);
+    let mut pieces = Vec::new();
+    for expert in 0..experts {
+        let step = piece / (cols * tokens(expert).max(1));
+        let step = step.next_multiple_of(BATCH_ROWS).max(BATCH_ROWS);
+        let starts = (0..rows).step_by(step);
+        pieces.extend(starts.map(|first| (expert, first..rows.min(first + step))));
+    }
+    pieces
+}
+
+/// Buffers of this thread for [`dot_rows`], and one value per vector and row.
+fn with_batch_scratch<R>(
+    run: impl FnOnce(&mut BatchScratch, &mut Vec<[f32; BATCH_ROWS]>) -> R,
+) -> R {
+    thread_local! {
+        static SCRATCH: RefCell<(BatchScratch, Vec<[f32; BATCH_ROWS]>)> = RefCell::default();
+    }
+    SCRATCH.with_borrow_mut(|(scratch, values)| run(scratch, values))
+}
+
+pub(crate) static TICS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub(crate) fn tic(i: usize, t: std::time::Instant) {
+    TICS[i].fetch_add(
+        t.elapsed().as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+pub(crate) fn tics() -> Vec<u64> {
+    TICS.iter()
+        .map(|t| t.swap(0, std::sync::atomic::Ordering::Relaxed) / 1000)
+        .collect()
 }
 
 impl Drop for HostExperts {
@@ -1182,6 +1515,7 @@ impl Shared {
         entry.state = SlotState::Loading(jobs.len());
         entry.error = None;
         entry.predicted_in = f32::NEG_INFINITY;
+        entry.used_in = f32::NEG_INFINITY;
         match class {
             LoadClass::Demand => {
                 entry.pins += 1;
@@ -1608,6 +1942,81 @@ mod tests {
             for warm in [false, true] {
                 check(Arc::clone(&mapped), &layers, slots, warm);
                 check(Arc::clone(&owned), &layers, slots, warm);
+            }
+        }
+    }
+
+    /// With enough tokens per expert the rows are decoded once for all of them.
+    #[test]
+    fn shared_experts_give_the_same_result() {
+        const EMBD: usize = 512;
+        const FF: usize = 256;
+        const TOKENS: usize = 40;
+        let mut builder = GgufBuilder::new();
+        builder.add_metadata("general.architecture", loki_gguf::Value::String("t".into()));
+        let types = [GgmlType::Q4_K, GgmlType::IQ3_XXS, GgmlType::IQ4_XS];
+        for (seed, (name, ty)) in ["gate", "up", "down"].into_iter().zip(types).enumerate() {
+            let (cols, rows) = if name == "down" {
+                (FF, EMBD)
+            } else {
+                (EMBD, FF)
+            };
+            let values = noise(
+                seed as u64 + 1,
+                cols * rows * EXPERTS / 256 * ty.type_size(),
+            );
+            let mut bytes: Vec<u8> = values.iter().map(|v| v.to_bits() as u8).collect();
+            for block in bytes.chunks_exact_mut(ty.type_size()) {
+                // Scales of about 1/500.
+                block[..2].copy_from_slice(&[0x11, 0x18]);
+                if ty == GgmlType::Q4_K {
+                    block[2..4].copy_from_slice(&[0x25, 0x18]);
+                }
+            }
+            let dims = [cols as u64, (rows * EXPERTS) as u64];
+            builder.add_tensor(format!("blk.0.ffn_{name}_exps.weight"), &dims, ty, bytes);
+        }
+        let gguf = Arc::new(GgufFile::from_bytes(builder.build().unwrap()).unwrap());
+        let layer = ExpertLayer::split_tensors(&gguf, 0, EMBD, FF, ExpertActivation::Silu).unwrap();
+        let layers = vec![Some(layer)];
+        let slot = HostExperts::min_budget_bytes(&gguf, &layers).unwrap();
+        let tier = HostExperts::new(Arc::clone(&gguf), layers, EXPERTS, 3 * slot, false)
+            .unwrap()
+            .unwrap();
+        let x = noise(77, TOKENS * EMBD);
+        // The last expert serves a single token.
+        let routes: Vec<RoutedExpert> = (0..2 * TOKENS as u32)
+            .map(|index| RoutedExpert {
+                token: index / 2,
+                expert: if index == 5 {
+                    EXPERTS as u32 - 1
+                } else {
+                    index % (EXPERTS as u32 - 1)
+                },
+                weight: 0.25 + (index % 7) as f32 * 0.1,
+            })
+            .collect();
+        let mut scratch = EvalScratch::default();
+        let mut together = vec![f32::NAN; x.len()];
+        tier.evaluate(0, &x, &routes, &mut together, &mut scratch)
+            .unwrap();
+        for token in 0..TOKENS {
+            let at = token * EMBD..(token + 1) * EMBD;
+            let alone: Vec<RoutedExpert> = routes
+                .iter()
+                .filter(|route| route.token as usize == token)
+                .map(|route| RoutedExpert { token: 0, ..*route })
+                .collect();
+            let mut want = vec![f32::NAN; EMBD];
+            tier.evaluate(0, &x[at.clone()], &alone, &mut want, &mut scratch)
+                .unwrap();
+            let size = want.iter().fold(0.0, |m: f32, v| m.max(v.abs()));
+            assert!(size > 0.1, "the weights are too small to compare anything");
+            for (got, want) in together[at].iter().zip(&want) {
+                assert!(
+                    (got - want).abs() <= 1e-3 * size,
+                    "token {token}: {got} for {want}"
+                );
             }
         }
     }

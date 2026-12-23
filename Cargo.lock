@@ -1227,6 +1227,7 @@ dependencies = [
 name = "loki-engine"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "half",
  "loki-formats",

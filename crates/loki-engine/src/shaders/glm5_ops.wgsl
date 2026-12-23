@@ -6,6 +6,10 @@
 //   bindings 1..8 (B0..B7): storage buffers (f32 values are bitcast u32 words
 //   unless an entry point documents plain u32 data such as position indices).
 // Workgroup sizes are 256; reductions use the 256-lane shared scratch.
+//
+// A dispatch handles several tokens: `z` counts them, and `stepN` is the
+// distance from one token to the next at offset `N` (0 for weights and state).
+// Kernels whose state passes from token to token take all of them in a loop.
 
 struct OpsParams {
     n: u32,
@@ -23,23 +27,23 @@ struct OpsParams {
     a: u32,
     b: u32,
     c: u32,
-    d: u32,
-    e: u32,
-    f: u32,
+    first_token: u32,
+    tokens: u32,
+    n_step: u32,
     g: u32,
     h: u32,
     f0: u32,
     f1: u32,
     f2: u32,
     f3: u32,
-    _p0: u32,
-    _p1: u32,
-    _p2: u32,
-    _p3: u32,
-    _p4: u32,
-    _p5: u32,
-    _p6: u32,
-    _p7: u32,
+    step0: u32,
+    step1: u32,
+    step2: u32,
+    step3: u32,
+    step4: u32,
+    step5: u32,
+    step6: u32,
+    step7: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: OpsParams;
@@ -60,6 +64,34 @@ var<workgroup> kda_q: array<f32, 128>;
 var<workgroup> kda_k: array<f32, 128>;
 var<workgroup> kda_decay: array<f32, 128>;
 var<workgroup> kda_beta: f32;
+
+// The token of this invocation, set by every entry point.
+var<private> token: u32;
+
+fn o0() -> u32 {
+    return P.off0 + token * P.step0;
+}
+fn o1() -> u32 {
+    return P.off1 + token * P.step1;
+}
+fn o2() -> u32 {
+    return P.off2 + token * P.step2;
+}
+fn o3() -> u32 {
+    return P.off3 + token * P.step3;
+}
+fn o4() -> u32 {
+    return P.off4 + token * P.step4;
+}
+fn o5() -> u32 {
+    return P.off5 + token * P.step5;
+}
+fn o6() -> u32 {
+    return P.off6 + token * P.step6;
+}
+fn o7() -> u32 {
+    return P.off7 + token * P.step7;
+}
 
 fn r0(i: u32) -> f32 {
     return bitcast<f32>(B0[i]);
@@ -158,31 +190,33 @@ fn b0_i8(b: u32) -> i32 {
 // ---- embedding ----
 @compute @workgroup_size(256)
 fn embed_q8_0(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
     let i = gid.x;
     if (i >= P.n) {
         return;
     }
     let nblocks = P.n >> 5u;
-    let rb = P.off0 + (P.a * nblocks * 34u) / 4u;
+    let rb = o0() + (P.a * nblocks * 34u) / 4u;
     let blk = i >> 5u;
     let inb = i & 31u;
     let d = b0_f16(rb, blk * 34u);
     let q = b0_i8(b0_byte(rb, blk * 34u + 2u + inb));
     let val = d * f32(q);
     for (var s: u32 = 0u; s < P.groups; s = s + 1u) {
-        w1(P.off1 + s * P.n + i, val);
+        w1(o1() + s * P.n + i, val);
     }
 }
 
 @compute @workgroup_size(256)
 fn embed_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
     let i = gid.x;
     if (i >= P.n) {
         return;
     }
-    let val = r0(P.off0 + P.a * P.n + i);
+    let val = r0(o0() + P.a * P.n + i);
     for (var s: u32 = 0u; s < P.groups; s = s + 1u) {
-        w1(P.off1 + s * P.n + i, val);
+        w1(o1() + s * P.n + i, val);
     }
 }
 
@@ -193,6 +227,7 @@ fn rmsnorm(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
 ) {
+    token = P.first_token + wg.z;
     let row = wg.x;
     if (row >= P.groups) {
         return;
@@ -201,53 +236,61 @@ fn rmsnorm(
     let base = row * n;
     var ss: f32 = 0.0;
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        let x = r0(P.off0 + base + i);
+        let x = r0(o0() + base + i);
         ss = ss + x * x;
     }
     let total = reduce_sum_256(ss, tid);
     let inv = 1.0 / sqrt(total / f32(n) + fp(P.f0));
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        let x = r0(P.off0 + base + i);
-        w2(P.off2 + base + i, x * inv * r1(P.off1 + i));
+        let x = r0(o0() + base + i);
+        w2(o2() + base + i, x * inv * r1(o1() + i));
     }
 }
 
 // B0 = in, B1 = out. P.n len, off0/1, f0 eps.
 @compute @workgroup_size(256)
-fn rmsnorm_unweighted(@builtin(local_invocation_index) tid: u32) {
+fn rmsnorm_unweighted(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    token = P.first_token + wg.z;
     let n = P.n;
     var ss: f32 = 0.0;
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        let x = r0(P.off0 + i);
+        let x = r0(o0() + i);
         ss = ss + x * x;
     }
     let total = reduce_sum_256(ss, tid);
     let inv = 1.0 / sqrt(total / f32(n) + fp(P.f0));
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        w1(P.off1 + i, r0(P.off0 + i) * inv);
+        w1(o1() + i, r0(o0() + i) * inv);
     }
 }
 
 // B0 = in, B1 = weight, B2 = bias, B3 = out. P.n len, off0..3, f0 eps.
 @compute @workgroup_size(256)
-fn layernorm(@builtin(local_invocation_index) tid: u32) {
+fn layernorm(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    token = P.first_token + wg.z;
     let n = P.n;
     var sum: f32 = 0.0;
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        sum = sum + r0(P.off0 + i);
+        sum = sum + r0(o0() + i);
     }
     let total = reduce_sum_256(sum, tid);
     let mean = total / f32(n);
     var var_sum: f32 = 0.0;
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        let d = r0(P.off0 + i) - mean;
+        let d = r0(o0() + i) - mean;
         var_sum = var_sum + d * d;
     }
     let vtotal = reduce_sum_256(var_sum, tid);
     let inv = 1.0 / sqrt(vtotal / f32(n) + fp(P.f0));
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        let v = (r0(P.off0 + i) - mean) * inv * r1(P.off1 + i) + r2(P.off2 + i);
-        w3(P.off3 + i, v);
+        let v = (r0(o0() + i) - mean) * inv * r1(o1() + i) + r2(o2() + i);
+        w3(o3() + i, v);
     }
 }
 
@@ -259,6 +302,7 @@ fn l2norm_qk(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
 ) {
+    token = P.first_token + wg.z;
     let h = wg.x;
     if (h >= P.n) {
         return;
@@ -268,8 +312,8 @@ fn l2norm_qk(
     var ssq: f32 = 0.0;
     var ssk: f32 = 0.0;
     for (var d: u32 = tid; d < dim; d = d + 256u) {
-        let q = r0(P.off0 + base + d);
-        let k = r0(P.off1 + base + d);
+        let q = r0(o0() + base + d);
+        let k = r0(o1() + base + d);
         ssq = ssq + q * q;
         ssk = ssk + k * k;
     }
@@ -279,8 +323,8 @@ fn l2norm_qk(
     let invq = 1.0 / sqrt(tq + eps) * fp(P.f1);
     let invk = 1.0 / sqrt(tk + eps);
     for (var d: u32 = tid; d < dim; d = d + 256u) {
-        w0(P.off2 + base + d, r0(P.off0 + base + d) * invq);
-        w0(P.off3 + base + d, r0(P.off1 + base + d) * invk);
+        w0(o2() + base + d, r0(o0() + base + d) * invq);
+        w0(o3() + base + d, r0(o1() + base + d) * invk);
     }
 }
 
@@ -293,34 +337,41 @@ fn kda_conv(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (c >= P.n) {
         return;
     }
-    let x = r0(P.off0 + c);
-    let t0 = r1(P.off1 + c * 4u);
-    let t1 = r1(P.off1 + c * 4u + 1u);
-    let t2 = r1(P.off1 + c * 4u + 2u);
-    let t3 = r1(P.off1 + c * 4u + 3u);
-    let hb = P.off2 + c * 3u;
-    let h0 = r2(hb);
-    let h1 = r2(hb + 1u);
-    let h2 = r2(hb + 2u);
-    let y = t0 * h0 + t1 * h1 + t2 * h2 + t3 * x;
-    w2(hb, h1);
-    w2(hb + 1u, h2);
-    w2(hb + 2u, x);
-    w3(P.off3 + c, silu(y));
+    let t0 = r1(o1() + c * 4u);
+    let t1 = r1(o1() + c * 4u + 1u);
+    let t2 = r1(o1() + c * 4u + 2u);
+    let t3 = r1(o1() + c * 4u + 3u);
+    let hb = o2() + c * 3u;
+    var h0 = r2(hb);
+    var h1 = r2(hb + 1u);
+    var h2 = r2(hb + 2u);
+    for (var t: u32 = 0u; t < max(P.tokens, 1u); t = t + 1u) {
+        token = P.first_token + t;
+        let x = r0(o0() + c);
+        let y = t0 * h0 + t1 * h1 + t2 * h2 + t3 * x;
+        w3(o3() + c, silu(y));
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+    }
+    w2(hb, h0);
+    w2(hb + 1u, h1);
+    w2(hb + 2u, h2);
 }
 
 // B0 = f, B1 = aux (ssm_a off1, dt_bias off2), B2 = decay out off3.
 // P.n total heads*dim, P.a heads, P.k dim, f0 gate lower bound.
 @compute @workgroup_size(256)
 fn kda_gate_decay(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
     let i = gid.x;
     if (i >= P.n) {
         return;
     }
     let h = i / P.k;
-    let logit = (-r1(P.off1 + h)) * (r0(P.off0 + i) + r1(P.off2 + i));
+    let logit = (-r1(o1() + h)) * (r0(o0() + i) + r1(o2() + i));
     let g = fp(P.f0) * sigmoid(logit);
-    w2(P.off3 + i, exp(g));
+    w2(o3() + i, exp(g));
 }
 
 // B0 = scratch (q off0, k off1, v off2, decay off3, beta_raw off4, out off5),
@@ -336,34 +387,38 @@ fn kda_delta(
     }
     let dim = P.k;
     let base = h * dim;
-    if (tid < dim) {
-        kda_q[tid] = r0(P.off0 + base + tid);
-        kda_k[tid] = r0(P.off1 + base + tid);
-        kda_decay[tid] = r0(P.off3 + base + tid);
-    }
-    if (tid == 0u) {
-        kda_beta = sigmoid(r0(P.off4 + h));
-    }
-    workgroupBarrier();
-    if (tid < dim) {
-        let i = tid;
-        let sb = P.off6 + h * dim * dim;
-        var mem: f32 = 0.0;
-        for (var d: u32 = 0u; d < dim; d = d + 1u) {
-            let idx = sb + d * dim + i;
-            let s = r1(idx) * kda_decay[d];
-            w1(idx, s);
-            mem = mem + s * kda_k[d];
+    for (var t: u32 = 0u; t < max(P.tokens, 1u); t = t + 1u) {
+        token = P.first_token + t;
+        if (tid < dim) {
+            kda_q[tid] = r0(o0() + base + tid);
+            kda_k[tid] = r0(o1() + base + tid);
+            kda_decay[tid] = r0(o3() + base + tid);
         }
-        let delta = (r0(P.off2 + base + i) - mem) * kda_beta;
-        var o: f32 = 0.0;
-        for (var d: u32 = 0u; d < dim; d = d + 1u) {
-            let idx = sb + d * dim + i;
-            let ns = r1(idx) + kda_k[d] * delta;
-            w1(idx, ns);
-            o = o + ns * kda_q[d];
+        if (tid == 0u) {
+            kda_beta = sigmoid(r0(o4() + h));
         }
-        w0(P.off5 + base + i, o);
+        workgroupBarrier();
+        if (tid < dim) {
+            let i = tid;
+            let sb = o6() + h * dim * dim;
+            var mem: f32 = 0.0;
+            for (var d: u32 = 0u; d < dim; d = d + 1u) {
+                let idx = sb + d * dim + i;
+                let s = r1(idx) * kda_decay[d];
+                w1(idx, s);
+                mem = mem + s * kda_k[d];
+            }
+            let delta = (r0(o2() + base + i) - mem) * kda_beta;
+            var o: f32 = 0.0;
+            for (var d: u32 = 0u; d < dim; d = d + 1u) {
+                let idx = sb + d * dim + i;
+                let ns = r1(idx) + kda_k[d] * delta;
+                w1(idx, ns);
+                o = o + ns * kda_q[d];
+            }
+            w0(o5() + base + i, o);
+        }
+        workgroupBarrier();
     }
 }
 
@@ -374,6 +429,7 @@ fn kda_gated_norm(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
 ) {
+    token = P.first_token + wg.z;
     let h = wg.x;
     if (h >= P.n) {
         return;
@@ -382,57 +438,62 @@ fn kda_gated_norm(
     let base = h * dim;
     var ss: f32 = 0.0;
     for (var d: u32 = tid; d < dim; d = d + 256u) {
-        let x = r0(P.off0 + base + d);
+        let x = r0(o0() + base + d);
         ss = ss + x * x;
     }
     let total = reduce_sum_256(ss, tid);
     let inv = 1.0 / sqrt(total / f32(dim) + fp(P.f0));
     for (var d: u32 = tid; d < dim; d = d + 256u) {
-        let x = r0(P.off0 + base + d);
-        let z = r0(P.off1 + base + d);
-        w0(P.off3 + base + d, x * inv * r2(P.off2 + d) * sigmoid(z));
+        let x = r0(o0() + base + d);
+        let z = r0(o1() + base + d);
+        w0(o3() + base + d, x * inv * r2(o2() + d) * sigmoid(z));
     }
 }
 
 // ---- indexer ----
 // B0 = scratch (k_norm off0, gates off1); B1 = state (tail_k off2,
 // tail_gate off3); B2 = aux ape off5; B3 = idx_keys (half floats).
-// P.n = dim, P.groups = kpool, P.a = tail row, P.b = completing, P.c = group idx.
+// P.n = dim, P.groups = kpool, P.a = tail row and P.c = group of the first token.
 @compute @workgroup_size(256)
 fn indexer_update(@builtin(local_invocation_index) tid: u32) {
     let dim = P.n;
     let kpool = P.groups;
-    let tail_row = P.a;
-    for (var d: u32 = tid; d < dim; d = d + 256u) {
-        w1(P.off2 + tail_row * dim + d, r0(P.off0 + d));
-        w1(P.off3 + tail_row * dim + d, r0(P.off1 + d));
-    }
-    workgroupBarrier();
-    if (P.b != 0u) {
+    for (var t: u32 = 0u; t < max(P.tokens, 1u); t = t + 1u) {
+        token = P.first_token + t;
+        let tail_row = (P.a + t) % kpool;
+        let group = P.c + (P.a + t) / kpool;
         for (var d: u32 = tid; d < dim; d = d + 256u) {
-            // Two lanes compute the halves of one word.
-            var mx: f32 = -1.0e30;
-            for (var j: u32 = 0u; j < kpool; j = j + 1u) {
-                let logit = r1(P.off3 + j * dim + d) + r2(P.off5 + j * dim + d);
-                mx = max(mx, logit);
-            }
-            var sum: f32 = 0.0;
-            for (var j: u32 = 0u; j < kpool; j = j + 1u) {
-                let logit = r1(P.off3 + j * dim + d) + r2(P.off5 + j * dim + d);
-                sum = sum + exp(logit - mx);
-            }
-            var acc: f32 = 0.0;
-            for (var j: u32 = 0u; j < kpool; j = j + 1u) {
-                let logit = r1(P.off3 + j * dim + d) + r2(P.off5 + j * dim + d);
-                let w = exp(logit - mx) / sum;
-                acc = acc + w * r1(P.off2 + j * dim + d);
-            }
-            sh_g[d] = acc;
+            w1(o2() + tail_row * dim + d, r0(o0() + d));
+            w1(o3() + tail_row * dim + d, r0(o1() + d));
         }
         workgroupBarrier();
-        if (tid < dim && (tid & 1u) == 0u) {
-            B3[(P.c * dim + tid) >> 1u] = pack2x16float(vec2<f32>(sh_g[tid], sh_g[tid + 1u]));
+        if (tail_row + 1u == kpool) {
+            for (var d: u32 = tid; d < dim; d = d + 256u) {
+                // Two lanes compute the halves of one word.
+                var mx: f32 = -1.0e30;
+                for (var j: u32 = 0u; j < kpool; j = j + 1u) {
+                    let logit = r1(o3() + j * dim + d) + r2(o5() + j * dim + d);
+                    mx = max(mx, logit);
+                }
+                var sum: f32 = 0.0;
+                for (var j: u32 = 0u; j < kpool; j = j + 1u) {
+                    let logit = r1(o3() + j * dim + d) + r2(o5() + j * dim + d);
+                    sum = sum + exp(logit - mx);
+                }
+                var acc: f32 = 0.0;
+                for (var j: u32 = 0u; j < kpool; j = j + 1u) {
+                    let logit = r1(o3() + j * dim + d) + r2(o5() + j * dim + d);
+                    let w = exp(logit - mx) / sum;
+                    acc = acc + w * r1(o2() + j * dim + d);
+                }
+                sh_g[d] = acc;
+            }
+            workgroupBarrier();
+            if (tid < dim && (tid & 1u) == 0u) {
+                B3[(group * dim + tid) >> 1u] = pack2x16float(vec2<f32>(sh_g[tid], sh_g[tid + 1u]));
+            }
         }
+        workgroupBarrier();
     }
 }
 
@@ -443,6 +504,7 @@ fn indexer_scores(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
 ) {
+    token = P.first_token + wg.z;
     let g = wg.x + wg.y * 65535u;
     if (g >= P.n) {
         return;
@@ -453,11 +515,11 @@ fn indexer_scores(
     for (var h: u32 = 0u; h < heads; h = h + 1u) {
         var part: f32 = 0.0;
         if (tid < dim) {
-            part = r0(P.off0 + h * dim + tid) * half1(g * dim + tid);
+            part = r0(o0() + h * dim + tid) * half1(g * dim + tid);
         }
         let dot = reduce_sum_256(part, tid);
         if (tid == 0u) {
-            acc = acc + r0(P.off1 + h) * max(dot * fp(P.f0), 0.0);
+            acc = acc + r0(o1() + h) * max(dot * fp(P.f0), 0.0);
         }
         workgroupBarrier();
     }
@@ -478,7 +540,11 @@ fn f32_key(v: f32) -> u32 {
 // P.n = complete groups, P.k = budget groups, P.a = kpool, P.b = tail_count,
 // P.c = tail_start.
 @compute @workgroup_size(256)
-fn indexer_select_attended(@builtin(local_invocation_index) tid: u32) {
+fn indexer_select_attended(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    token = P.first_token + wg.z;
     let n = P.n;
     let k = P.k;
     let ratio = P.a;
@@ -491,7 +557,7 @@ fn indexer_select_attended(@builtin(local_invocation_index) tid: u32) {
         let want = (prefix >> sh) | 1u;
         var cnt: f32 = 0.0;
         for (var i: u32 = tid; i < n; i = i + 256u) {
-            if ((f32_key(r0(P.off0 + i)) >> sh) == want) {
+            if ((f32_key(r0(o0() + i)) >> sh) == want) {
                 cnt = cnt + 1.0;
             }
         }
@@ -505,7 +571,7 @@ fn indexer_select_attended(@builtin(local_invocation_index) tid: u32) {
     let thr = prefix;
     var gt_cnt: f32 = 0.0;
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        if (f32_key(r0(P.off0 + i)) > thr) {
+        if (f32_key(r0(o0() + i)) > thr) {
             gt_cnt = gt_cnt + 1.0;
         }
     }
@@ -516,7 +582,7 @@ fn indexer_select_attended(@builtin(local_invocation_index) tid: u32) {
     let end = min(start + chunk, n);
     var ties: u32 = 0u;
     for (var i: u32 = start; i < end; i = i + 1u) {
-        if (f32_key(r0(P.off0 + i)) == thr) {
+        if (f32_key(r0(o0() + i)) == thr) {
             ties = ties + 1u;
         }
     }
@@ -535,7 +601,7 @@ fn indexer_select_attended(@builtin(local_invocation_index) tid: u32) {
     var sel: u32 = 0u;
     var tie_local: u32 = 0u;
     for (var i: u32 = start; i < end; i = i + 1u) {
-        let key = f32_key(r0(P.off0 + i));
+        let key = f32_key(r0(o0() + i));
         if (key > thr) {
             sel = sel + 1u;
         } else if (key == thr) {
@@ -560,7 +626,7 @@ fn indexer_select_attended(@builtin(local_invocation_index) tid: u32) {
     var out_idx = sh_u[tid] * ratio;
     var tie_local2: u32 = 0u;
     for (var i: u32 = start; i < end; i = i + 1u) {
-        let key = f32_key(r0(P.off0 + i));
+        let key = f32_key(r0(o0() + i));
         var chosen = false;
         if (key > thr) {
             chosen = true;
@@ -572,7 +638,7 @@ fn indexer_select_attended(@builtin(local_invocation_index) tid: u32) {
         }
         if (chosen) {
             for (var r: u32 = 0u; r < ratio; r = r + 1u) {
-                B1[P.off1 + out_idx + r] = i * ratio + r;
+                B1[o1() + out_idx + r] = i * ratio + r;
             }
             out_idx = out_idx + ratio;
         }
@@ -580,7 +646,7 @@ fn indexer_select_attended(@builtin(local_invocation_index) tid: u32) {
     if (tid == 0u) {
         let tail_base = k * ratio;
         for (var r: u32 = 0u; r < tail_count; r = r + 1u) {
-            B1[P.off1 + tail_base + r] = P.c + r;
+            B1[o1() + tail_base + r] = P.c + r;
         }
     }
 }
@@ -594,36 +660,38 @@ fn gather_rows(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
 ) {
+    token = P.first_token + wg.z;
     let j = wg.x;
     if (j >= P.n || tid >= P.k) {
         return;
     }
     var pos = j;
     if (P.c != 0u) {
-        pos = B0[P.off1 + j];
+        pos = B0[o1() + j];
     }
     B2[j * P.k + tid] = B1[pos * P.k + tid];
 }
 
 // B0 = scratch (q_abs off0, positions u32 off1, agg out off2);
 // B1 = latent cache (half floats).
-// P.n = attended count, P.k = kv_lora, P.a = heads, P.c = indirect flag,
-// f0 = scale.
+// P.n = attended count, which grows by P.n_step per token, P.k = kv_lora,
+// P.a = heads, P.c = indirect flag, f0 = scale.
 @compute @workgroup_size(256)
 fn mla_attention(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
 ) {
+    token = P.first_token + wg.z;
     let h = wg.x;
     if (h >= P.a) {
         return;
     }
     let kv = P.k;
-    let natt = P.n;
+    let natt = P.n + token * P.n_step;
     let indirect = P.c != 0u;
     let gid = tid >> 5u;
     let lane = tid & 31u;
-    let qb = P.off0 + h * kv;
+    let qb = o0() + h * kv;
     var base_j: u32 = 0u;
     loop {
         if (base_j >= natt) {
@@ -634,7 +702,7 @@ fn mla_attention(
         if (j < natt) {
             var pos = j;
             if (indirect) {
-                pos = B0[P.off1 + j];
+                pos = B0[o1() + j];
             }
             for (var d: u32 = lane; d < kv; d = d + 32u) {
                 part = part + r0(qb + d) * half1(pos * kv + d);
@@ -677,11 +745,11 @@ fn mla_attention(
         for (var j: u32 = 0u; j < natt; j = j + 1u) {
             var pos = j;
             if (indirect) {
-                pos = B0[P.off1 + j];
+                pos = B0[o1() + j];
             }
             acc = acc + sh_f[j] * half1(pos * kv + d);
         }
-        w0(P.off2 + h * kv + d, acc);
+        w0(o2() + h * kv + d, acc);
     }
 }
 
@@ -690,11 +758,15 @@ fn mla_attention(
 // scratch off2 (u32); B3 = top weights scratch off3.
 // P.n = experts, P.a = top_k, f0 = scale.
 @compute @workgroup_size(256)
-fn moe_route(@builtin(local_invocation_index) tid: u32) {
+fn moe_route(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    token = P.first_token + wg.z;
     let n = P.n;
     let k = P.a;
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        sh_f[i] = sigmoid(r0(P.off0 + i));
+        sh_f[i] = sigmoid(r0(o0() + i));
         sh_u[i] = 0u;
     }
     workgroupBarrier();
@@ -709,7 +781,7 @@ fn moe_route(@builtin(local_invocation_index) tid: u32) {
                     continue;
                 }
                 let score = sh_f[i];
-                let choice = score + r1(P.off1 + i);
+                let choice = score + r1(o1() + i);
                 let key = f32_key(choice);
                 if (best_i == n || key > best_key || (key == best_key && i < best_i)) {
                     best_i = i;
@@ -718,14 +790,14 @@ fn moe_route(@builtin(local_invocation_index) tid: u32) {
                 }
             }
             sh_u[best_i] = 1u;
-            B2[P.off2 + rr] = best_i;
-            w3(P.off3 + rr, best_score);
+            B2[o2() + rr] = best_i;
+            w3(o3() + rr, best_score);
             wsum = wsum + best_score;
         }
         let inv = 1.0 / (wsum + 1.0e-20);
         let scale = fp(P.f0);
         for (var rr: u32 = 0u; rr < k; rr = rr + 1u) {
-            w3(P.off3 + rr, r3(P.off3 + rr) * inv * scale);
+            w3(o3() + rr, r3(o3() + rr) * inv * scale);
         }
     }
 }
@@ -733,47 +805,53 @@ fn moe_route(@builtin(local_invocation_index) tid: u32) {
 // B0 = gate off0, up off1, out off2. P.n len, f0 clamp limit.
 @compute @workgroup_size(256)
 fn clamped_swiglu(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
     let i = gid.x;
     if (i >= P.n) {
         return;
     }
     let lim = fp(P.f0);
-    let g = min(r0(P.off0 + i), lim);
-    let u = clamp(r1(P.off1 + i), -lim, lim);
-    w2(P.off2 + i, silu(g) * u);
+    let g = min(r0(o0() + i), lim);
+    let u = clamp(r1(o1() + i), -lim, lim);
+    w2(o2() + i, silu(g) * u);
 }
 
 // B0 = shared out off0, B1 = expert down out [top_k, hidden] off1,
 // B2 = top weights off2, B3 = ffn out off3. P.n = hidden, P.a = top_k.
 @compute @workgroup_size(256)
 fn moe_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
     let i = gid.x;
     let n = P.n;
     if (i >= n) {
         return;
     }
-    var acc = r0(P.off0 + i);
+    var acc = r0(o0() + i);
     for (var r: u32 = 0u; r < P.a; r = r + 1u) {
-        acc = acc + r2(P.off2 + r) * r1(P.off1 + r * n + i);
+        acc = acc + r2(o2() + r) * r1(o1() + r * n + i);
     }
-    w3(P.off3 + i, acc);
+    w3(o3() + i, acc);
 }
 
 // ---- mHC ----
 // B0 = scratch (proj off0, pre out off3, post out off4, comb out off5);
 // B1 = aux (base off1, scale off2). P.a = sinkhorn iters, P.f0 = eps.
 @compute @workgroup_size(256)
-fn hc_plan(@builtin(local_invocation_index) tid: u32) {
+fn hc_plan(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    token = P.first_token + wg.z;
     if (tid != 0u) {
         return;
     }
     let eps = fp(P.f0);
     let iters = P.a;
     for (var s: u32 = 0u; s < 4u; s = s + 1u) {
-        let pre = sigmoid(r0(P.off0 + s) * r1(P.off2) + r1(P.off1 + s)) + eps;
-        w0(P.off3 + s, pre);
-        let post = 2.0 * sigmoid(r0(P.off0 + 4u + s) * r1(P.off2 + 1u) + r1(P.off1 + 4u + s));
-        w0(P.off4 + s, post);
+        let pre = sigmoid(r0(o0() + s) * r1(o2()) + r1(o1() + s)) + eps;
+        w0(o3() + s, pre);
+        let post = 2.0 * sigmoid(r0(o0() + 4u + s) * r1(o2() + 1u) + r1(o1() + 4u + s));
+        w0(o4() + s, post);
     }
     var comb: array<f32, 16>;
     for (var r: u32 = 0u; r < 4u; r = r + 1u) {
@@ -781,7 +859,7 @@ fn hc_plan(@builtin(local_invocation_index) tid: u32) {
         var mx: f32 = -1.0e30;
         for (var c: u32 = 0u; c < 4u; c = c + 1u) {
             let idx = 8u + r * 4u + c;
-            let v = r0(P.off0 + idx) * r1(P.off2 + 2u) + r1(P.off1 + idx);
+            let v = r0(o0() + idx) * r1(o2() + 2u) + r1(o1() + idx);
             row[c] = v;
             mx = max(mx, v);
         }
@@ -829,13 +907,14 @@ fn hc_plan(@builtin(local_invocation_index) tid: u32) {
         }
     }
     for (var i: u32 = 0u; i < 16u; i = i + 1u) {
-        w0(P.off5 + i, comb[i]);
+        w0(o5() + i, comb[i]);
     }
 }
 
 // B0 = stack off0, B1 = plan pre off1, B2 = collapsed out off2. P.n hidden.
 @compute @workgroup_size(256)
 fn hc_collapse(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
     let d = gid.x;
     let n = P.n;
     if (d >= n) {
@@ -843,15 +922,16 @@ fn hc_collapse(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var acc: f32 = 0.0;
     for (var s: u32 = 0u; s < 4u; s = s + 1u) {
-        acc = acc + r1(P.off1 + s) * r0(P.off0 + s * n + d);
+        acc = acc + r1(o1() + s) * r0(o0() + s * n + d);
     }
-    w2(P.off2 + d, acc);
+    w2(o2() + d, acc);
 }
 
 // B0 = stack in/out off0, B1 = block out off1, B2 = post off2, B3 = comb off3.
 // P.n = hidden.
 @compute @workgroup_size(256)
 fn hc_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
     let d = gid.x;
     let n = P.n;
     if (d >= n) {
@@ -859,21 +939,22 @@ fn hc_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var res: array<f32, 4>;
     for (var s: u32 = 0u; s < 4u; s = s + 1u) {
-        res[s] = r0(P.off0 + s * n + d);
+        res[s] = r0(o0() + s * n + d);
     }
-    let y = r1(P.off1 + d);
+    let y = r1(o1() + d);
     for (var s: u32 = 0u; s < 4u; s = s + 1u) {
-        var acc = r2(P.off2 + s) * y;
+        var acc = r2(o2() + s) * y;
         for (var j: u32 = 0u; j < 4u; j = j + 1u) {
-            acc = acc + r3(P.off3 + j * 4u + s) * res[j];
+            acc = acc + r3(o3() + j * 4u + s) * res[j];
         }
-        w0(P.off0 + s * n + d, acc);
+        w0(o0() + s * n + d, acc);
     }
 }
 
 // B0 = stack off0, B1 = mean-collapsed out off1. P.n = hidden.
 @compute @workgroup_size(256)
 fn stream_mean(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
     let d = gid.x;
     let n = P.n;
     if (d >= n) {
@@ -881,33 +962,46 @@ fn stream_mean(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var acc: f32 = 0.0;
     for (var s: u32 = 0u; s < 4u; s = s + 1u) {
-        acc = acc + r0(P.off0 + s * n + d);
+        acc = acc + r0(o0() + s * n + d);
     }
-    w1(P.off1 + d, acc * 0.25);
+    w1(o1() + d, acc * 0.25);
 }
 
-// ---- generic copies / zero ----
+// ---- generic sums / copies / zero ----
+// B0 = summand off0, B1 = in/out off1. P.n len.
+@compute @workgroup_size(256)
+fn add(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
+    let i = gid.x;
+    if (i >= P.n) {
+        return;
+    }
+    w1(o1() + i, r1(o1() + i) + r0(o0() + i));
+}
+
 // B0 src off0, B1 dst off1 (in half floats, even), P.n len (even).
 @compute @workgroup_size(256)
 fn store_halves(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
     let i = gid.x * 2u;
     if (i >= P.n) {
         return;
     }
-    let pair = vec2<f32>(r0(P.off0 + i), r0(P.off0 + i + 1u));
-    B1[(P.off1 + i) >> 1u] = pack2x16float(pair);
+    let pair = vec2<f32>(r0(o0() + i), r0(o0() + i + 1u));
+    B1[(o1() + i) >> 1u] = pack2x16float(pair);
 }
 
 // B0 target off0, P.n words, P.a = grid-stride in words (grid_x * 256).
 @compute @workgroup_size(256)
 fn zero_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    token = P.first_token + gid.z;
     let stride = P.a;
     var i = gid.x;
     loop {
         if (i >= P.n) {
             break;
         }
-        B0[P.off0 + i] = 0u;
+        B0[o0() + i] = 0u;
         i = i + stride;
     }
 }

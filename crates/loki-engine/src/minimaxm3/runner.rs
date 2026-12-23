@@ -597,7 +597,8 @@ fn forward_cpu(
     Ok(())
 }
 
-/// [`forward_cpu`] with the dense weights on the GPU.
+/// [`forward_cpu`] with the dense weights on the GPU. Returns `false` if the
+/// request was cancelled midway.
 #[cfg(feature = "gpu")]
 fn forward_gpu(
     model: &MinimaxM3Model,
@@ -606,15 +607,27 @@ fn forward_gpu(
     x: &[f32],
     start_pos: usize,
     logits: Option<&mut Vec<f32>>,
-) -> Result<(), EngineError> {
+) -> Result<bool, EngineError> {
     let cfg = &model.cfg;
     let tokens = x.len() / cfg.n_embd;
     let mut inputs = Projections::new(cfg, tokens);
     let mut blocks = vec![Vec::new(); tokens * cfg.indexer_heads];
     let mut scratch = EvalScratch::default();
     let mut experts = ExpertInputs::default();
-    let mut pass = dense.begin(x)?;
+    let tier = model.experts.as_ref();
+    let long = is_scan(tokens);
+    // Experts that the previous layer needed.
+    let mut needed = 0;
+    let mut pass = dense.begin(x, tier)?;
     for layer in 0..cfg.n_layer {
+        if crate::cancel::requested() {
+            pass.finish()?;
+            return Ok(false);
+        }
+        if let Some(tier) = tier.filter(|_| long && !cfg.is_dense_layer(layer)) {
+            // The disk works while the attention runs.
+            tier.prefetch_scan(layer, needed);
+        }
         pass.project(layer, &mut inputs)?;
         let layer_state = &mut state.layers[layer];
         let attention = attend(
@@ -629,19 +642,32 @@ fn forward_gpu(
             pass.dense_feed_forward(layer, &attention);
             continue;
         }
-        let tier = model.experts.as_ref().filter(|tier| tier.wants_prefetch());
-        pass.feed_forward(layer, &attention, tier.is_some(), &mut experts)?;
-        if let Some(tier) = tier.filter(|_| !experts.predicted.is_empty()) {
+        let predict = tier.filter(|tier| !long && tier.wants_prefetch());
+        pass.feed_forward(layer, &attention, predict.is_some(), &mut experts)?;
+        if let Some(tier) = predict.filter(|_| !experts.predicted.is_empty()) {
             prefetch_routed(model, tier, layer + 1, &experts.predicted)?;
         }
         let routes = route_tokens(model, layer, &experts.router)?;
+        if let Some(tier) = tier {
+            if let Some(count) = pass.run_routed(tier, layer, &experts.x, &routes)? {
+                needed = count;
+                continue;
+            }
+        }
+        needed = routes.chunk_by(|a, b| a.expert == b.expert).count();
         let routed = routed_experts(model, layer, &experts.x, &routes, &mut scratch)?;
         pass.add_routed(&routed);
     }
     if let Some(logits) = logits {
         pass.logits(logits)?;
     }
-    pass.finish()
+    pass.finish()?;
+    Ok(true)
+}
+
+/// Whether a pass over `tokens` tokens needs nearly every expert.
+fn is_scan(tokens: usize) -> bool {
+    tokens > PREFILL_CHUNK
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -683,11 +709,13 @@ fn forward_chunk(
         }
     }
     let hidden = cfg.n_embd;
-    if let Some(tier) = &model.experts {
-        tier.begin_pass();
+    match &model.experts {
+        Some(tier) if is_scan(t_len) => tier.begin_scan(),
+        Some(tier) => tier.begin_pass(),
+        None => {}
     }
 
-    let work = (|| -> Result<(), EngineError> {
+    let work = (|| -> Result<bool, EngineError> {
         // Image rows replace the token embedding at their position.
         let mut x = Vec::with_capacity(t_len * hidden);
         for (i, &token) in tokens.iter().enumerate() {
@@ -709,14 +737,17 @@ fn forward_chunk(
         if let Some(dense) = &model.dense {
             return forward_gpu(model, dense, state, &x, start_pos, logits);
         }
-        forward_cpu(model, state, x, start_pos, logits, all_logits)
+        forward_cpu(model, state, x, start_pos, logits, all_logits)?;
+        Ok(true)
     })();
 
     match work {
-        Ok(()) => {
+        Ok(true) => {
             state.pos = start_pos + t_len;
             Ok(())
         }
+        // The caller sees that the position has not moved.
+        Ok(false) => state.truncate(start_pos),
         Err(err) => {
             // Restore the position so partial chunk state is never observed;
             // positions written before the failure are overwritten on retry.
@@ -920,9 +951,10 @@ impl MinimaxM3Runner {
                 )));
             }
         }
+        let chunk = self.prompt_chunk();
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let chunk_end = (offset + PREFILL_CHUNK).min(tokens.len());
+            let chunk_end = (offset + chunk).min(tokens.len());
             let want_logits = need_last_logits && chunk_end == tokens.len();
             if let Err(err) = forward_chunk(
                 &self.model,
@@ -939,6 +971,10 @@ impl MinimaxM3Runner {
                 self.state.pos = start_pos;
                 return Err(err);
             }
+            if self.state.pos != start_pos + chunk_end {
+                // Cancelled.
+                return Ok(None);
+            }
             offset = chunk_end;
         }
         if need_last_logits {
@@ -946,6 +982,15 @@ impl MinimaxM3Runner {
         } else {
             Ok(None)
         }
+    }
+
+    /// Prompt tokens per pass over the layers.
+    pub(crate) fn prompt_chunk(&self) -> usize {
+        #[cfg(feature = "gpu")]
+        if let Some(dense) = &self.model.dense {
+            return dense.chunk();
+        }
+        PREFILL_CHUNK
     }
 
     /// Whether the dense layers run on the GPU, which returns the logits of the

@@ -1337,6 +1337,42 @@ fn qwen4exp_synthetic_gpu_context_grows_with_the_sequence() {
     }
 }
 
+/// Another turn of a conversation continues from the last checkpoint that it
+/// shares with the previous one.
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_checkpoints_continue_like_a_fresh_runner() {
+    use loki_engine::qwen4exp::Qwen4ExpGpuRunner;
+    let test = "qwen4exp_synthetic_gpu_checkpoints_continue_like_a_fresh_runner";
+    let (Some(roomy), Some(shared)) = (drafting_shared(test, 80), drafting_shared(test, 48)) else {
+        return;
+    };
+    let mut text: Vec<u32> = (0..70).map(|i| (i * 23 + 5) % 61).collect();
+    let mut fresh = Qwen4ExpGpuRunner::from_shared(roomy, 80).unwrap();
+    let mut runner = Qwen4ExpGpuRunner::from_shared(shared, 48).unwrap();
+    for (start, end) in [(0, 11), (11, 25), (25, 45)] {
+        runner
+            .prefill_batch(&text[start..end], start, false)
+            .unwrap();
+        runner.checkpoint();
+    }
+    // The checkpoints survive the move to larger buffers.
+    runner.resize(80).unwrap();
+    runner.prefill_batch(&text[45..], 45, false).unwrap();
+    for (pos, reached) in [(50, 45), (44, 25), (24, 11), (10, 0)] {
+        assert_eq!(runner.wind_back(pos).unwrap(), reached);
+        assert_eq!(runner.position(), reached);
+        for token in &mut text[reached..] {
+            *token = (*token + 1) % 61;
+        }
+        let got = runner.prefill_batch(&text[reached..], reached, true);
+        fresh.reset();
+        let want = fresh.prefill_batch(&text, 0, true);
+        assert_eq!(got.unwrap(), want.unwrap(), "from {reached}");
+        assert_eq!(runner.tokens(), &text[..]);
+    }
+}
+
 /// Decoding through a lookahead chooses the tokens of plain decoding, whatever
 /// the sampler does, and leaves the runner ready to continue.
 #[cfg(feature = "gpu")]

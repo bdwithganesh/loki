@@ -35,6 +35,7 @@ use crate::deepseek_v41::ops::{
 use crate::forward::mat_view;
 use crate::gpu::{fits_gemv4, gemv4_width, quant_gemv4_source};
 use crate::gpu_awake::GpuKeepAwake;
+use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
@@ -3296,6 +3297,8 @@ pub struct DeepSeekV41GpuRunner {
     shared_candidates: Vec<bool>,
     scratch: Arc<wgpu::Buffer>,
     state: Arc<wgpu::Buffer>,
+    /// With the Engram history.
+    checkpoints: Checkpoints<[u32; 3]>,
     caches: Arc<RowCaches>,
     ids: Arc<wgpu::Buffer>,
     exp_pool: Arc<wgpu::Buffer>,
@@ -3481,6 +3484,7 @@ impl DeepSeekV41GpuRunner {
             shared_candidates: Vec::new(),
             scratch,
             state,
+            checkpoints: Checkpoints::default(),
             caches,
             ids,
             exp_pool,
@@ -3513,6 +3517,7 @@ impl DeepSeekV41GpuRunner {
     }
 
     pub fn reset(&mut self) {
+        self.checkpoints.forget_after(0);
         self.pos = 0;
         self.tokens.clear();
         self.images = PromptImages::default();
@@ -3540,17 +3545,54 @@ impl DeepSeekV41GpuRunner {
             .get(..pos)
             .ok_or_else(|| gpu_err(format!("rewind prefix of {pos} tokens is unavailable")))?
             .to_vec();
-        let mut images = std::mem::take(&mut self.images);
+        let mut images = self.images.clone();
         images.truncate(pos);
-        self.reset();
+        let start = self.wind_back(pos);
         self.images = images;
-        for (i, &token) in prefix.iter().enumerate() {
+        for (i, &token) in prefix.iter().enumerate().skip(start) {
             if let Err(error) = self.forward_inner(token, i, false) {
                 self.reset();
                 return Err(error);
             }
         }
         Ok(())
+    }
+
+    /// Keep a copy of the state at this position, so that [`Self::wind_back`] can
+    /// return to it.
+    pub fn checkpoint(&mut self) {
+        let shared = &self.shared;
+        let history = self.engram_history;
+        self.checkpoints.save(
+            &shared.device,
+            &shared.queue,
+            self.pos,
+            &[&*self.state],
+            history,
+        );
+    }
+
+    /// Go back to `pos` or, if its state is gone, to the last checkpoint before
+    /// it, or to the start. Returns the position reached.
+    pub fn wind_back(&mut self, pos: usize) -> usize {
+        if pos >= self.pos {
+            return self.pos;
+        }
+        let shared = &self.shared;
+        let restored =
+            self.checkpoints
+                .restore(&shared.device, &shared.queue, pos, &[&*self.state]);
+        let Some((reached, history)) = restored else {
+            self.reset();
+            return 0;
+        };
+        self.pos = reached;
+        self.tokens.truncate(reached);
+        self.images.truncate(pos);
+        self.engram_history = history;
+        self.shared_topk.clear();
+        self.shared_candidates.clear();
+        reached
     }
 
     pub fn position(&self) -> usize {
@@ -5102,6 +5144,59 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(diff < 1e-4, "quant rewind diff {diff}");
+    }
+
+    /// Another turn of a conversation continues from the last checkpoint that it
+    /// shares with the previous one.
+    #[test]
+    fn gpu_checkpoints_continue_like_a_fresh_runner() {
+        if !gpu_available() {
+            eprintln!("skipping gpu_checkpoints_continue_like_a_fresh_runner: no GPU adapter");
+            return;
+        }
+        let gguf = Arc::new(tiny_gguf());
+        let cfg = small_config();
+        let table = Arc::new(EngramTable::new(Arc::clone(&gguf), &cfg, 0, None).unwrap());
+        let runner = |capacity| {
+            // Experts always run on the GPU, so not a bit may change.
+            let options = DeepSeekV41GpuOptions {
+                host_expert_cache_mib: Some(0),
+                ..DeepSeekV41GpuOptions::default()
+            };
+            DeepSeekV41GpuShared::new(Arc::clone(&gguf), cfg.clone(), capacity, 1, options)
+                .unwrap()
+                .create_runner(Some(Arc::clone(&table)), 4)
+                .unwrap()
+        };
+        let vocab = cfg.n_vocab as u32;
+        let mut text: Vec<u32> = (0..40).map(|i| (i * 23 + 5) % vocab).collect();
+        let mut fresh = runner(44);
+        let mut runner = runner(24);
+        for pos in 0..40 {
+            if [10, 20, 30].contains(&pos) {
+                runner.checkpoint();
+            }
+            if pos == 24 {
+                // The checkpoints survive the move to larger buffers.
+                runner.resize(44).unwrap();
+            }
+            runner.forward_token(text[pos], pos).unwrap();
+        }
+        for (pos, reached) in [(35, 30), (29, 20), (12, 10), (9, 0)] {
+            assert_eq!(runner.wind_back(pos), reached);
+            assert_eq!(runner.position(), reached);
+            for token in &mut text[reached..] {
+                *token = (*token + 1) % vocab;
+            }
+            fresh.reset();
+            for (pos, &token) in text.iter().enumerate() {
+                let want = fresh.forward_token(token, pos).unwrap();
+                if pos >= reached {
+                    let got = runner.forward_token(token, pos).unwrap();
+                    assert_eq!(got, want, "from {reached}, position {pos}");
+                }
+            }
+        }
     }
 
     /// A context that grows with the sequence gives the logits of a roomy one and

@@ -9,7 +9,7 @@ description = "Loki crate loki-engine"
 
 [features]
 default = ["gpu"]
-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:ash"]
 fixtures = []
 
 [dependencies]
@@ -26,6 +26,10 @@ fixtures = []
  wgpu = { workspace = true, optional = true }
  pollster = { workspace = true, optional = true }
  bytemuck = { workspace = true, optional = true }
+
+# The Vulkan types of `wgpu`, for a kind of memory that it does not offer.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+ ash = { workspace = true, optional = true }
 
 [[example]]
 name = "gpu_lru_bench"
