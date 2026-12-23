@@ -52,6 +52,8 @@ pub use config::{LayerKind, Mimo2Config, Mimo2Summary};
 pub const MAX_HOST_EXPERT_CACHE_MIB: u64 = 1_048_576;
 /// Default prompt prefill chunk size (tokens) for batched GPU prefill.
 pub const DEFAULT_MIMO2_PREFILL_CHUNK: usize = 16;
+/// Low-memory profile prompt prefill chunk size (tokens).
+pub const LOW_MEMORY_PREFILL_CHUNK: usize = 4;
 /// Maximum supported prompt prefill chunk size.
 pub const MAX_MIMO2_PREFILL_CHUNK: usize = 32;
 #[cfg(feature = "gpu")]

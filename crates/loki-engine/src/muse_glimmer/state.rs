@@ -20,7 +20,11 @@ pub struct LayerKv {
 }
 
 impl LayerKv {
-    fn new(cfg: &MuseGlimmerConfig, layer: usize, capacity: usize) -> Self {
+    fn try_new(
+        cfg: &MuseGlimmerConfig,
+        layer: usize,
+        capacity: usize,
+    ) -> Result<Self, EngineError> {
         let sliding = cfg.sliding[layer];
         let window = if sliding { cfg.sliding_window } else { 0 };
         let ring_len = if sliding {
@@ -30,13 +34,27 @@ impl LayerKv {
         };
         let kv_dim = cfg.kv_dim();
         let len = ring_len.saturating_mul(kv_dim);
-        Self {
-            k: vec![0.0; len],
-            v: vec![0.0; len],
+        let mut k = Vec::new();
+        k.try_reserve_exact(len).map_err(|e| {
+            EngineError::Inference(format!(
+                "muse-glimmer KV cache allocation failed for {len} values per tensor: {e}; reduce --ctx-size / --max-concurrency"
+            ))
+        })?;
+        k.resize(len, 0.0);
+        let mut v = Vec::new();
+        v.try_reserve_exact(len).map_err(|e| {
+            EngineError::Inference(format!(
+                "muse-glimmer KV cache allocation failed for {len} values per tensor: {e}; reduce --ctx-size / --max-concurrency"
+            ))
+        })?;
+        v.resize(len, 0.0);
+        Ok(Self {
+            k,
+            v,
             sliding,
             ring_len,
             window,
-        }
+        })
     }
 
     /// Row index in the ring/table holding `pos`.
@@ -82,17 +100,35 @@ impl SlotState {
         start_layer: usize,
         end_layer: usize,
     ) -> Self {
+        Self::try_new_range(cfg, capacity, start_layer, end_layer)
+            .expect("muse-glimmer test KV state allocation")
+    }
+
+    /// Fallible per-slot KV state allocation for layers `start_layer..end_layer`.
+    pub fn try_new_range(
+        cfg: &MuseGlimmerConfig,
+        capacity: usize,
+        start_layer: usize,
+        end_layer: usize,
+    ) -> Result<Self, EngineError> {
         let start = start_layer.min(cfg.n_layer);
         let end = end_layer.min(cfg.n_layer).max(start);
-        let layers = (start..end)
-            .map(|layer| LayerKv::new(cfg, layer, capacity))
-            .collect();
-        Self {
+        let count = end - start;
+        let mut layers = Vec::new();
+        layers.try_reserve_exact(count).map_err(|e| {
+            EngineError::Inference(format!(
+                "muse-glimmer KV layer table allocation failed: {e}"
+            ))
+        })?;
+        for layer in start..end {
+            layers.push(LayerKv::try_new(cfg, layer, capacity)?);
+        }
+        Ok(Self {
             layers,
             layer_start: start,
             pos: 0,
             high_water: 0,
-        }
+        })
     }
 
     /// Store `k`/`v` for `(pos, layer_idx)` in the proper table/ring row.

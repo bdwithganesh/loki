@@ -121,6 +121,12 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         }
         _ => String::new(),
     };
+    let low_memory =
+        if config.low_memory || loki_engine::memory::HostMemory::cached().low_memory_by_default() {
+            ", low-memory profile"
+        } else {
+            ""
+        };
     let paging = match &config.kv_page_dir {
         Some(dir) => {
             let mut s = format!(", kv paging dir {}", dir.display());
@@ -147,12 +153,13 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         (None, None) => String::new(),
     };
     tracing::info!(
-        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{}{}, speculative {}{}{})",
+        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{}{}{}, speculative {}{}{})",
         config.model_path.display(),
         config.device,
         config.max_concurrency.max(1),
         gpu_layers,
         kv_type,
+        low_memory,
         paging,
         config.speculative,
         draft,
@@ -280,6 +287,7 @@ pub fn load_engine(
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         },
     )
 }
@@ -327,6 +335,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         })
     }
 
@@ -631,6 +640,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         }
     }
 
@@ -657,24 +667,7 @@ mod tests {
             kv_type: KvCacheType::F16,
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
-            draft_model: None,
-            mmproj: None,
-            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
-            prompt_cache_dir: None,
-            kv_page_dir: None,
-            kv_pool_mib: None,
-            kv_page_kib: None,
-            moe_expert_cache_mib: None,
-            host_expert_cache_mib: None,
-            mimo2_prefill_chunk: None,
-            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
-            moe_fast_path: loki_engine::MoeFastPath::Auto,
-            max_materialize_bytes: None,
-            offload_mode: loki_engine::OffloadMode::Auto,
-            ram_budget_mib: None,
-            moe_host_cache_mib: None,
-            moe_expert_dir: None,
-            prefetch_slots: 0,
+            ..EngineOptions::default()
         };
         let engine = Engine::load(&model, options).unwrap();
         let cfg = ServerConfig {
@@ -840,6 +833,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         let cpu_engine = Engine::load(&model, cpu_options).unwrap();
         let cpu_cfg = ServerConfig {
@@ -920,6 +914,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         match Engine::load(&model, gpu_options) {
             Ok(gpu_engine) => {
@@ -1493,6 +1488,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
 
         // CPU MoE engine: /props has no moe_cache (and no kv_paging).
@@ -1515,6 +1511,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
             ..config_for_test(&model, Device::Cpu)
         };
         let cpu_state = AppState::new(cpu_cfg);
@@ -1575,6 +1572,7 @@ mod tests {
                     moe_host_cache_mib: None,
                     moe_expert_dir: None,
                     prefetch_slots: 0,
+                    low_memory: false,
                     ..config_for_test(&model, Device::Gpu)
                 };
                 let gpu_state = AppState::new(gpu_cfg);
@@ -1665,6 +1663,7 @@ mod tests {
                     moe_host_cache_mib: None,
                     moe_expert_dir: None,
                     prefetch_slots: 0,
+                    low_memory: false,
                     ..config_for_test(&model, Device::Gpu)
                 };
                 let partial_state = AppState::new(partial_cfg);
@@ -1767,6 +1766,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         let engine = Engine::load(&model, options).expect("raw MoE engine load");
         let stats = engine
@@ -1793,6 +1793,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
             ..config_for_test(&model, Device::Gpu)
         };
         let state = AppState::new(cfg);
@@ -1899,24 +1900,7 @@ mod tests {
             kv_type: KvCacheType::F16,
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
-            draft_model: None,
-            mmproj: None,
-            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
-            prompt_cache_dir: None,
-            kv_page_dir: None,
-            kv_pool_mib: None,
-            kv_page_kib: None,
-            moe_expert_cache_mib: None,
-            host_expert_cache_mib: None,
-            mimo2_prefill_chunk: None,
-            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
-            moe_fast_path: loki_engine::MoeFastPath::Auto,
-            max_materialize_bytes: None,
-            offload_mode: loki_engine::OffloadMode::Auto,
-            ram_budget_mib: None,
-            moe_host_cache_mib: None,
-            moe_expert_dir: None,
-            prefetch_slots: 0,
+            ..EngineOptions::default()
         };
         let engine = Engine::load(&model, options).unwrap();
         let cfg = ServerConfig {
@@ -2163,7 +2147,8 @@ mod tests {
             logit_bias: Vec::new(),
             logprobs: None,
         };
-        let (rx, guard) = crate::stream::spawn_generation(state.clone(), engine, gen_req, Vec::new(), None);
+        let (rx, guard) =
+            crate::stream::spawn_generation(state.clone(), engine, gen_req, Vec::new(), None);
         drop(rx);
         drop(guard);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

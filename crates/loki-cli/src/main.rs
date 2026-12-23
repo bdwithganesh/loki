@@ -61,7 +61,7 @@ struct Cli {
         default_value = "f16"
     )]
     kv_type: CliKvType,
-    /// VRAM budget in MiB used by the automatic GPU layer planner (default 12288; qwen4exp and muse-glimmer: 15360 on 16 GB cards; override for your GPU/VRAM budget).
+    /// VRAM budget in MiB used by the automatic GPU layer planner (default 12288; qwen4exp and muse-glimmer: 15360 on 16 GB cards; the low-memory profile caps the default at 8192; override for your GPU/VRAM budget).
     #[arg(
         long = "vram-budget-mib",
         global = true,
@@ -147,7 +147,7 @@ struct Cli {
     /// Host-RAM budget in MiB for the routed experts of the `mimo2`, `deepseek_v41` and
     /// `glm5-next` GPU backends. Experts outside VRAM are evaluated on the CPU from this tier.
     /// Omitted uses the memory that is available at load time minus a reserve of 1/6 of RAM (at
-    /// least 8 GiB); 0 disables the tier and streams every expert to the GPU; positive values (up
+    /// least 8 GiB); the low-memory profile caps the default at 1 GiB; 0 disables the tier and streams every expert to the GPU; positive values (up
     /// to 1 TiB) must fit at least one expert.
     #[arg(
         long = "host-expert-cache-mib",
@@ -193,7 +193,7 @@ struct Cli {
         default_value_t = CliSpeculative::default()
     )]
     speculative: CliSpeculative,
-    /// Maximum number of bytes materialized when loading SafeTensors or PyTorch .bin checkpoints (MiB; default: min(16 GiB, 25% of physical RAM), so ~3072 on a 12 GiB system; max 16384), and when converting PyTorch deflated storage / non-contiguous views. `loki convert` streams row/transform work without charging this budget. Zero-copy checkpoints ignore this budget.
+    /// Maximum number of bytes materialized when loading SafeTensors or PyTorch .bin checkpoints (MiB; default RAM-aware min(16 GiB, RAM/4); low-memory min(1 GiB, RAM/8); 1 GiB fallback when RAM is unknown), and when converting PyTorch deflated storage / non-contiguous views. Zero-copy checkpoints ignore this budget. Explicit values (including the historical 16384 = 16 GiB) remain allowed.
     #[arg(
         long = "max-materialize-mib",
         global = true,
@@ -202,6 +202,19 @@ struct Cli {
         value_name = "MIB"
     )]
     max_materialize_mib: Option<u64>,
+    /// Low-memory profile for 8-12 GB systems also running a desktop: caps RAM-aware host defaults (expert/Engram caches <= 1 GiB, materialization <= 1 GiB), lowers default VRAM budgets to <= 8 GiB and uses smaller prefill chunks. Auto-recommended/enabled on <= 12 GiB RAM; explicit --*-mib flags remain allowed.
+    #[arg(
+        long = "low-memory",
+        global = true,
+        env = "LOKI_LOW_MEMORY",
+        value_parser = parse_boolish,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        default_value_t = false,
+        value_name = "BOOL"
+    )]
+    low_memory: bool,
     /// Draft GGUF model for speculative decoding: path, catalog id, or file name inside --models-dir (used by --speculative auto|draft).
     #[arg(long = "draft-model", global = true, env = "LOKI_DRAFT_MODEL")]
     draft_model: Option<String>,
@@ -224,16 +237,16 @@ struct Cli {
     /// Disable DeepSeek-V4.1 Engram contributions (degraded zero-contribution text path).
     #[arg(long = "no-engram", global = true)]
     no_engram: bool,
-    /// DeepSeek-V4.1 Engram hot-row cache budget in MiB (0 disables the hot-row cache).
+    /// DeepSeek-V4.1 Engram hot-row cache budget in MiB (0 disables the hot-row cache; omitted uses the RAM-aware default min(2048, RAM/16), low-memory cap 256 MiB).
     #[arg(
         long = "engram-cache-mib",
         global = true,
         env = "LOKI_ENGRAM_CACHE_MIB",
-        default_value_t = loki::engine::DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB,
+        value_parser = parse_moe_expert_cache_mib,
         value_name = "MIB"
     )]
-    engram_cache_mib: u64,
-    /// DeepSeek-V4.1 routed-expert cache budget in MiB. CPU backend: recorded/reported (default 57344 MiB; experts are read via direct mmap demand paging). wgpu hybrid backend: optional override for the host-RAM expert budget (same as --host-expert-cache-mib, which takes precedence; 0 disables it; omitted uses the available memory).
+    engram_cache_mib: Option<u64>,
+    /// DeepSeek-V4.1 routed-expert cache budget in MiB. CPU backend: recorded/reported (omitted uses the RAM-aware default min(57344 MiB, RAM/8); experts are read via direct mmap demand paging). wgpu hybrid backend: optional override for the host-RAM expert LRU budget (same as --host-expert-cache-mib, which takes precedence; 0 disables it; omitted uses the RAM-aware default).
     #[arg(
         long = "expert-cache-mib",
         global = true,
@@ -242,15 +255,15 @@ struct Cli {
         value_name = "MIB"
     )]
     expert_cache_mib: Option<u64>,
-    /// DeepSeek-V4.1 prefill chunk size in tokens.
+    /// DeepSeek-V4.1 prefill chunk size in tokens (omitted uses 512, or 128 in low-memory mode).
     #[arg(
         long = "prefill-chunk",
         global = true,
         env = "LOKI_PREFILL_CHUNK",
-        default_value_t = loki::engine::DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK,
+        value_parser = parse_positive_usize,
         value_name = "N"
     )]
-    prefill_chunk: usize,
+    prefill_chunk: Option<usize>,
     /// DeepSeek-V4.1 expert I/O worker count (v1 mmap path; recorded/reported).
     #[arg(
         long = "expert-io-threads",
@@ -309,6 +322,27 @@ fn parse_moe_expert_cache_mib(s: &str) -> Result<u64, String> {
     })?;
     v.checked_mul(1024 * 1024)
         .ok_or_else(|| format!("MoE expert cache size {v} MiB is too large"))?;
+    Ok(v)
+}
+
+fn parse_boolish(s: &str) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "invalid boolean '{other}' (expected 1/true/yes/on or 0/false/no/off)"
+        )),
+    }
+}
+
+fn parse_positive_usize(s: &str) -> Result<usize, String> {
+    let v: usize = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid positive integer '{s}'"))?;
+    if v == 0 {
+        return Err("value must be positive (>= 1)".to_string());
+    }
     Ok(v)
 }
 
@@ -450,15 +484,16 @@ struct RuntimeFlags {
     moe_host_cache_mib: Option<u64>,
     moe_expert_dir: Option<PathBuf>,
     prefetch_slots: u32,
+    low_memory: bool,
     spec: SpecArgs,
     /// Optional multimodal `mmproj` vision projector path.
     mmproj: Option<PathBuf>,
     /// DeepSeek-V4.1 Engram companion path (explicit or env).
     deepseek_engram_table: Option<PathBuf>,
     deepseek_no_engram: bool,
-    deepseek_engram_cache_mib: u64,
+    deepseek_engram_cache_mib: Option<u64>,
     deepseek_expert_cache_mib: Option<u64>,
-    deepseek_prefill_chunk: usize,
+    deepseek_prefill_chunk: Option<usize>,
     deepseek_expert_io_threads: usize,
 }
 
@@ -504,10 +539,10 @@ impl RuntimeFlags {
         };
         loki::engine::DeepSeekLoadExtras {
             engram_table,
-            engram_cache_mib: Some(self.deepseek_engram_cache_mib),
+            engram_cache_mib: self.deepseek_engram_cache_mib,
             expert_cache_mib: self.deepseek_expert_cache_mib,
             no_engram,
-            prefill_chunk: Some(self.deepseek_prefill_chunk),
+            prefill_chunk: self.deepseek_prefill_chunk,
             expert_io_threads: Some(self.deepseek_expert_io_threads),
         }
     }
@@ -1144,6 +1179,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             moe_host_cache_mib: rt.moe_host_cache_mib,
             moe_expert_dir: rt.moe_expert_dir.clone(),
             prefetch_slots: rt.prefetch_slots,
+            low_memory: rt.low_memory,
         },
         &extras,
     )
@@ -1396,6 +1432,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         moe_host_cache_mib: rt.moe_host_cache_mib,
         moe_expert_dir: rt.moe_expert_dir.clone(),
         prefetch_slots: rt.prefetch_slots,
+        low_memory: rt.low_memory,
         deepseek,
     };
     serve::serve(config).await
@@ -1613,7 +1650,7 @@ fn cmd_convert(args: ConvertArgs, models_dir: &Path, rt: RuntimeFlags) -> Result
         force: args.force,
         max_materialize_bytes: rt
             .max_materialize_bytes
-            .unwrap_or_else(loki::formats::default_max_materialize_bytes),
+            .unwrap_or_else(|| loki::formats::memory::default_materialize_bytes(rt.low_memory)),
     };
     let report = loki::formats::convert_to_gguf(&input, &output, &opts)
         .with_context(|| format!("failed to convert {}", input.display()))?;
@@ -1671,6 +1708,7 @@ fn cpu_validation_runtime(mut rt: RuntimeFlags) -> RuntimeFlags {
     rt.moe_host_cache_mib = None;
     rt.moe_expert_dir = None;
     rt.prefetch_slots = 0;
+    // Keep `low_memory`: it is a CLI-level budget profile, not a GPU-only flag.
     rt.spec = SpecArgs::off();
     rt
 }
@@ -2074,6 +2112,7 @@ async fn main() -> Result<()> {
         moe_host_cache_mib: cli.moe_host_cache_mib,
         moe_expert_dir: cli.moe_expert_dir,
         prefetch_slots: cli.prefetch_slots.unwrap_or(0),
+        low_memory: cli.low_memory || truthy_env("LOKI_LOW_MEMORY"),
         spec: SpecArgs::off(),
         mmproj: cli.mmproj,
         deepseek_engram_table: cli.engram_table,
@@ -2684,13 +2723,14 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
             spec: SpecArgs::off(),
             mmproj: None,
             deepseek_engram_table: None,
             deepseek_no_engram: false,
-            deepseek_engram_cache_mib: 64,
+            deepseek_engram_cache_mib: Some(64),
             deepseek_expert_cache_mib: Some(1024),
-            deepseek_prefill_chunk: 128,
+            deepseek_prefill_chunk: Some(128),
             deepseek_expert_io_threads: 4,
         }
     }
@@ -2856,19 +2896,33 @@ mod tests {
             Some(Path::new("engram.ninfer"))
         );
         assert!(cli.no_engram);
-        assert_eq!(cli.engram_cache_mib, 64);
+        assert_eq!(cli.engram_cache_mib, Some(64));
         assert_eq!(cli.expert_cache_mib, Some(1024));
-        assert_eq!(cli.prefill_chunk, 128);
+        assert_eq!(cli.prefill_chunk, Some(128));
         assert_eq!(cli.expert_io_threads, 4);
 
         let defaults =
             Cli::try_parse_from(["loki", "run", "model.ninfer", "--prompt", "hi"]).unwrap();
         assert_eq!(defaults.engram_table, None);
         assert!(!defaults.no_engram);
-        assert_eq!(defaults.engram_cache_mib, 2048);
+        // Omitted caches/chunks use the RAM-aware/low-memory engine defaults.
+        assert_eq!(defaults.engram_cache_mib, None);
         assert_eq!(defaults.expert_cache_mib, None);
-        assert_eq!(defaults.prefill_chunk, 512);
+        assert_eq!(defaults.prefill_chunk, None);
         assert_eq!(defaults.expert_io_threads, 8);
+    }
+
+    #[test]
+    fn low_memory_flag_parses_with_boolish_values_and_env() {
+        let on = Cli::try_parse_from(["loki", "--low-memory", "models"]).unwrap();
+        assert!(on.low_memory);
+        let eq = Cli::try_parse_from(["loki", "--low-memory=0", "models"]).unwrap();
+        assert!(!eq.low_memory);
+        let off = Cli::try_parse_from(["loki", "models"]).unwrap();
+        assert!(!off.low_memory);
+        assert_eq!(parse_boolish("yes"), Ok(true));
+        assert_eq!(parse_boolish("off"), Ok(false));
+        assert!(parse_boolish("maybe").is_err());
     }
 
     #[test]

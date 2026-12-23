@@ -919,6 +919,9 @@ pub struct Glm5NextGpuOptions {
     pub expert_cache_mib: Option<u64>,
     pub host_expert_cache_mib: Option<u64>,
     pub prefetch: bool,
+    /// Low-memory profile: caps the automatic host cache at 1 GiB and the
+    /// default VRAM budget at 8 GiB.
+    pub low_memory: bool,
 }
 
 impl Default for Glm5NextGpuOptions {
@@ -928,6 +931,7 @@ impl Default for Glm5NextGpuOptions {
             expert_cache_mib: None,
             host_expert_cache_mib: None,
             prefetch: true,
+            low_memory: false,
         }
     }
 }
@@ -2579,9 +2583,9 @@ impl Glm5NextGpuShared {
             max_storage_bind,
         )?;
         // ---- budget and cache sizing ----
-        let effective_budget_mib = options
-            .vram_budget_mib
-            .unwrap_or(DEFAULT_GLM5_VRAM_BUDGET_MIB);
+        let effective_budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
+            crate::memory::default_vram_budget_mib(DEFAULT_GLM5_VRAM_BUDGET_MIB, options.low_memory)
+        });
         if effective_budget_mib == 0 {
             return Err(EngineError::UnsupportedFeature(
                 "glm5-next gpu: --vram-budget-mib must be positive".into(),
@@ -2765,7 +2769,7 @@ impl Glm5NextGpuShared {
         }
         let host_mib = options
             .host_expert_cache_mib
-            .unwrap_or_else(default_host_expert_budget_mib);
+            .unwrap_or_else(|| default_host_expert_budget_mib(options.low_memory));
         if explicit_host && mib(host_mib) < min_host_bytes {
             return Err(EngineError::UnsupportedFeature(format!(
                 "glm5-next gpu: --host-expert-cache-mib {host_mib} is smaller than one expert ({min_host_bytes} bytes)"
@@ -3997,7 +4001,11 @@ impl Glm5NextGpuRunner {
         // Only the streaming path packs experts into the staging arena.
         let staging =
             if shared.host.is_none() && shared.layout_info.active_expert_bytes_per_slot > 0 {
-                vec![0u8; top_k * shared.slot_bytes]
+                crate::host_cache::try_zeroed_bytes(
+                    top_k * shared.slot_bytes,
+                    "glm5-next expert staging",
+                )
+                .map_err(|e| EngineError::Inference(format!("glm5-next gpu: {e}")))?
             } else {
                 Vec::new()
             };
@@ -4607,6 +4615,16 @@ impl Glm5NextHybridRunner {
         self.gpu
             .state_bytes_at(capacity)
             .saturating_add(self.cpu.state_bytes_at(capacity))
+    }
+
+    /// Per-slot GPU-prefix state bytes at the runner capacity.
+    pub fn gpu_state_bytes(&self) -> usize {
+        self.gpu.state_bytes_at(self.capacity)
+    }
+
+    /// Per-slot host CPU-tail state bytes at the runner capacity.
+    pub fn cpu_state_bytes(&self) -> usize {
+        self.cpu.state_bytes_at(self.capacity)
     }
 
     pub fn logits(&self) -> &[f32] {

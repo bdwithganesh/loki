@@ -52,9 +52,19 @@ impl FullLayerState {
             .and_then(|n| n.checked_mul(v_row.len()))
             .ok_or_else(state_overflow)?;
         if self.k.len() < k_need {
+            self.k.try_reserve(k_need - self.k.len()).map_err(|e| {
+                EngineError::Inference(format!(
+                    "mimo2 KV cache growth to {k_need} values failed: {e}; reduce --ctx-size / --max-concurrency"
+                ))
+            })?;
             self.k.resize(k_need, 0.0);
         }
         if self.v.len() < v_need {
+            self.v.try_reserve(v_need - self.v.len()).map_err(|e| {
+                EngineError::Inference(format!(
+                    "mimo2 KV cache growth to {v_need} values failed: {e}; reduce --ctx-size / --max-concurrency"
+                ))
+            })?;
             self.v.resize(v_need, 0.0);
         }
         let k_off = pos * k_row.len();
@@ -92,14 +102,35 @@ impl SwaLayerState {
         Self::with_rows(cfg, cfg.swa_span)
     }
 
+    #[cfg(test)]
     fn with_rows(cfg: &Mimo2Config, rows: usize) -> Self {
-        let k_row = cfg.kv_swa * cfg.head_dim;
-        let v_row = cfg.kv_swa * cfg.v_head_dim;
+        Self::try_with_rows(cfg, rows).expect("mimo2 test sliding KV allocation")
+    }
+
+    fn try_with_rows(cfg: &Mimo2Config, rows: usize) -> Result<Self, EngineError> {
+        let k_row = cfg.kv_swa.saturating_mul(cfg.head_dim);
+        let v_row = cfg.kv_swa.saturating_mul(cfg.v_head_dim);
         let rows = rows.max(1);
-        Self {
-            k: vec![0.0; rows * k_row].into_boxed_slice(),
-            v: vec![0.0; rows * v_row].into_boxed_slice(),
-        }
+        let k_len = rows.checked_mul(k_row).ok_or_else(state_overflow)?;
+        let v_len = rows.checked_mul(v_row).ok_or_else(state_overflow)?;
+        let mut k = Vec::new();
+        k.try_reserve_exact(k_len).map_err(|e| {
+            EngineError::Inference(format!(
+                "mimo2 sliding KV ring allocation failed for {k_len} values: {e}; reduce --ctx-size / --max-concurrency"
+            ))
+        })?;
+        k.resize(k_len, 0.0);
+        let mut v = Vec::new();
+        v.try_reserve_exact(v_len).map_err(|e| {
+            EngineError::Inference(format!(
+                "mimo2 sliding KV ring allocation failed for {v_len} values: {e}; reduce --ctx-size / --max-concurrency"
+            ))
+        })?;
+        v.resize(v_len, 0.0);
+        Ok(Self {
+            k: k.into_boxed_slice(),
+            v: v.into_boxed_slice(),
+        })
     }
 
     fn reset(&mut self) {
@@ -144,7 +175,7 @@ pub struct SlotState {
 
 impl SlotState {
     pub fn new(cfg: &Mimo2Config) -> Self {
-        Self::with_capacity_rows(cfg, cfg.swa_span)
+        Self::try_with_capacity_rows(cfg, cfg.swa_span).expect("mimo2 test KV state allocation")
     }
 
     /// Allocate each sliding ring with `min(capacity, swa_span)` rows (the
@@ -152,22 +183,33 @@ impl SlotState {
     /// `capacity < swa_span` only positions `< capacity` are ever stored, so
     /// the `pos % swa_span` ring index always lands inside the shorter ring.
     pub fn new_for_capacity(cfg: &Mimo2Config, capacity: usize) -> Self {
-        Self::with_capacity_rows(cfg, capacity.min(cfg.swa_span))
+        Self::try_new_for_capacity(cfg, capacity).expect("mimo2 test KV state allocation")
     }
 
-    fn with_capacity_rows(cfg: &Mimo2Config, swa_rows: usize) -> Self {
-        let mut full = Vec::with_capacity(cfg.text_layers);
-        let mut swa = Vec::with_capacity(cfg.text_layers);
+    /// Fallible per-slot state allocation for `capacity` positions.
+    pub fn try_new_for_capacity(cfg: &Mimo2Config, capacity: usize) -> Result<Self, EngineError> {
+        Self::try_with_capacity_rows(cfg, capacity.min(cfg.swa_span))
+    }
+
+    fn try_with_capacity_rows(cfg: &Mimo2Config, swa_rows: usize) -> Result<Self, EngineError> {
+        let mut full = Vec::new();
+        full.try_reserve_exact(cfg.text_layers).map_err(|e| {
+            EngineError::Inference(format!("mimo2 KV layer table allocation failed: {e}"))
+        })?;
+        let mut swa = Vec::new();
+        swa.try_reserve_exact(cfg.text_layers).map_err(|e| {
+            EngineError::Inference(format!("mimo2 KV layer table allocation failed: {e}"))
+        })?;
         for layer in 0..cfg.text_layers {
             if cfg.is_swa(layer) {
                 full.push(None);
-                swa.push(Some(SwaLayerState::with_rows(cfg, swa_rows)));
+                swa.push(Some(SwaLayerState::try_with_rows(cfg, swa_rows)?));
             } else {
                 full.push(Some(FullLayerState::new()));
                 swa.push(None);
             }
         }
-        Self { full, swa }
+        Ok(Self { full, swa })
     }
 
     pub fn reset(&mut self) {
@@ -192,7 +234,7 @@ impl SlotState {
     /// Full layers reserve `capacity` rows; sliding layers reserve
     /// `min(capacity, swa_span)` rows.
     pub fn byte_size(&self, cfg: &Mimo2Config, capacity: usize) -> usize {
-        self.byte_size_from_layer(cfg, capacity, 0)
+        Self::byte_size_from_layer(self, cfg, capacity, 0)
     }
 
     /// Exact resident bytes for layers `start_layer..cfg.text_layers`.
@@ -202,28 +244,61 @@ impl SlotState {
         capacity: usize,
         start_layer: usize,
     ) -> usize {
-        let full_row = cfg
-            .kv_full
-            .saturating_mul(cfg.head_dim.saturating_add(cfg.v_head_dim))
-            .saturating_mul(std::mem::size_of::<f32>());
-        let swa_row = cfg
-            .kv_swa
-            .saturating_mul(cfg.head_dim.saturating_add(cfg.v_head_dim))
-            .saturating_mul(std::mem::size_of::<f32>());
         let start = start_layer.min(cfg.text_layers);
         let full_layers = self.full[start..].iter().flatten().count();
         let swa_layers = self.swa[start..].iter().flatten().count();
-        let full_bytes = full_layers
-            .checked_mul(capacity)
-            .and_then(|v| v.checked_mul(full_row))
-            .unwrap_or(usize::MAX);
-        let swa_positions = capacity.min(cfg.swa_span);
-        let swa_bytes = swa_layers
-            .checked_mul(swa_positions)
-            .and_then(|v| v.checked_mul(swa_row))
-            .unwrap_or(usize::MAX);
-        full_bytes.saturating_add(swa_bytes)
+        state_layers_bytes(cfg, capacity, full_layers, swa_layers)
     }
+}
+
+/// Exact resident bytes for `full_layers` full-attention layers and
+/// `swa_layers` sliding-window layers at `capacity` positions (no allocation).
+pub fn state_layers_bytes(
+    cfg: &Mimo2Config,
+    capacity: usize,
+    full_layers: usize,
+    swa_layers: usize,
+) -> usize {
+    let full_row = cfg
+        .kv_full
+        .saturating_mul(cfg.head_dim.saturating_add(cfg.v_head_dim))
+        .saturating_mul(std::mem::size_of::<f32>());
+    let swa_row = cfg
+        .kv_swa
+        .saturating_mul(cfg.head_dim.saturating_add(cfg.v_head_dim))
+        .saturating_mul(std::mem::size_of::<f32>());
+    let full_bytes = full_layers
+        .checked_mul(capacity)
+        .and_then(|v| v.checked_mul(full_row))
+        .unwrap_or(usize::MAX);
+    let swa_positions = capacity.min(cfg.swa_span);
+    let swa_bytes = swa_layers
+        .checked_mul(swa_positions)
+        .and_then(|v| v.checked_mul(swa_row))
+        .unwrap_or(usize::MAX);
+    full_bytes.saturating_add(swa_bytes)
+}
+
+/// Exact resident bytes for one slot's text-layer state at `capacity`
+/// positions without allocating the state.
+pub fn state_bytes_for(cfg: &Mimo2Config, capacity: usize) -> usize {
+    state_bytes_from_layer(cfg, capacity, 0)
+}
+
+/// Exact resident bytes for text layers `start_layer..cfg.text_layers` at
+/// `capacity` positions without allocating the state (hybrid CPU tail).
+pub fn state_bytes_from_layer(cfg: &Mimo2Config, capacity: usize, start_layer: usize) -> usize {
+    let start = start_layer.min(cfg.text_layers);
+    let mut full_layers = 0usize;
+    let mut swa_layers = 0usize;
+    for layer in start..cfg.text_layers {
+        if cfg.is_swa(layer) {
+            swa_layers += 1;
+        } else {
+            full_layers += 1;
+        }
+    }
+    state_layers_bytes(cfg, capacity, full_layers, swa_layers)
 }
 
 #[cfg(test)]

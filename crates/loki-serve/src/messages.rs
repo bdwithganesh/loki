@@ -963,7 +963,13 @@ pub async fn messages(
     };
     let permit = state.acquire_slot_permit().await;
     state.begin_request(&rid.0, prepared.prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, prepared.images, Some(permit));
+    let (rx, guard) = spawn_generation(
+        state.clone(),
+        engine,
+        gen_req,
+        prepared.images,
+        Some(permit),
+    );
     if streaming {
         anthropic_sse_stream(
             rx,

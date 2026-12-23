@@ -12,6 +12,7 @@ use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     HostExperts, RoutedExpert,
 };
+use crate::memory::{effective_low_memory, HostMemory};
 use crate::minimaxm3::config::MinimaxM3Config;
 #[cfg(feature = "gpu")]
 use crate::minimaxm3::gpu::{DenseGpu, ExpertInputs};
@@ -51,7 +52,10 @@ pub struct ExpertCacheStats {
 /// Expert budget used when the caller does not set one: the memory left after
 /// the system reserve and the weights that every token reads.
 /// With `dense_on_gpu` those are only the token embeddings.
-pub fn default_expert_cache_mib(gguf: &GgufFile, dense_on_gpu: bool) -> u64 {
+pub fn default_expert_cache_mib(gguf: &GgufFile, dense_on_gpu: bool, low_memory: bool) -> u64 {
+    if effective_low_memory(&HostMemory::cached(), low_memory) {
+        return default_host_expert_budget_mib(true);
+    }
     let dense: u64 = gguf
         .tensors()
         .iter()
@@ -64,7 +68,7 @@ pub fn default_expert_cache_mib(gguf: &GgufFile, dense_on_gpu: bool) -> u64 {
         })
         .map(|tensor| tensor.byte_len)
         .sum();
-    default_host_expert_budget_mib().saturating_sub(dense.div_ceil(MIB))
+    default_host_expert_budget_mib(false).saturating_sub(dense.div_ceil(MIB))
 }
 
 fn read_vec(gguf: &GgufFile, name: &str, expected: usize) -> Result<Vec<f32>, EngineError> {

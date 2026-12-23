@@ -22,7 +22,6 @@ pub mod gpu_lru;
 pub mod grammar;
 pub mod host_cache;
 mod host_experts;
-mod host_memory;
 mod kv_page;
 pub mod lookahead;
 mod math_ops;
@@ -49,6 +48,9 @@ pub mod synth_moe;
 mod test_support;
 pub mod vision;
 pub mod weights;
+
+/// Shared RAM-aware host budget helpers (re-exported from `loki-formats`).
+pub use loki_formats::memory;
 
 pub use chat::{
     prompt_ends_with_open_think, render_chat_template, render_muse_glimmer_template,

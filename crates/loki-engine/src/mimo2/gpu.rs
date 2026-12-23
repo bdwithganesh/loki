@@ -62,9 +62,13 @@ pub struct Mimo2GpuOptions {
     /// every VRAM miss across the bus instead; explicit positive values must
     /// fit at least one expert; GPU/hybrid only).
     pub host_expert_cache_mib: Option<u64>,
-    /// Batched prompt prefill chunk size in tokens (`None` uses 16; `1`
-    /// disables batched prefill, values above 32 are rejected).
+    /// Batched prompt prefill chunk size in tokens (`None` uses 16, or 4 in
+    /// low-memory mode; `1` disables batched prefill, values above 32 are
+    /// rejected).
     pub prefill_chunk: Option<usize>,
+    /// Low-memory profile: caps automatic host cache at 1 GiB and default
+    /// prefill chunk at 4 tokens.
+    pub low_memory: bool,
     pub fast_path: MoeFastPath,
     /// Test/tuning cap on VRAM expert-cache slots (0 = no cache).
     pub max_cache_slots: Option<u32>,
@@ -79,6 +83,7 @@ impl Default for Mimo2GpuOptions {
             expert_cache_mib: None,
             host_expert_cache_mib: None,
             prefill_chunk: None,
+            low_memory: false,
             fast_path: MoeFastPath::Auto,
             max_cache_slots: None,
             shard_slot_limit: None,
@@ -2061,6 +2066,7 @@ impl Mimo2GpuShared {
         shard_slot_limit: Option<u32>,
         host_expert_cache_mib: Option<u64>,
         prefill_chunk: usize,
+        low_memory: bool,
     ) -> Result<Arc<Self>, EngineError> {
         validate_runner_config(&cfg)?;
         if cfg.n_expert_used > 256 {
@@ -2070,7 +2076,8 @@ impl Mimo2GpuShared {
             )));
         }
         let explicit_host_cache = host_expert_cache_mib.is_some();
-        let host_cache_mib = host_expert_cache_mib.unwrap_or_else(default_host_expert_budget_mib);
+        let host_cache_mib =
+            host_expert_cache_mib.unwrap_or_else(|| default_host_expert_budget_mib(low_memory));
         if host_cache_mib > MAX_HOST_EXPERT_CACHE_MIB {
             return Err(gpu_err(format!(
                 "host expert cache budget {host_cache_mib} MiB exceeds the supported maximum {MAX_HOST_EXPERT_CACHE_MIB} MiB"
@@ -3743,7 +3750,9 @@ impl Mimo2GpuShared {
             mapped_at_creation: false,
         });
         let staging = if slot_bytes > 0 && raw_layout.is_some() {
-            vec![0u8; active_slots as usize * slot_bytes as usize]
+            let len = active_slots as usize * slot_bytes as usize;
+            crate::host_cache::try_zeroed_bytes(len, "mimo2 expert staging")
+                .map_err(|e| gpu_err(e.to_string()))?
         } else {
             Vec::new()
         };
@@ -4134,8 +4143,15 @@ impl Mimo2GpuRunner {
                 cfg.text_layers
             )));
         }
-        let budget_mib = options.vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+        let budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
+            crate::memory::default_vram_budget_mib(DEFAULT_VRAM_BUDGET_MIB, options.low_memory)
+        });
         let prefetch = options.fast_path != MoeFastPath::Off;
+        let prefill_chunk = options.prefill_chunk.unwrap_or(if options.low_memory {
+            crate::mimo2::LOW_MEMORY_PREFILL_CHUNK
+        } else {
+            DEFAULT_MIMO2_PREFILL_CHUNK
+        });
         let shared = Mimo2GpuShared::new(
             gguf,
             cfg,
@@ -4149,7 +4165,8 @@ impl Mimo2GpuRunner {
             options.max_cache_slots,
             options.shard_slot_limit,
             options.host_expert_cache_mib,
-            options.prefill_chunk.unwrap_or(DEFAULT_MIMO2_PREFILL_CHUNK),
+            prefill_chunk,
+            options.low_memory,
         )?;
         shared.create_runner()
     }
@@ -6152,10 +6169,17 @@ impl Mimo2HybridRunner {
                 cfg.text_layers
             )));
         }
-        let budget_mib = options.vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+        let budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
+            crate::memory::default_vram_budget_mib(DEFAULT_VRAM_BUDGET_MIB, options.low_memory)
+        });
         let prefetch = options.fast_path != MoeFastPath::Off;
         let cpu = Mimo2Runner::new(Arc::clone(&gguf), cfg.clone(), capacity)?;
         let cpu_kv_bytes = cpu.state_bytes_from_layer(capacity, split);
+        let prefill_chunk = options.prefill_chunk.unwrap_or(if options.low_memory {
+            crate::mimo2::LOW_MEMORY_PREFILL_CHUNK
+        } else {
+            DEFAULT_MIMO2_PREFILL_CHUNK
+        });
         let shared = Mimo2GpuShared::new(
             gguf,
             cfg.clone(),
@@ -6169,7 +6193,8 @@ impl Mimo2HybridRunner {
             options.max_cache_slots,
             options.shard_slot_limit,
             options.host_expert_cache_mib,
-            options.prefill_chunk.unwrap_or(DEFAULT_MIMO2_PREFILL_CHUNK),
+            prefill_chunk,
+            options.low_memory,
         )?;
         let gpu = shared.create_runner()?;
         Ok(Self {
@@ -6463,6 +6488,7 @@ pub(crate) fn mimo2_gpu_create_shared(
     cpu_kv_bytes: usize,
     host_expert_cache_mib: Option<u64>,
     prefill_chunk: usize,
+    low_memory: bool,
 ) -> Result<Arc<Mimo2GpuShared>, EngineError> {
     let prefetch = fast_path != MoeFastPath::Off;
     Mimo2GpuShared::new(
@@ -6479,6 +6505,7 @@ pub(crate) fn mimo2_gpu_create_shared(
         None,
         host_expert_cache_mib,
         prefill_chunk,
+        low_memory,
     )
 }
 
@@ -6934,6 +6961,7 @@ mod tests {
             None,
             Some(0),
             DEFAULT_MIMO2_PREFILL_CHUNK,
+            false,
         );
         match one {
             Ok(shared) => drop(shared),
@@ -6953,6 +6981,7 @@ mod tests {
             None,
             Some(0),
             DEFAULT_MIMO2_PREFILL_CHUNK,
+            false,
         );
         match two {
             Err(EngineError::Inference(msg)) => {
@@ -6977,6 +7006,7 @@ mod tests {
             None,
             Some(0),
             DEFAULT_MIMO2_PREFILL_CHUNK,
+            false,
         )
         .expect("two-slot load fits 7 MiB");
         let r0 = shared.create_runner().unwrap();

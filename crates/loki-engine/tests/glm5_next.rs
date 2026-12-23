@@ -1748,6 +1748,7 @@ fn glm5_gpu_budget_capacity_and_multislot_validation() {
             expert_cache_mib: Some(0),
             host_expert_cache_mib: Some(0),
             prefetch: false,
+            ..Glm5NextGpuOptions::default()
         },
     )
     .unwrap();

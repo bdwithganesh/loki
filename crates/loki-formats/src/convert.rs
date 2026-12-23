@@ -144,7 +144,7 @@ impl Default for ConvertOptions {
         Self {
             quant: ConvertQuant::Copy,
             force: false,
-            max_materialize_bytes: crate::DEFAULT_MAX_MATERIALIZE_BYTES,
+            max_materialize_bytes: crate::memory::default_materialize_bytes(false),
         }
     }
 }

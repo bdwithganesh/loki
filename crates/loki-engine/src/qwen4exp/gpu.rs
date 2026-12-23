@@ -233,7 +233,7 @@ fn storage_init(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffe
 fn host_copy(device: &wgpu::Device, bytes: &[u8]) -> Option<wgpu::Buffer> {
     use rayon::prelude::*;
     const PART: usize = 16 * 1024 * 1024;
-    let memory = crate::host_memory::available_memory_bytes()?;
+    let memory = crate::memory::HostMemory::query().available_bytes()?;
     if !device
         .features()
         .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
@@ -1053,7 +1053,7 @@ impl GpuExperts {
         let fits = supported
             && slots >= needed
             && largest.checked_mul(cfg.n_expert as u64)? <= max_binding_bytes;
-        let memory = crate::host_memory::available_memory_bytes()?;
+        let memory = crate::memory::HostMemory::query().available_bytes()?;
         (fits && memory >= host_bytes.saturating_add(HOST_MEMORY_RESERVE_BYTES)).then_some(slots)
     }
 
@@ -2773,7 +2773,9 @@ impl Qwen4ExpGpuShared {
         let min_cache = top_k
             .checked_mul(slot_bytes as u64)
             .ok_or_else(|| EngineError::Inference("minimum expert cache size overflow".into()))?;
-        let effective_budget_mib = vram_budget_mib.unwrap_or(DEFAULT_QWEN4_VRAM_BUDGET_MIB);
+        let effective_budget_mib = vram_budget_mib.unwrap_or_else(|| {
+            crate::memory::default_vram_budget_mib(DEFAULT_QWEN4_VRAM_BUDGET_MIB, false)
+        });
         if effective_budget_mib == 0 {
             return Err(EngineError::UnsupportedFeature(
                 "qwen4exp gpu: --vram-budget-mib must be positive".into(),

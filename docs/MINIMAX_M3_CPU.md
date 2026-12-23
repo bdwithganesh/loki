@@ -306,8 +306,8 @@ reads directly from the sharded mmap):
 These numbers are honest single-slot observations on a shared host, not a
 benchmark claim: the first prompt touches ~25 GB of routed experts across 57
 layers (5 tokens x 4 experts), so cold reads dominate; once the OS page cache
-holds those pages decode reaches ~1.2 tok/s. Enabling the default 32 GiB raw
-expert cache copies missed slices into host RAM (`26.8 MiB` each); it is
+holds those pages decode reaches ~1.2 tok/s. Enabling the RAM-aware default raw
+expert cache (the available RAM minus a reserve; 1 GiB on 12 GB systems) copies missed slices into host RAM (`26.8 MiB` each); it is
 correctness-verified bit-exact on synthetic and fixture models, not benchmarked
 on the 203.5 GB model here.
 

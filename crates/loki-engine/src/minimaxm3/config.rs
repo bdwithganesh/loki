@@ -555,7 +555,9 @@ impl MinimaxM3Config {
         self.state_bytes(1).unwrap_or(usize::MAX)
     }
 
-    /// Validate that `capacity` fits the CPU state budget.
+    /// Validate that `capacity` fits the numeric CPU state limits (positive,
+    /// <= [`MAX_CONTEXT_CAP`], <= [`MAX_STATE_BYTES`]). RAM-aware admission is
+    /// enforced by the engine/backend with the effective host memory profile.
     pub fn validate_capacity(&self, capacity: usize) -> Result<usize, EngineError> {
         if capacity == 0 {
             return Err(EngineError::Inference(

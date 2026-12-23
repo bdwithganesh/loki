@@ -221,7 +221,7 @@ Q3_K 94 / Q4_K 45 / Q5_K 2) on an RTX 4080 16 GB + 96 GB RAM.
   planner prefix that cannot fit the requested cache). Maximum accepted value
   matches the 256 GiB option bound.
 - `--host-expert-cache-mib N`: host-RAM expert tier budget in
-  MiB (`0` disables the heap tier; omitted = `min(32768, physical RAM / 8)`;
+  MiB (`0` disables the tier; omitted = available RAM minus the reserve, 1 GiB with `--low-memory`;
   maximum 1048576 MiB; explicit positive budget below one packed expert slot
   or for a model without raw MoE experts errors). Independent of the VRAM
   budget; rejected on the CPU `mimo2` backend and on non-`mimo2` architectures.

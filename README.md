@@ -685,6 +685,7 @@ flowchart LR
 | [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) | Small-model dense GPU decode speed: single-pass + prefetch encoding, warp-per-row kernels, measured before/after numbers, roofline speed target matrix and limits |
 | [`docs/PAGED_KV.md`](docs/PAGED_KV.md) | Paged/streamed GPU KV with disk tier, snapshots, metrics, limits |
 | [`docs/NATIVE_IO.md`](docs/NATIVE_IO.md) | Windows IOCP/overlapped I/O, multi-block pages, affinity, benchmarks |
+| [`docs/LOW_MEMORY.md`](docs/LOW_MEMORY.md) | 12 GB RAM baseline: RAM-aware default budget formulas, low-memory profile (`--low-memory`/`LOKI_LOW_MEMORY`), per-model/backend/quant tables, memory plan (`ModelInfo.memory`), safe state/convert guards and examples |
 | [`docs/OFFLOADING.md`](docs/OFFLOADING.md) | Unified tiered offload: `--offload-mode` (`cpu`, `gpu`, `gpu+ram`, `cpu+gpu`, `gpu+disk`, `cpu+disk`), host RAM LRU expert tier, NVMe expert record pack + prefetch ring, roofline planner, budgets, measured dense/synthetic benchmarks, limits |
 | [`docs/STORAGE_KINGSTON_GEN5.md`](docs/STORAGE_KINGSTON_GEN5.md) | Gen5 vs Gen4 NVMe measurements |
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Native installer/Packaging builds, signing, notarization |

@@ -752,6 +752,7 @@ fn engine_options(max_materialize_bytes: Option<u64>) -> EngineOptions {
         moe_host_cache_mib: None,
         moe_expert_dir: None,
         prefetch_slots: 0,
+        low_memory: false,
     }
 }
 
@@ -1976,6 +1977,9 @@ fn split_gguf_shards_and_directory_load_match_single_gguf() {
         let obj = single_cmp.as_object_mut().unwrap();
         obj.remove("path");
         obj.remove("file_bytes");
+        if let Some(memory) = obj.get_mut("memory").and_then(|v| v.as_object_mut()) {
+            memory.remove("disk_bytes");
+        }
     }
     for (label, eng) in [
         ("part1", &split_part1),
@@ -1991,6 +1995,9 @@ fn split_gguf_shards_and_directory_load_match_single_gguf() {
             let obj = v.as_object_mut().unwrap();
             obj.remove("path");
             obj.remove("file_bytes");
+            if let Some(memory) = obj.get_mut("memory").and_then(|v| v.as_object_mut()) {
+                memory.remove("disk_bytes");
+            }
         }
         assert_eq!(v, single_cmp, "{label}: ModelInfo fields");
         assert_generation_parity(eng, &single);

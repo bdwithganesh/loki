@@ -16,6 +16,19 @@ use crate::EngineError;
 /// Hard ceiling on KV cache allocation (bytes) to reject absurd `--ctx-size` values.
 const MAX_KV_BYTES: usize = 64 * 1024 * 1024 * 1024;
 
+/// Fallible zero-initialized allocation: reports a clean actionable error
+/// instead of aborting on allocation failure.
+fn alloc_zeroed<T: Clone + Default>(len: usize, what: &str) -> Result<Vec<T>, EngineError> {
+    let mut out: Vec<T> = Vec::new();
+    out.try_reserve_exact(len).map_err(|e| {
+        EngineError::Inference(format!(
+            "failed to allocate {len} elements for {what}: {e}; reduce --ctx-size / --max-concurrency or use a smaller model"
+        ))
+    })?;
+    out.resize(len, T::default());
+    Ok(out)
+}
+
 /// Maximum number of prompt tokens processed together by the CPU prefill path.
 pub(crate) const CPU_BATCH_MAX: usize = 32;
 
@@ -150,8 +163,8 @@ impl KvCache {
                     .and_then(|x| x.checked_mul(v_dim))
                     .ok_or_else(overflow)?;
                 KvStorage::F16 {
-                    k: vec![f16::ZERO; k_len],
-                    v: vec![f16::ZERO; v_len],
+                    k: alloc_zeroed(k_len, "KV cache K")?,
+                    v: alloc_zeroed(v_len, "KV cache V")?,
                 }
             }
             KvCacheType::Int8 => {
@@ -168,10 +181,10 @@ impl KvCache {
                     .and_then(|x| x.checked_mul(n_head_kv))
                     .ok_or_else(overflow)?;
                 KvStorage::Int8 {
-                    k: vec![0i8; k_len],
-                    v: vec![0i8; v_len],
-                    k_scales: vec![0.0f32; scales_len],
-                    v_scales: vec![0.0f32; scales_len],
+                    k: alloc_zeroed(k_len, "int8 KV cache K")?,
+                    v: alloc_zeroed(v_len, "int8 KV cache V")?,
+                    k_scales: alloc_zeroed(scales_len, "int8 KV K scales")?,
+                    v_scales: alloc_zeroed(scales_len, "int8 KV V scales")?,
                 }
             }
             KvCacheType::F32 => {
@@ -638,30 +651,32 @@ impl Scratch {
         let moe_pairs = if cfg.is_moe() { topk } else { 0 };
         let moe_act_len = mul(moe_pairs, ffe, "moe_act")?;
         let moe_tmp_len = mul(moe_pairs, cfg.n_embd, "moe_tmp")?;
+        let attn_k_len = mul(capacity, cfg.key_len, "attn_k_f32")?;
+        let attn_v_len = mul(capacity, cfg.value_len, "attn_v_f32")?;
         Ok(Self {
-            x: vec![0.0; cfg.n_embd],
-            norm: vec![0.0; cfg.n_embd],
-            q: vec![0.0; q_dim],
-            k: vec![0.0; kv_dim],
-            v: vec![0.0; v_dim],
-            attn: vec![0.0; o_dim],
-            attn_out: vec![0.0; cfg.n_embd],
-            ffn_gate: vec![0.0; ff],
-            ffn_up: vec![0.0; ff],
-            ffn_act: vec![0.0; ff],
-            ffn_out: vec![0.0; cfg.n_embd],
-            router: vec![0.0; ne.max(1)],
+            x: alloc_zeroed(cfg.n_embd, "runner x")?,
+            norm: alloc_zeroed(cfg.n_embd, "runner norm")?,
+            q: alloc_zeroed(q_dim, "runner q")?,
+            k: alloc_zeroed(kv_dim, "runner k")?,
+            v: alloc_zeroed(v_dim, "runner v")?,
+            attn: alloc_zeroed(o_dim, "runner attn")?,
+            attn_out: alloc_zeroed(cfg.n_embd, "runner attn_out")?,
+            ffn_gate: alloc_zeroed(ff, "runner ffn_gate")?,
+            ffn_up: alloc_zeroed(ff, "runner ffn_up")?,
+            ffn_act: alloc_zeroed(ff, "runner ffn_act")?,
+            ffn_out: alloc_zeroed(cfg.n_embd, "runner ffn_out")?,
+            router: alloc_zeroed(ne.max(1), "runner router")?,
             routes: Vec::new(),
-            moe_pair_expert: vec![0u32; moe_pairs],
-            moe_pair_token: vec![0u32; moe_pairs],
-            moe_weights: vec![0.0; moe_pairs],
+            moe_pair_expert: alloc_zeroed(moe_pairs, "runner moe_pair_expert")?,
+            moe_pair_token: alloc_zeroed(moe_pairs, "runner moe_pair_token")?,
+            moe_weights: alloc_zeroed(moe_pairs, "runner moe_weights")?,
             moe_pair_of: (0..moe_pairs as u32).collect(),
-            moe_act: vec![0.0; moe_act_len],
-            moe_tmp: vec![0.0; moe_tmp_len],
-            logits: vec![0.0; cfg.n_vocab],
-            scores: vec![0.0; capacity],
-            attn_k_f32: vec![0.0; mul(capacity, cfg.key_len, "attn_k_f32")?],
-            attn_v_f32: vec![0.0; mul(capacity, cfg.value_len, "attn_v_f32")?],
+            moe_act: alloc_zeroed(moe_act_len, "runner moe_act")?,
+            moe_tmp: alloc_zeroed(moe_tmp_len, "runner moe_tmp")?,
+            logits: alloc_zeroed(cfg.n_vocab, "runner logits")?,
+            scores: alloc_zeroed(capacity, "runner attention scores")?,
+            attn_k_f32: alloc_zeroed(attn_k_len, "runner attn_k_f32")?,
+            attn_v_f32: alloc_zeroed(attn_v_len, "runner attn_v_f32")?,
         })
     }
 }

@@ -162,7 +162,7 @@ impl MuseGlimmerRunner {
         let weights = RunnerWeights::load(&gguf, &cfg)?;
         let inv_freq = rope_inv_freq(cfg.rope_theta, cfg.rope_dim);
         let logits = vec![0.0f32; cfg.n_vocab];
-        let state = SlotState::new_range(&cfg, capacity, start_layer, cfg.n_layer);
+        let state = SlotState::try_new_range(&cfg, capacity, start_layer, cfg.n_layer)?;
         let scratch = Scratch::new(&cfg, capacity);
         Ok(Self {
             gguf,

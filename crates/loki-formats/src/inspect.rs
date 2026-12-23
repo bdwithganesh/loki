@@ -364,6 +364,7 @@ fn inspect_hf(path: &Path, entry: &Path, is_dir: bool) -> Result<ModelReport, Fo
     });
 
     let analysis = analyze_hf(model.as_ref());
+    let materialize_default = crate::memory::default_materialize_bytes(false);
     let mut warnings = Vec::new();
     let (loadable, hint) = match analysis {
         Ok(analysis) => {
@@ -371,11 +372,10 @@ fn inspect_hf(path: &Path, entry: &Path, is_dir: bool) -> Result<ModelReport, Fo
             name = Some(analysis.config.name.clone());
             // `analysis.warnings` already includes container warnings once.
             warnings = analysis.warnings;
-            let default_budget = crate::default_max_materialize_bytes();
-            if analysis.materialized_bytes > default_budget {
+            if analysis.materialized_bytes > materialize_default {
                 warnings.push(format!(
                     "requires materializing {} bytes, above the RAM-aware default {} byte budget",
-                    analysis.materialized_bytes, default_budget
+                    analysis.materialized_bytes, materialize_default
                 ));
                 (
                     false,
@@ -748,7 +748,7 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
                     legacy_v3_map::gib(needed)
                 ));
                 warnings.extend(plan.warnings.iter().cloned());
-                if needed > crate::default_max_materialize_bytes() {
+                if needed > crate::memory::default_materialize_bytes(false) {
                     hint = Some(format!(
                         "raise --max-materialize-mib to at least {} MiB for direct loading (materialization {needed} bytes), or run `loki convert <src> -o model.gguf`",
                         needed.div_ceil(1024 * 1024)

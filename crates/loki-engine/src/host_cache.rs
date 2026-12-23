@@ -74,6 +74,13 @@ pub fn try_pack_bytes(src: &[u8], what: &str) -> Result<Vec<u8>, HostCacheError>
     Ok(out)
 }
 
+/// Fallibly allocate a zero-initialized byte buffer (staging/host scratch).
+pub fn try_zeroed_bytes(len: usize, what: &str) -> Result<Vec<u8>, HostCacheError> {
+    let mut out = try_alloc_packed(len, what)?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
 /// Result of a successful load through the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InsertOutcome {

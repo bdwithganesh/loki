@@ -29,7 +29,10 @@ use loki_gguf::quant::{dot_row, tensor_byte_len};
 use loki_gguf::{GgmlType, GgufFile, TensorInfo};
 
 use crate::forward::{silu, SendPtr};
-use crate::host_memory::host_memory_bytes;
+use crate::memory::{
+    default_host_expert_cache_mib_for, effective_low_memory, HostMemory,
+    LOW_MEMORY_HOST_CACHE_CAP_MIB,
+};
 use crate::par::parallel_for;
 use crate::planner::MIB;
 use crate::EngineError;
@@ -61,8 +64,13 @@ const FALLBACK_BUDGET_MIB: u64 = 8_192;
 
 /// Automatic tier budget: the memory that is available now minus a reserve.
 /// Experts are allocated as they are loaded, so small models never use it all.
-pub(crate) fn default_host_expert_budget_mib() -> u64 {
-    host_expert_budget_mib_for(host_memory_bytes())
+/// The low-memory profile uses at most 1 GiB.
+pub(crate) fn default_host_expert_budget_mib(low_memory: bool) -> u64 {
+    let memory = HostMemory::cached();
+    if effective_low_memory(&memory, low_memory) {
+        return default_host_expert_cache_mib_for(&memory, LOW_MEMORY_HOST_CACHE_CAP_MIB, true, 1);
+    }
+    host_expert_budget_mib_for(memory.total_bytes().zip(memory.available_bytes()))
 }
 
 /// Budget for `(total, available)` physical bytes.

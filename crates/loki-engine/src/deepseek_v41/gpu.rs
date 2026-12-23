@@ -147,6 +147,9 @@ pub struct DeepSeekV41GpuOptions {
     /// Main container path used for direct positioned reads of routed-expert
     /// slices when streaming (falls back to mmap packing when absent).
     pub container_path: Option<PathBuf>,
+    /// Low-memory profile: caps the automatic host cache at 1 GiB and the
+    /// default VRAM budget at 8 GiB.
+    pub low_memory: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1589,7 +1592,7 @@ impl DeepSeekV41GpuShared {
 
         let host_cache_mib = options
             .host_expert_cache_mib
-            .unwrap_or_else(default_host_expert_budget_mib);
+            .unwrap_or_else(|| default_host_expert_budget_mib(options.low_memory));
         if host_cache_mib > MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB {
             return Err(unsupported(format!(
                 "host expert cache budget {host_cache_mib} MiB exceeds the supported maximum {MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB} MiB"
@@ -1624,9 +1627,12 @@ impl DeepSeekV41GpuShared {
         } else {
             None
         };
-        let vram_budget_mib = options
-            .vram_budget_mib
-            .unwrap_or(DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB);
+        let vram_budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
+            crate::memory::default_vram_budget_mib(
+                DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB,
+                options.low_memory,
+            )
+        });
         if vram_budget_mib == 0 {
             return Err(unsupported("VRAM budget must be positive"));
         }
@@ -4391,6 +4397,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
                 container_path: None,
+                low_memory: false,
             },
         )
         .unwrap();
@@ -4485,6 +4492,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
                 container_path: None,
+                low_memory: false,
             },
         )
         .unwrap();
@@ -4802,6 +4810,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(256),
                 container_path: None,
+                low_memory: false,
             },
         )
         .expect("gpu shared quant");
@@ -4814,6 +4823,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
                 container_path: None,
+                low_memory: false,
             },
         )
         .expect("gpu shared quant nocache");
@@ -4965,6 +4975,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
                 container_path: None,
+                low_memory: false,
             },
         )
         .unwrap();
@@ -5095,6 +5106,7 @@ mod tests {
             vram_budget_mib: vram,
             host_expert_cache_mib: host,
             container_path: None,
+            low_memory: false,
         };
         let err = match DeepSeekV41GpuShared::new(
             Arc::clone(&gguf),
@@ -5216,6 +5228,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
                 container_path: None,
+                low_memory: false,
             },
         )
         .expect("gpu shared");

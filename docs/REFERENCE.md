@@ -56,7 +56,7 @@ uses a metadata-only PyTorch view (no storage decompression or tensor gathers). 
   by the unchanged engine/tokenizer/GPU/MoE/slot-cache code. Dense weights are zero-copy mmap
   slices; non-adjacent MoE expert stacking, fused `gate_up_proj` splits and non-contiguous PyTorch
   views (gathered up to 256 MiB per tensor) materialize within `--max-materialize-mib`
-  (`LOKI_MAX_MATERIALIZE_MIB`, default 16384 MiB). PyTorch deflated storage decompression and
+  (`LOKI_MAX_MATERIALIZE_MIB`, RAM-aware default min(16 GiB, RAM/4); 1 GiB low-memory cap; explicit 16384 MiB remains allowed). PyTorch deflated storage decompression and
   non-contiguous gathers are charged against the remaining budget **before** each allocation
   (cumulative decompressed + gathered bytes across shards) and fail immediately with
   `MaterializationRequired` without partial extras; the hint points to `--max-materialize-mib` or
@@ -101,8 +101,8 @@ uses a metadata-only PyTorch view (no storage decompression or tensor gathers). 
   query/gate head reorders, beta/alpha row permutation, `a_log` de-interleave + `-exp`, `dt_bias`
   de-interleave, GDN conv channel/tap reorder, HC `down+inject` concats, gate/up expert
   de-interleave, MTP `eh_proj` row interleave, BF16→F32 casts and `+1` gain offsets),
-  materializing 14,611,213,824 bytes (13.61 GiB) inside the default 16 GiB `--max-materialize-mib`
-  budget while the Q8_0 PLE table (21.76 GiB) and routed down experts stay zero-copy. `loki
+  materializing 14,611,213,824 bytes (13.61 GiB) inside an explicit `--max-materialize-mib 16384`
+  budget (the RAM-aware default is a quarter of the RAM) while the Q8_0 PLE table (21.76 GiB) and routed down experts stay zero-copy. `loki
   inspect` reports components/objects/bindings/resources, adapter plan (consumed bindings,
   ignored vision/proposal bindings, output GGUF tensor count, materialization), loadability and
   warnings for every `.ninfer` (including the digest `(recorded, not verified)` caveat and a
@@ -1002,8 +1002,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `loki inspect` on a standalone companion validates its table/hot profile and keeps
   `loadable: false`. `--device gpu|auto` selects the explicit wgpu hybrid runner
   (`--gpu-layers all|auto`, `--vram-budget-mib`, `--host-expert-cache-mib`/`--expert-cache-mib`,
-  GPU host cache RAM-aware default min(57,344 MiB, RAM/2) / 8,192 MiB fallback; CPU
-  `--expert-cache-mib` default 57,344 MiB recorded); `--device cpu`/`--gpu-layers 0` keep this CPU
+  GPU host tier defaults to the available RAM minus a reserve / 1 GiB low-memory cap; CPU
+  `--expert-cache-mib` default min(57,344 MiB, RAM/8) recorded); `--device cpu`/`--gpu-layers 0` keep this CPU
   runner bit-identical. Partial `--gpu-layers 1..39`, `--kv-type int8`, paged KV,
   `--prompt-cache-dir`/snapshots, speculative/DSpark options, `--moe-expert-cache-mib`,
   `--moe-fast-path off`, packed `--moe-expert-format`, non-default `--gpu-weights` and vision
@@ -1168,7 +1168,8 @@ Custom files can be downloaded with
 #           --prompt-cache-dir DIR --slot-save-path DIR
 #           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
 #           --moe-expert-cache-mib MIB   (pool-only; upload ring budgeted additionally; 0 disables GPU MoE; default uses remaining VRAM budget)
-#           --host-expert-cache-mib MIB  (MiMo2/DeepSeek-V4.1 GPU host-RAM packed-expert LRU; omitted = RAM-aware default: MiMo2 min(32768, RAM/8), DeepSeek min(57344, RAM/2), 8192 fallback; 0 disables heap tier)
+#           --host-expert-cache-mib MIB  (MiMo2/DeepSeek-V4.1/GLM-5 GPU host-RAM packed-expert LRU; omitted = unified default available RAM minus a reserve of RAM/6 (at least 8 GiB); 1 GiB low-memory cap; 0 disables heap tier)
+#           --low-memory                 (12 GB baseline profile: <=1 GiB host/Engram caches, <=1 GiB materialization, <=8 GiB default VRAM, smaller prefill chunks; auto on <=12 GiB RAM; env LOKI_LOW_MEMORY)
 #           --mimo2-prefill-chunk N      (mimo2 GPU batched-prefill chunk 1..=32; default 16; 1 = sequential)
 #           --moe-fast-path auto|off     (auto: device-routed complete fast path or layer-pinned partial prefix; off: legacy host routing, no pinning/preload)
 #           --moe-expert-format auto|raw|f16|f32|q8_0   (auto: raw expert blocks when supported)
@@ -2422,7 +2423,7 @@ helpers; RTX 4080 zero GPU adapter skips; 174 GPU/env no-adapter skip lines with
 unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next CPU/GPU + DeepSeek-V4.1 CPU/GPU + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU + serving parsers counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 27 [18 lib + 9 `formats_cli`], `loki-engine` 689 passed + 1 ignored [552 lib passed +
+`loki-cli` 28 [19 lib + 9 `formats_cli`], `loki-engine` 690 passed + 1 ignored [553 lib passed +
 1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests, 6 GLM-5 GPU kernel units, GLM
 auto-fallback validation, Muse error-scope/OOM unit tests,
 fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 16
