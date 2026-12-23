@@ -25,7 +25,7 @@ struct Cli {
     /// Directory holding downloaded GGUF models.
     #[arg(long, global = true, env = "LOKI_MODELS_DIR", default_value = "models")]
     models_dir: PathBuf,
-    /// Compute device: auto (GPU/hybrid when available; CPU fallback only when no adapter is available), cpu, or gpu. `minimaxm31_sakura` is CPU-only (`gpu` is rejected on run/serve/chat/bench; `info`/`tokenize` always validate on CPU).
+    /// Compute device: auto (GPU/hybrid when available; CPU fallback only when no adapter is available), cpu, or gpu. `info`/`tokenize` always validate on CPU.
     #[arg(
         long,
         global = true,

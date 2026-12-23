@@ -2469,24 +2469,13 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**1102 passing unit/integration tests and doctests; 2 ignored
-helpers; RTX 4080 zero GPU adapter skips; 174 GPU/env no-adapter skip lines with real-model env vars
-unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next CPU/GPU + DeepSeek-V4.1 CPU/GPU + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU + serving parsers + compatibility-matrix counts:
-`loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
-`legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 28 [19 lib + 9 `formats_cli`], `loki-engine` 690 passed + 1 ignored [553 lib passed +
-1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests, 6 GLM-5 GPU kernel units, GLM
-auto-fallback validation, Muse error-scope/OOM unit tests, adapter option/draft validation,
-fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 17
-`deepseek_v41`, 16 `formats`, 13 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 6
-`glm5_next_real`, 1 `glm5_next_real_hybrid`, 28 `mimo2`, 12 `minimaxm3`, 23 `muse_glimmer`, 14 `qwen4exp`], `loki-gguf` 101
-passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
-`llama4_pre`], `loki-registry` 4, `loki-serve` 91 [66 baseline + 25 serving tests: 11 output-parser
-tests (`output.rs`: ATEM/DSML streaming parity, malformed/oversized passthrough, XML unescape),
-stream panic conversion, memory guardrails, 2 lib API/admission tests, all-adapter `/props`,
-6 OpenAI Muse/DSML/reasoning tests, 2 Anthropic Muse tests, oversized JSON parser bound],
-`loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
-parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
+1235 unit tests, integration tests and doctests pass and 2 helpers are ignored (with them: `loki-engine` 771,
+`loki-formats` 127, `loki-gguf` 106, `loki-serve` 104, `loki-io` 74 and 2 doctests, `loki-cli` 33,
+`loki-tokenizer` 16, `loki-registry` 4). Tests that need a GPU skip without an adapter, and tests
+that need a real model skip without its environment variable (for example `LOKI_QWEN4EXP_MODEL`).
+
+The following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
+parity, dequant-exactness, masked-tail, and env-override tests (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,
 active-backend dequant, AVX-512 f32 row dot/selector, ignored `bench_dot_backends`), the

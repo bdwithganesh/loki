@@ -346,9 +346,11 @@ impl Tokenizer {
             byte_decoder.insert(*c, b as u8);
         }
 
+        // MiniMax files do not say that a text starts with BOS. The chat template
+        // writes it, and without it the model does not continue a text sensibly.
         let add_bos = gguf
             .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or(false);
+            .unwrap_or(pre_type == "minimax-m2");
         let add_eos = gguf
             .get_bool("tokenizer.ggml.add_eos_token")
             .unwrap_or(false);
@@ -1169,6 +1171,9 @@ mod tests {
             tok.decode(&[think, think_end], false),
             "<mm:think></mm:think>"
         );
+        // Raw prompts start with BOS although the metadata does not mention it.
+        assert_eq!(tok.encode_raw("a")[0], tok.bos_token_id().unwrap());
+        assert_eq!(tok.encode_raw("a")[1..], tok.encode("a"));
     }
 
     #[test]

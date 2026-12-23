@@ -728,7 +728,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 1102 unit/integration tests and doctests passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL, the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL, the deepseek_v41 wgpu hybrid smoke/speed test via LOKI_DEEPSEEK_V41_MODEL/LOKI_DEEPSEEK_V41_ENGRAM, and LOKI_GLM5_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (174 skip lines with real-model env vars unset and --nocapture)
+cargo test --workspace          # 1235 tests and doctests pass (2 ignored helpers); GPU tests skip without an adapter, real-model tests without their LOKI_*_MODEL variables
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1080 pass, 174 skip lines)
 cargo build --release -p loki-cli
 ```

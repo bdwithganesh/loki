@@ -390,6 +390,11 @@ Deviations from the original design notes:
 - The golden tiny fixture uses f16 K/V state (as specified for the real
   backend), so its maximum absolute logit error vs the f32 PyTorch reference is
   7.02e-4 rather than 2e-4; this is well inside the 5e-3 F16-KV tolerance.
+- Raw prompts (`run --prompt`, `/v1/completions`) start with the BOS token
+  `]~!b[`, although the file does not ask for it: without it the first
+  predictions make no sense. Even so the Q3_K_M file loses the thread of raw text
+  after a sentence, and a second engine does the same with the same prompts. Use
+  chat, where the model answers well.
 - Minijinja's built-in `tojson` HTML-escapes strings and sorts keys without
   `preserve_order`; the implementation enables `preserve_order` and uses the
   shared Python-`json.dumps`-compatible `tojson` filter for all templates with

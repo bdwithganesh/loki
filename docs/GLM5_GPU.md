@@ -134,7 +134,7 @@ VRAM and 96 GB RAM.
   because the dedicated runner does not execute the generic offload policy;
   the GPU placement is reported honestly in `glm5_next.gpu`.
 - The CLI `--gpu-layers` guard no longer rejects `glm5-next` (nor the other
-  GPU-capable backends); only `minimaxm31_sakura` remains CPU-only.
+  GPU-capable backends).
 
 ## Execution design
 
