@@ -212,6 +212,25 @@ impl SlotState {
         Ok(Self { full, swa })
     }
 
+    /// Fit the sliding rings to `capacity` positions, which is not below the
+    /// current one. A ring of another length has not wrapped around yet, so its
+    /// rows stay where they are; the full layers grow with the sequence.
+    pub fn resize(&mut self, cfg: &Mimo2Config, capacity: usize) {
+        let rows = capacity.min(cfg.swa_span).max(1);
+        for ring in self.swa.iter_mut().flatten() {
+            for (values, row) in [
+                (&mut ring.k, cfg.kv_swa * cfg.head_dim),
+                (&mut ring.v, cfg.kv_swa * cfg.v_head_dim),
+            ] {
+                if values.len() != rows * row {
+                    let mut resized = std::mem::take(values).into_vec();
+                    resized.resize(rows * row, 0.0);
+                    *values = resized.into_boxed_slice();
+                }
+            }
+        }
+    }
+
     pub fn reset(&mut self) {
         for state in self.full.iter_mut().flatten() {
             state.reset();

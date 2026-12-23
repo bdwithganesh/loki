@@ -938,7 +938,7 @@ fn qwen4exp_synthetic_gpu_runner_matches_cpu() {
     assert!(shared.layout().expert_cache_slots >= cfg.n_expert_used);
     assert!(shared.layout().dense_vram_bytes > 0);
     let mut gpu = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 8).unwrap();
-    assert_eq!(gpu.kv_type_label(), "f32");
+    assert_eq!(gpu.kv_type_label(), "f16");
     assert_eq!(gpu.position(), 0);
     assert_eq!(gpu.capacity(), 8);
     // The GPU state also holds rings of recent inputs for `rewind`.
@@ -1293,6 +1293,47 @@ fn qwen4exp_synthetic_gpu_speculation_matches_sequential_decode() {
         }
         assert_eq!(runner.tokens(), &text);
         assert!(!greedy_text || compared.get() > 100, "{compared:?}");
+    }
+}
+
+/// A sequence that outgrows the reserved context continues in larger buffers with
+/// the logits of a runner that had the room from the start.
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_context_grows_with_the_sequence() {
+    use loki_engine::qwen4exp::Qwen4ExpGpuRunner;
+    const LENGTH: usize = 40;
+    let test = "qwen4exp_synthetic_gpu_context_grows_with_the_sequence";
+    let (Some(roomy), Some(shared)) = (drafting_shared(test, 48), drafting_shared(test, 8)) else {
+        return;
+    };
+    let text: Vec<u32> = (0..LENGTH as u32).map(|i| (i * 23 + 5) % 61).collect();
+    let mut reference = Qwen4ExpGpuRunner::from_shared(roomy, 48).unwrap();
+    let rows: Vec<Vec<f32>> = (0..LENGTH)
+        .map(|pos| reference.forward_token(text[pos], pos).unwrap().to_vec())
+        .collect();
+
+    let mut runner = Qwen4ExpGpuRunner::from_shared(shared, 8).unwrap();
+    let small = runner.kv_bytes();
+    // The second round starts over in the buffers of the first.
+    for round in 0..2 {
+        for (start, end, capacity) in [(0, 7, 8), (7, 8, 11), (8, 19, 19), (19, 40, 45)] {
+            runner.resize(capacity).unwrap();
+            assert_eq!(runner.capacity(), capacity);
+            assert_eq!(runner.position(), start);
+            runner
+                .prefill_batch(&text[start..end - 1], start, false)
+                .unwrap();
+            let row = runner.forward_token(text[end - 1], end - 1).unwrap();
+            assert_eq!(row, rows[end - 1], "round {round}, position {end}");
+            // Smaller than the sequence is not possible.
+            runner.resize(end - 1).unwrap();
+            assert_eq!(runner.capacity(), capacity);
+        }
+        assert!(runner.kv_bytes() > small);
+        runner.reset();
+        runner.resize(8).unwrap();
+        assert_eq!(runner.kv_bytes(), small);
     }
 }
 

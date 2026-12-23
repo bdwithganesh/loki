@@ -1,0 +1,122 @@
+//! Memory for contexts that outgrow the attention cache reserved at load time.
+//!
+//! Models may be trained on a million tokens, but a cache for all of them would
+//! take the memory that makes short chats fast. Runners therefore start with a
+//! cache of moderate size in VRAM. A conversation that outgrows it moves to
+//! larger buffers in host-visible memory, which the kernels read in place over
+//! PCIe, and gives them back when the next conversation starts.
+
+use std::sync::{Mutex, MutexGuard};
+
+use crate::context::{gib, require_host_memory};
+use crate::EngineError;
+
+/// Error scopes belong to the device, not to a thread: one runner at a time.
+static RESIZING: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    Vram,
+    /// Host memory that the GPU reads in place.
+    Host,
+}
+
+/// Replaces the buffers of one runner by smaller or larger ones.
+pub(crate) struct Resize<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl<'a> Resize<'a> {
+    pub(crate) fn begin(device: &'a wgpu::Device, queue: &'a wgpu::Queue) -> Self {
+        Self {
+            device,
+            queue,
+            _turn: RESIZING
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        }
+    }
+
+    /// A storage buffer of `bytes`, or an error that says how much is missing.
+    pub(crate) fn allocate(
+        &self,
+        label: &str,
+        bytes: u64,
+        placement: Placement,
+    ) -> Result<wgpu::Buffer, EngineError> {
+        use wgpu::BufferUsages as Usage;
+        let bytes = bytes.max(16).next_multiple_of(16);
+        let limits = self.device.limits();
+        let largest = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size as u64);
+        if bytes > largest {
+            return Err(EngineError::ContextMemory(format!(
+                "a buffer of {} exceeds the GPU's limit of {}",
+                gib(bytes),
+                gib(largest)
+            )));
+        }
+        let mut usage = Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST;
+        if placement == Placement::Host {
+            if !self
+                .device
+                .features()
+                .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+            {
+                return Err(EngineError::ContextMemory(
+                    "this GPU cannot read an attention cache from main memory".into(),
+                ));
+            }
+            require_host_memory(bytes)?;
+            usage |= Usage::MAP_WRITE;
+        }
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes,
+            usage,
+            mapped_at_creation: false,
+        });
+        let out_of_memory = pollster::block_on(self.device.pop_error_scope());
+        let invalid = pollster::block_on(self.device.pop_error_scope());
+        match out_of_memory.or(invalid) {
+            Some(error) => Err(EngineError::ContextMemory(format!(
+                "the GPU driver refused {}: {error}",
+                gib(bytes)
+            ))),
+            None => Ok(buffer),
+        }
+    }
+
+    /// Replace `buffer` by one of `bytes` that starts with the `keep` first bytes
+    /// of the old one.
+    pub(crate) fn replace(
+        &self,
+        buffer: &mut wgpu::Buffer,
+        label: &str,
+        bytes: u64,
+        keep: u64,
+        placement: Placement,
+    ) -> Result<(), EngineError> {
+        let new = self.allocate(label, bytes, placement)?;
+        let keep = keep.next_multiple_of(4).min(buffer.size()).min(new.size());
+        if keep > 0 {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+            encoder.copy_buffer_to_buffer(buffer, 0, &new, 0, keep);
+            self.queue.submit(Some(encoder.finish()));
+        }
+        *buffer = new;
+        Ok(())
+    }
+
+    /// Wait for the copies and return the replaced buffers to the driver.
+    pub(crate) fn release_replaced(&self) {
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+    }
+}

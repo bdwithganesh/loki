@@ -89,15 +89,22 @@ impl TinySpec {
 
     /// Expected state bytes for one slot at `capacity` (f32 K and V).
     fn state_bytes(&self, capacity: usize) -> usize {
+        self.split_state_bytes(capacity, 0)
+    }
+
+    /// KV bytes with the first `gpu_layers` layers on the GPU, whose cache holds
+    /// half floats.
+    fn split_state_bytes(&self, capacity: usize, gpu_layers: usize) -> usize {
         self.sliding
             .iter()
-            .map(|&s| {
+            .enumerate()
+            .map(|(layer, &s)| {
                 let ring = if s {
                     capacity.min(self.sliding_window + 64)
                 } else {
                     capacity
                 };
-                ring * self.kv_dim() * 2 * 4
+                ring * self.kv_dim() * 2 * if layer < gpu_layers { 2 } else { 4 }
             })
             .sum()
     }
@@ -1457,9 +1464,10 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
     assert!(summary.output_head_on_gpu);
     assert_eq!(summary.kv_bytes_gpu_total, summary.kv_bytes_gpu);
     assert_eq!(summary.kv_bytes_cpu, 0);
-    assert_eq!(summary.kv_bytes_total_per_slot, spec.state_bytes(128));
-    assert_eq!(gpu.kv_bytes(), spec.state_bytes(128));
-    assert_eq!(gpu.kv_bytes_at(128), spec.state_bytes(128));
+    let full_bytes = spec.split_state_bytes(128, spec.n_layer);
+    assert_eq!(summary.kv_bytes_total_per_slot, full_bytes);
+    assert_eq!(gpu.kv_bytes(), full_bytes);
+    assert_eq!(gpu.kv_bytes_at(128), full_bytes);
 
     // CPU reference on the short golden prompt.
     let mut cpu = tiny_runner(&spec, 128);
@@ -1477,7 +1485,7 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
         assert!(gpu_row.iter().all(|v| v.is_finite()));
     }
     eprintln!("muse tiny GPU F32 max abs logit diff vs CPU: {max_diff:e}");
-    assert!(max_diff < 1e-4, "tiny GPU F32 parity diff {max_diff}");
+    assert!(max_diff < 2e-3, "tiny GPU F32 parity diff {max_diff}");
 
     // GPU prefill_batch, reset and repeated runs are bitwise deterministic.
     gpu.reset();
@@ -1498,7 +1506,7 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
     );
 
     // Hybrid prefix parity across every split point, including the full KV
-    // accounting formula (GPU prefix + CPU tail == CPU full state bytes).
+    // accounting formula (GPU prefix + CPU tail).
     for split in 1..spec.n_layer {
         let mut hybrid =
             MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg.clone(), 128, split, None)
@@ -1508,17 +1516,18 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
         assert_eq!(hsummary.gpu_layers, split);
         assert_eq!(hsummary.cpu_layers, spec.n_layer - split);
         assert!(!hsummary.output_head_on_gpu);
-        assert_eq!(hsummary.kv_bytes_total_per_slot, spec.state_bytes(128));
-        assert_eq!(hybrid.kv_bytes(), spec.state_bytes(128));
+        let split_bytes = spec.split_state_bytes(128, split);
+        assert_eq!(hsummary.kv_bytes_total_per_slot, split_bytes);
+        assert_eq!(hybrid.kv_bytes(), split_bytes);
         assert_eq!(
             hybrid.gpu_kv_bytes_at(128) + hybrid.cpu_kv_bytes_at(128),
-            spec.state_bytes(128)
+            split_bytes
         );
         let last_cpu = cpu_steps.last().unwrap();
         let got = hybrid.prefill_batch(&prompt, 0, true).unwrap().unwrap();
         let d = max_abs_diff(&got, last_cpu);
         assert!(
-            d < 1e-4,
+            d < 2e-3,
             "hybrid split {split} max abs diff {d} (argmax {} vs {})",
             argmax(&got),
             argmax(last_cpu)
@@ -1551,11 +1560,12 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
         "{}",
         hinfo.backend
     );
-    assert_eq!(hinfo.kv_type, "f32");
-    assert_eq!(hinfo.kv_cache_bytes, spec.state_bytes(128));
+    assert_eq!(hinfo.kv_type, "f16 on the GPU, f32 on the CPU");
+    let hybrid_bytes = spec.split_state_bytes(128, 3);
+    assert_eq!(hinfo.kv_cache_bytes, hybrid_bytes);
     assert_eq!(
         hybrid_engine.kv_cache_bytes_at(128, KvCacheType::F16),
-        Some(spec.state_bytes(128))
+        Some(hybrid_bytes)
     );
     let hsum = hinfo
         .muse_glimmer
@@ -1567,8 +1577,8 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
     assert_eq!(hsum.cpu_layers, 5);
     assert_eq!(hsum.slots, 2);
     assert_eq!(hsum.kv_bytes_gpu_total, hsum.kv_bytes_gpu * 2);
-    assert_eq!(hsum.kv_bytes_cpu, spec.state_bytes(128) - hsum.kv_bytes_gpu);
-    assert_eq!(hsum.kv_bytes_total_per_slot, spec.state_bytes(128));
+    assert_eq!(hsum.kv_bytes_cpu, hybrid_bytes - hsum.kv_bytes_gpu);
+    assert_eq!(hsum.kv_bytes_total_per_slot, hybrid_bytes);
     assert!(
         !hsum.embedding_on_gpu,
         "one row per token is read on the host"
@@ -1629,7 +1639,7 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
     assert_eq!(fsum.gpu_layers, spec.n_layer);
     assert_eq!(fsum.cpu_layers, 0);
     assert_eq!(fsum.kv_bytes_cpu, 0);
-    assert_eq!(fsum.kv_bytes_total_per_slot, spec.state_bytes(128));
+    assert_eq!(fsum.kv_bytes_total_per_slot, full_bytes);
     assert!(fsum.output_head_on_gpu);
     let (full_tokens, full_reason) = run_greedy(&full_engine, &prompt, golden_greedy.len());
     assert_eq!(full_tokens, golden_greedy);
@@ -1707,6 +1717,73 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
                 || err.to_string().contains("positive"),
             "{label}: {err}"
         );
+    }
+}
+
+/// A context that grows with the sequence gives the logits of a roomy one, on
+/// the GPU, the CPU and both, and gives its memory back.
+#[test]
+fn context_grows_with_the_sequence() {
+    const LENGTH: usize = 90;
+    let spec = TinySpec::main();
+    let gguf = Arc::new(tiny_gguf(&spec));
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    let text: Vec<u32> = (0..LENGTH).map(|i| ((i * 23 + 5) % 64) as u32).collect();
+    // The last step fills the sliding rings (68 rows) more than once.
+    let steps = [
+        (0, 7, 8),
+        (7, 8, 11),
+        (8, 30, 30),
+        (30, 60, 65),
+        (60, 90, 96),
+    ];
+    macro_rules! check {
+        ($name:literal, $roomy:expr, $small:expr) => {
+            let mut reference = $roomy;
+            let rows: Vec<Vec<f32>> = (0..LENGTH)
+                .map(|pos| reference.forward_token(text[pos], pos).unwrap().to_vec())
+                .collect();
+            let mut runner = $small;
+            let small = runner.kv_bytes();
+            // The second round starts over in the buffers of the first.
+            for round in 0..2 {
+                for (start, end, capacity) in steps {
+                    runner.resize(capacity).unwrap();
+                    assert_eq!((runner.capacity(), runner.position()), (capacity, start));
+                    for pos in start..end {
+                        let row = runner.forward_token(text[pos], pos).unwrap();
+                        assert_eq!(row, rows[pos], "{} round {round} pos {pos}", $name);
+                    }
+                    // Smaller than the sequence is not possible.
+                    runner.resize(end - 1).unwrap();
+                    assert_eq!(runner.capacity(), capacity);
+                }
+                assert!(runner.kv_bytes() > small);
+                runner.reset();
+                runner.resize(8).unwrap();
+                assert_eq!(runner.kv_bytes(), small);
+            }
+        };
+    }
+    check!("cpu", tiny_runner(&spec, 128), tiny_runner(&spec, 8));
+    #[cfg(feature = "gpu")]
+    {
+        let gpu = |capacity| {
+            MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), capacity, spec.n_layer, None)
+        };
+        match gpu(8) {
+            Err(e) if is_gpu_unavailable(&e) => {
+                eprintln!("skipping the GPU part of context_grows_with_the_sequence: {e}");
+                return;
+            }
+            small => {
+                check!("gpu", gpu(128).unwrap(), small.unwrap());
+            }
+        }
+        let hybrid = |capacity| {
+            MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg.clone(), capacity, 3, None).unwrap()
+        };
+        check!("hybrid", hybrid(128), hybrid(8));
     }
 }
 
@@ -1865,7 +1942,8 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
         last_gpu = got;
     }
     eprintln!("muse quantized GPU vs CPU max abs logit diff: {max_diff:e}");
-    assert!(max_diff < 1e-4, "quantized GPU vs CPU max diff {max_diff}");
+    // The GPU keeps its attention cache in half floats.
+    assert!(max_diff < 2e-3, "quantized GPU vs CPU max diff {max_diff}");
     gpu.reset();
     let batch = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
     assert_eq!(
@@ -1882,7 +1960,10 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
     );
     let gsum = gpu.summary();
     assert_eq!(gsum.backend, "gpu");
-    assert_eq!(gsum.kv_bytes_total_per_slot, spec.state_bytes(128));
+    assert_eq!(
+        gsum.kv_bytes_total_per_slot,
+        spec.split_state_bytes(128, spec.n_layer)
+    );
 
     for split in 1..spec.n_layer {
         let mut hybrid =
@@ -1890,13 +1971,13 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
                 .expect("quantized hybrid runner");
         let got = hybrid.prefill_batch(&tokens, 0, true).unwrap().unwrap();
         let d = max_abs_diff(&got, cpu_steps.last().unwrap());
-        assert!(d < 1e-4, "quantized hybrid split {split} max abs diff {d}");
+        assert!(d < 2e-3, "quantized hybrid split {split} max abs diff {d}");
         assert_eq!(
             argmax(&got),
             argmax(cpu_steps.last().unwrap()),
             "quantized hybrid split {split} argmax"
         );
-        assert_eq!(hybrid.kv_bytes_at(128), spec.state_bytes(128));
+        assert_eq!(hybrid.kv_bytes_at(128), spec.split_state_bytes(128, split));
         assert_eq!(hybrid.summary().backend, "hybrid");
     }
 
@@ -1946,7 +2027,7 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
         assert_eq!(argmax(&c), argmax(&g), "mixed-type pos {pos}");
     }
     eprintln!("muse mixed-type GPU vs CPU max logit diff: {mixed_max:e}");
-    assert!(mixed_max < 1e-4, "mixed-type diff {mixed_max}");
+    assert!(mixed_max < 2e-3, "mixed-type diff {mixed_max}");
 
     // Embedding + head type matrix: every supported storage type for the
     // embedding lookup and untied output head kernels.
@@ -1999,7 +2080,7 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
             );
         }
         eprintln!("muse embed {embed_ty:?} head {head_ty:?} max logit diff: {max_d:e}");
-        assert!(max_d < 1e-4, "{embed_ty:?}/{head_ty:?} diff {max_d}");
+        assert!(max_d < 2e-3, "{embed_ty:?}/{head_ty:?} diff {max_d}");
     }
 }
 
@@ -2236,13 +2317,13 @@ fn gpu_f32_odd_rows_and_ffn_tail_parity() {
         assert_eq!(argmax(&got), argmax(&cpu_steps[pos]), "odd-row pos {pos}");
     }
     eprintln!("muse F32 odd-row GPU vs CPU max abs logit diff: {max_diff:e}");
-    assert!(max_diff < 1e-4, "odd-row F32 GPU vs CPU diff {max_diff}");
+    assert!(max_diff < 2e-3, "odd-row F32 GPU vs CPU diff {max_diff}");
 
     let mut hybrid = MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg, 32, 1, None)
         .expect("odd-row hybrid runner");
     let got = hybrid.prefill_batch(&tokens, 0, true).unwrap().unwrap();
     let d = max_abs_diff(&got, cpu_steps.last().unwrap());
-    assert!(d < 1e-4, "odd-row hybrid diff {d}");
+    assert!(d < 2e-3, "odd-row hybrid diff {d}");
     assert_eq!(argmax(&got), argmax(cpu_steps.last().unwrap()));
 }
 
@@ -2297,14 +2378,14 @@ fn gpu_quantized_multiblock_odd_rows_embed_head_parity() {
         }
         eprintln!("muse multiblock embed {embed_ty:?} head Q6_K max logit diff: {max_diff:e}");
         assert!(
-            max_diff < 1e-4,
+            max_diff < 2e-3,
             "multiblock {embed_ty:?}/Q6_K diff {max_diff}"
         );
         let mut hybrid = MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg, 16, 1, None)
             .expect("multiblock odd-row hybrid runner");
         let got = hybrid.prefill_batch(&tokens, 0, true).unwrap().unwrap();
         let d = max_abs_diff(&got, cpu_steps.last().unwrap());
-        assert!(d < 1e-4, "multiblock {embed_ty:?} hybrid diff {d}");
+        assert!(d < 2e-3, "multiblock {embed_ty:?} hybrid diff {d}");
         assert_eq!(argmax(&got), argmax(cpu_steps.last().unwrap()));
     }
 }

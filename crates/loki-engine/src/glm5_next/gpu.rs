@@ -41,6 +41,7 @@ use crate::gpu::{
     create_gpu_device, fits_gemv4, gemv4_width, quant_gemv4_source, QUANT_SEGMENTS_WGSL,
 };
 use crate::gpu_awake::GpuKeepAwake;
+use crate::gpu_context::{Placement, Resize};
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertView, HostExperts, RoutedExpert, VramExperts,
@@ -538,8 +539,8 @@ struct MlaW {
     idx_k_norm_w: u32,
     idx_k_norm_b: u32,
     idx_ape: u32,
-    latent_off: u32,
-    idx_keys_off: u32,
+    /// Number among the MLA layers.
+    cache: usize,
     tail_k_off: u32,
     tail_gate_off: u32,
 }
@@ -952,8 +953,6 @@ pub struct Glm5NextExpertCacheStats {
 struct StateLayerOffsets {
     kda_conv: u32,
     kda_ssm: u32,
-    mla_latent: u32,
-    mla_idx_keys: u32,
     mla_tail_k: u32,
     mla_tail_gate: u32,
 }
@@ -963,24 +962,13 @@ struct StateLayout {
     total_words: u64,
 }
 
-fn state_layout(
-    cfg: &Glm5NextConfig,
-    capacity: usize,
-    gpu_layers: usize,
-) -> Result<StateLayout, EngineError> {
+/// Layout of the state whose size does not depend on the context capacity.
+fn state_layout(cfg: &Glm5NextConfig, gpu_layers: usize) -> Result<StateLayout, EngineError> {
     let mut layers = Vec::with_capacity(gpu_layers);
     let mut cur: u64 = 0;
-    let kpool = cfg.indexer.kpool.max(1);
-    let groups = capacity.div_ceil(kpool);
     for layer in 0..gpu_layers {
         match cfg.layer_types.get(layer) {
             Some(MixerKind::Mla) => {
-                let latent = capacity.checked_mul(cfg.mla.kv_lora).ok_or_else(|| {
-                    EngineError::Inference("glm5-next gpu: state size overflow".into())
-                })?;
-                let idx_keys = groups.checked_mul(cfg.indexer.dim).ok_or_else(|| {
-                    EngineError::Inference("glm5-next gpu: state size overflow".into())
-                })?;
                 let tail = cfg
                     .indexer
                     .kpool
@@ -988,10 +976,6 @@ fn state_layout(
                     .ok_or_else(|| {
                         EngineError::Inference("glm5-next gpu: state size overflow".into())
                     })?;
-                let latent_off = to_u32_words(cur, "MLA latent state")?;
-                cur += latent as u64;
-                let idx_off = to_u32_words(cur, "MLA indexer key state")?;
-                cur += idx_keys as u64;
                 let tail_k = to_u32_words(cur, "MLA indexer tail keys")?;
                 cur += tail as u64;
                 let tail_gate = to_u32_words(cur, "MLA indexer tail gates")?;
@@ -999,8 +983,6 @@ fn state_layout(
                 layers.push(StateLayerOffsets {
                     kda_conv: 0,
                     kda_ssm: 0,
-                    mla_latent: latent_off,
-                    mla_idx_keys: idx_off,
                     mla_tail_k: tail_k,
                     mla_tail_gate: tail_gate,
                 });
@@ -1027,8 +1009,6 @@ fn state_layout(
                 layers.push(StateLayerOffsets {
                     kda_conv: conv_off,
                     kda_ssm: ssm_off,
-                    mla_latent: 0,
-                    mla_idx_keys: 0,
                     mla_tail_k: 0,
                     mla_tail_gate: 0,
                 });
@@ -1039,6 +1019,115 @@ fn state_layout(
         layers,
         total_words: cur,
     })
+}
+
+/// Bytes of the buffers that grow with the context.
+#[derive(Clone, Copy, Debug)]
+struct PositionBytes {
+    /// MLA layers on the GPU.
+    layers: usize,
+    /// Half-float latents of one layer.
+    latent: u64,
+    /// Half-float pooled index keys of one layer.
+    idx_keys: u64,
+    /// Index scores, shared by the layers.
+    scores: u64,
+}
+
+impl PositionBytes {
+    fn new(cfg: &Glm5NextConfig, capacity: usize, gpu_layers: usize) -> Self {
+        let groups = index_groups(cfg, capacity) as u64;
+        let layers = (0..gpu_layers).filter(|&layer| cfg.is_mla(layer)).count();
+        Self {
+            layers,
+            latent: (capacity as u64).saturating_mul(cfg.mla.kv_lora as u64 * 2),
+            idx_keys: groups.saturating_mul(cfg.indexer.dim as u64 * 2),
+            scores: groups.saturating_mul(if layers > 0 { 4 } else { 0 }),
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.latent
+            .saturating_add(self.idx_keys)
+            .saturating_mul(self.layers as u64)
+            .saturating_add(self.scores)
+    }
+
+    fn largest(&self) -> u64 {
+        self.latent.max(self.idx_keys).max(self.scores)
+    }
+}
+
+fn index_groups(cfg: &Glm5NextConfig, capacity: usize) -> usize {
+    capacity.div_ceil(cfg.indexer.kpool.max(1))
+}
+
+/// Attention cache of one MLA layer.
+struct MlaCache {
+    latent: wgpu::Buffer,
+    idx_keys: wgpu::Buffer,
+}
+
+/// The buffers whose size depends on the context capacity.
+struct PositionBuffers {
+    layers: Vec<MlaCache>,
+    scores: wgpu::Buffer,
+    /// Attended rows of a cache in host memory, see `gather_rows`.
+    gathered: Option<wgpu::Buffer>,
+}
+
+impl PositionBuffers {
+    fn in_vram(device: &wgpu::Device, bytes: &PositionBytes) -> Self {
+        Self {
+            layers: (0..bytes.layers)
+                .map(|_| MlaCache {
+                    latent: storage_rw(device, "loki-glm5-latent", bytes.latent),
+                    idx_keys: storage_rw(device, "loki-glm5-index-keys", bytes.idx_keys),
+                })
+                .collect(),
+            scores: storage_rw(device, "loki-glm5-index-scores", bytes.scores),
+            gathered: None,
+        }
+    }
+
+    /// Resize to `bytes`, keeping the first `rows` positions. A failure half way
+    /// leaves a valid cache of the old capacity when growing.
+    fn resize(
+        &mut self,
+        resize: &Resize<'_>,
+        cfg: &Glm5NextConfig,
+        bytes: &PositionBytes,
+        rows: usize,
+        placement: Placement,
+    ) -> Result<(), EngineError> {
+        let near = Placement::Vram;
+        self.gathered = match placement {
+            Placement::Vram => None,
+            Placement::Host => Some(resize.allocate(
+                "loki-glm5-gathered",
+                (MAX_GLM5_ATTENDED * cfg.mla.kv_lora * 2) as u64,
+                near,
+            )?),
+        };
+        let scores = resize.allocate("loki-glm5-index-scores", bytes.scores, near)?;
+        let kept = (rows * cfg.mla.kv_lora * 2) as u64;
+        let kept_keys = (index_groups(cfg, rows) * cfg.indexer.dim * 2) as u64;
+        for layer in &mut self.layers {
+            let label = "loki-glm5-latent";
+            resize.replace(&mut layer.latent, label, bytes.latent, kept, placement)?;
+            // Every token reads the index keys of all groups: worth some VRAM.
+            let (keys, label) = (&mut layer.idx_keys, "loki-glm5-index-keys");
+            if resize
+                .replace(keys, label, bytes.idx_keys, kept_keys, near)
+                .is_err()
+            {
+                resize.replace(keys, label, bytes.idx_keys, kept_keys, placement)?;
+            }
+            resize.release_replaced();
+        }
+        self.scores = scores;
+        Ok(())
+    }
 }
 
 fn to_u32_words(v: u64, what: &str) -> Result<u32, EngineError> {
@@ -1084,7 +1173,6 @@ struct ScratchOffsets {
     mla_gates: u32,
     mla_idxq: u32,
     mla_idxw: u32,
-    mla_scores: u32,
     mla_positions: u32,
     mla_qabs: u32,
     mla_agg: u32,
@@ -1102,7 +1190,7 @@ struct ScratchOffsets {
     total_words: u32,
 }
 
-fn build_scratch(cfg: &Glm5NextConfig, capacity: usize) -> Result<ScratchOffsets, EngineError> {
+fn build_scratch(cfg: &Glm5NextConfig) -> Result<ScratchOffsets, EngineError> {
     let hidden = cfg.n_embd;
     let width = cfg.hc_width();
     let qkv = cfg.kda.qkv_dim;
@@ -1113,8 +1201,6 @@ fn build_scratch(cfg: &Glm5NextConfig, capacity: usize) -> Result<ScratchOffsets
     let vdim = cfg.mla.v_head_dim;
     let idx_dim = cfg.indexer.dim;
     let idx_heads = cfg.indexer.heads;
-    let kpool = cfg.indexer.kpool.max(1);
-    let groups = capacity.div_ceil(kpool);
     let top_k = cfg.moe.used.max(1);
     let ff = cfg.dense_ff.max(cfg.moe.shared_ff);
     let mut cur: u64 = 0;
@@ -1168,7 +1254,6 @@ fn build_scratch(cfg: &Glm5NextConfig, capacity: usize) -> Result<ScratchOffsets
         mla_gates: alloc!(idx_dim),
         mla_idxq: alloc!(idx_heads * idx_dim),
         mla_idxw: alloc!(idx_heads),
-        mla_scores: alloc!(groups),
         mla_positions: alloc!(MAX_GLM5_ATTENDED),
         mla_qabs: alloc!(cfg.mla.heads * kv_lora),
         mla_agg: alloc!(cfg.mla.heads * kv_lora),
@@ -1191,8 +1276,8 @@ fn build_scratch(cfg: &Glm5NextConfig, capacity: usize) -> Result<ScratchOffsets
     })
 }
 
-fn scratch_total_words(cfg: &Glm5NextConfig, capacity: usize) -> Result<u64, EngineError> {
-    Ok(build_scratch(cfg, capacity)?.total_words as u64)
+fn scratch_total_words(cfg: &Glm5NextConfig) -> Result<u64, EngineError> {
+    Ok(build_scratch(cfg)?.total_words as u64)
 }
 
 /// Uniform parameter helper for `glm5_ops.wgsl`.
@@ -1671,6 +1756,7 @@ impl<'a> Batch<'a> {
         layer: usize,
         mla: &MlaW,
         state: &wgpu::Buffer,
+        positions: &PositionBuffers,
         pos: usize,
         so: ScratchOffsets,
     ) -> Result<(), EngineError> {
@@ -1679,6 +1765,8 @@ impl<'a> Batch<'a> {
         let s = self.scratch;
         let aux = &sh.aux;
         let d = &sh.dummy;
+        let cache = &positions.layers[mla.cache];
+        let scores = &positions.scores;
         let heads = cfg.mla.heads;
         let q_lora = cfg.mla.q_lora;
         let kv_lora = cfg.mla.kv_lora;
@@ -1709,19 +1797,14 @@ impl<'a> Batch<'a> {
             .off(2, so.mla_latent)
             .f0(cfg.rms_eps);
         self.ops("rmsnorm", p, [s, aux, s, d, d, d, d, d], (1, 1));
-        let latent_word = mla.latent_off
-            + u32::try_from(pos.saturating_mul(kv_lora)).map_err(|_| {
-                EngineError::Inference("glm5-next gpu: latent offset overflow".into())
-            })?;
-        let p = OpParams::new()
-            .n(kv_lora)
-            .off(0, so.mla_latent)
-            .off(1, latent_word);
+        let row = u32::try_from(pos.saturating_mul(kv_lora))
+            .map_err(|_| EngineError::Inference("glm5-next gpu: latent offset overflow".into()))?;
+        let p = OpParams::new().n(kv_lora).off(0, so.mla_latent).off(1, row);
         self.ops(
-            "copy_words",
+            "store_halves",
             p,
-            [s, state, d, d, d, d, d, d],
-            (grid_ceil(kv_lora, 256), 1),
+            [s, &cache.latent, d, d, d, d, d, d],
+            (grid_ceil(kv_lora, 512), 1),
         );
         let w = &sh.dense[mla.idx_k];
         self.gemv(w.kind, &w.buf, w.rows, w.cols, 0, so.normed, so.mla_kraw);
@@ -1752,9 +1835,14 @@ impl<'a> Batch<'a> {
             .off(1, so.mla_gates)
             .off(2, mla.tail_k_off)
             .off(3, mla.tail_gate_off)
-            .off(4, mla.idx_keys_off)
             .off(5, mla.idx_ape);
-        self.ops("indexer_update", p, [s, state, aux, d, d, d, d, d], (1, 1));
+        let keys = &cache.idx_keys;
+        self.ops(
+            "indexer_update",
+            p,
+            [s, state, aux, keys, d, d, d, d],
+            (1, 1),
+        );
         let w = &sh.dense[mla.idx_q_b];
         self.gemv(
             w.kind,
@@ -1785,14 +1873,12 @@ impl<'a> Batch<'a> {
                 .a(idx_heads as u32)
                 .off(0, so.mla_idxq)
                 .off(1, so.mla_idxw)
-                .off(2, so.mla_scores)
-                .off(3, mla.idx_keys_off)
                 .f0(1.0 / (idx_dim as f32).sqrt())
                 .f1(1.0 / (idx_heads as f32).sqrt());
             self.ops(
                 "indexer_scores",
                 p,
-                [s, state, d, d, d, d, d, d],
+                [s, keys, scores, d, d, d, d, d],
                 (
                     complete_groups.min(65535) as u32,
                     complete_groups.div_ceil(65535).max(1) as u32,
@@ -1806,12 +1892,11 @@ impl<'a> Batch<'a> {
                 .a(kpool as u32)
                 .b(tail_after as u32)
                 .c((complete_groups * kpool) as u32)
-                .off(0, so.mla_scores)
                 .off(1, so.mla_positions);
             self.ops(
                 "indexer_select_attended",
                 p,
-                [s, s, d, d, d, d, d, d],
+                [scores, s, d, d, d, d, d, d],
                 (1, 1),
             );
         }
@@ -1839,6 +1924,23 @@ impl<'a> Batch<'a> {
             so.mla_qabs,
             heads,
         );
+        let (rows, indirect) = match &positions.gathered {
+            Some(rows) => {
+                let p = OpParams::new()
+                    .n(n_att)
+                    .k(kv_lora / 2)
+                    .c(u32::from(indirect))
+                    .off(1, so.mla_positions);
+                self.ops(
+                    "gather_rows",
+                    p,
+                    [s, &cache.latent, rows, d, d, d, d, d],
+                    (n_att as u32, 1),
+                );
+                (rows, false)
+            }
+            None => (&cache.latent, indirect),
+        };
         let p = OpParams::new()
             .n(n_att)
             .k(kv_lora)
@@ -1847,12 +1949,11 @@ impl<'a> Batch<'a> {
             .off(0, so.mla_qabs)
             .off(1, so.mla_positions)
             .off(2, so.mla_agg)
-            .off(3, mla.latent_off)
             .f0(1.0 / (nope as f32).sqrt());
         self.ops(
             "mla_attention",
             p,
-            [s, state, d, d, d, d, d, d],
+            [s, rows, d, d, d, d, d, d],
             (heads as u32, 1),
         );
         let vb = &sh.dense[mla.v_b];
@@ -2182,6 +2283,7 @@ struct PrefixEstimate {
     dense_bytes: u64,
     aux_bytes: u64,
     state_words: u64,
+    positions: PositionBytes,
     scratch_words: u64,
     slot_bytes: usize,
     active_bytes: u64,
@@ -2256,9 +2358,10 @@ fn estimate_prefix(
             add_aux(&name)?;
         }
     }
-    let state = state_layout(cfg, capacity, gpu_layers)?;
+    let state = state_layout(cfg, gpu_layers)?;
     let state_words = state.total_words;
-    let scratch_words = scratch_total_words(cfg, capacity)?;
+    let positions = PositionBytes::new(cfg, capacity, gpu_layers);
+    let scratch_words = scratch_total_words(cfg)?;
     let has_moe = gpu_layers > cfg.dense_layers;
     let mut slot_bytes = 0usize;
     let mut routed_total = 0u64;
@@ -2286,6 +2389,7 @@ fn estimate_prefix(
         dense_bytes,
         aux_bytes,
         state_words,
+        positions,
         scratch_words,
         slot_bytes,
         active_bytes,
@@ -2307,6 +2411,7 @@ fn prefix_footprint(
         .scratch_words
         .checked_mul(4)?
         .checked_add(est.state_words.checked_mul(4)?)?
+        .checked_add(est.positions.total())?
         .checked_add(est.active_bytes)?
         .checked_add(est.readback_bytes)?;
     let slot_total = per_slot.checked_mul(slots as u64)?;
@@ -2497,6 +2602,12 @@ fn validate_gpu_geometry(
             cfg.indexer.dim
         )));
     }
+    if cfg.indexer.dim % 2 != 0 || cfg.mla.kv_lora % 2 != 0 || cfg.mla.kv_lora > 512 {
+        return Err(EngineError::UnsupportedFeature(format!(
+            "glm5-next gpu: indexer key dim {} and latent dim {} must be even, the latter at most 512",
+            cfg.indexer.dim, cfg.mla.kv_lora
+        )));
+    }
     if cfg.moe.experts == 0 || cfg.moe.experts > 512 {
         return Err(EngineError::UnsupportedFeature(format!(
             "glm5-next gpu: expert count {} exceeds the GPU router limit 512",
@@ -2553,13 +2664,13 @@ impl Glm5NextGpuShared {
             ((cfg.moe.used.max(1) + cfg.n_vocab + if full_gpu { 0 } else { cfg.hc_width() }) * 4)
                 as u64;
         let est = estimate_prefix(gguf.as_ref(), &cfg, capacity, gpu_layers, readback_bytes)?;
-        let scratch = build_scratch(&cfg, capacity)?;
+        let scratch = build_scratch(&cfg)?;
         let scratch_bytes = scratch.total_words as u64 * 4;
-        let state_bytes_per_slot = est.state_words * 4;
+        let state_bytes_per_slot = est.state_words * 4 + est.positions.total();
         let table_bytes = 288u64 * 4;
         storage_limit_error(
             "per-slot GPU state buffer",
-            state_bytes_per_slot,
+            (est.state_words * 4).max(est.positions.largest()),
             max_buffer_bytes,
             max_storage_bind,
         )?;
@@ -2788,7 +2899,7 @@ impl Glm5NextGpuShared {
         let kv_lora = cfg.mla.kv_lora;
         let idx_dim = cfg.indexer.dim;
         let kpool = cfg.indexer.kpool;
-        let state_layers = state_layout(&cfg, capacity, gpu_layers)?.layers;
+        let state_layers = state_layout(&cfg, gpu_layers)?.layers;
         let mut dense: Vec<DenseW> = Vec::new();
         let mut dense_bytes = 0u64;
         let mut add_matrix = |name: &str| -> Result<usize, EngineError> {
@@ -2880,8 +2991,7 @@ impl Glm5NextGpuShared {
                     idx_k_norm_w,
                     idx_k_norm_b,
                     idx_ape,
-                    latent_off: st.mla_latent,
-                    idx_keys_off: st.mla_idx_keys,
+                    cache: (0..layer).filter(|&before| cfg.is_mla(before)).count(),
                     tail_k_off: st.mla_tail_k,
                     tail_gate_off: st.mla_tail_gate,
                 })
@@ -3162,6 +3272,7 @@ impl Glm5NextGpuShared {
             "indexer_update",
             "indexer_scores",
             "indexer_select_attended",
+            "gather_rows",
             "mla_attention",
             "moe_route",
             "clamped_swiglu",
@@ -3170,7 +3281,7 @@ impl Glm5NextGpuShared {
             "hc_collapse",
             "hc_combine",
             "stream_mean",
-            "copy_words",
+            "store_halves",
             "zero_f32",
         ] {
             pipes.insert(entry, make_pipe(&device, &layout, &ops_module, entry));
@@ -3195,10 +3306,9 @@ impl Glm5NextGpuShared {
         let host_layout_slots = host.as_ref().map_or(0, HostExperts::capacity);
         let host_layout_bytes = host.as_ref().map_or(0, HostExperts::budget_bytes);
         let gpu_state_bytes_per_slot = state_bytes_per_slot;
-        let total_state_bytes = (0..cfg.text_layers)
+        let cpu_state_bytes_per_slot = (gpu_layers..cfg.text_layers)
             .map(|layer| SlotState::layer_byte_size(&cfg, capacity, layer) as u64)
             .sum::<u64>();
-        let cpu_state_bytes_per_slot = total_state_bytes.saturating_sub(gpu_state_bytes_per_slot);
         let backend_tag = if full_gpu { "gpu" } else { "hybrid" };
         let layout_info = Glm5NextGpuLayout {
             backend: backend_tag.to_string(),
@@ -3907,6 +4017,7 @@ pub struct Glm5NextGpuRunner {
     logits: Vec<f32>,
     scratch: wgpu::Buffer,
     state: wgpu::Buffer,
+    positions: PositionBuffers,
     active_experts: wgpu::Buffer,
     router_rb: wgpu::Buffer,
     logits_rb: wgpu::Buffer,
@@ -3936,7 +4047,7 @@ impl Glm5NextGpuRunner {
         }
         if capacity > shared.capacity {
             return Err(EngineError::Inference(format!(
-                "glm5-next gpu: runner capacity {capacity} exceeds the shared model capacity {} accounted for by the VRAM budget; reconstruct Glm5NextGpuShared for a larger capacity",
+                "glm5-next gpu: runner capacity {capacity} exceeds the shared model capacity {} accounted for by the VRAM budget; start with that capacity and call `resize`",
                 shared.capacity
             )));
         }
@@ -3973,6 +4084,8 @@ impl Glm5NextGpuRunner {
         let mut scopes = DeviceErrorScopes::new(device);
         let scratch = storage_rw(device, "loki-glm5-scratch", scratch_bytes);
         let state = storage_rw(device, "loki-glm5-state", state_words * 4);
+        let bytes = PositionBytes::new(&cfg, capacity, shared.gpu_layers);
+        let positions = PositionBuffers::in_vram(device, &bytes);
         let active_experts = storage_rw(device, "loki-glm5-active-experts", active_bytes);
         let router_rb = readback_buffer(
             device,
@@ -4020,6 +4133,7 @@ impl Glm5NextGpuRunner {
             logits: vec![0.0f32; cfg.n_vocab],
             scratch,
             state,
+            positions,
             active_experts,
             router_rb,
             logits_rb,
@@ -4119,11 +4233,11 @@ impl Glm5NextGpuRunner {
     }
 
     pub fn kv_type(&self) -> crate::config::KvCacheType {
-        crate::config::KvCacheType::F32
+        crate::config::KvCacheType::F16
     }
 
     pub fn kv_type_label(&self) -> &'static str {
-        "f32"
+        "f16"
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -4131,9 +4245,39 @@ impl Glm5NextGpuRunner {
     }
 
     pub fn state_bytes_at(&self, capacity: usize) -> usize {
-        (0..self.shared.gpu_layers)
-            .map(|layer| SlotState::layer_byte_size(&self.shared.cfg, capacity, layer))
-            .fold(0usize, |acc, v| acc.saturating_add(v))
+        let shared = &self.shared;
+        let bytes = PositionBytes::new(&shared.cfg, capacity, shared.gpu_layers);
+        (shared.state_words * 4).saturating_add(bytes.total()) as usize
+    }
+
+    /// Make room for `capacity` positions, keeping the current sequence. More
+    /// positions than reserved at load time live in host memory.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity == self.capacity || capacity < self.pos {
+            return Ok(());
+        }
+        let shared = Arc::clone(&self.shared);
+        let bytes = PositionBytes::new(&shared.cfg, capacity, shared.gpu_layers);
+        let placement = if capacity <= shared.capacity {
+            Placement::Vram
+        } else {
+            Placement::Host
+        };
+        let old = self.capacity;
+        // While shrinking, some buffers may already be small.
+        self.capacity = old.min(capacity);
+        let _ops = shared
+            .device_op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Bind groups are found by the address of their buffers and keep the
+        // replaced ones alive.
+        shared.purge_runner_bind_groups(self.gpu_id);
+        let resize = Resize::begin(&shared.device, &shared.queue);
+        self.positions
+            .resize(&resize, &shared.cfg, &bytes, self.pos, placement)?;
+        self.capacity = capacity;
+        Ok(())
     }
 
     pub fn logits(&self) -> &[f32] {
@@ -4408,7 +4552,7 @@ impl Glm5NextGpuRunner {
             );
             match &lw.mixer {
                 MixerW::Kda(kda) => batch.kda_mixer(layer, kda, state, so),
-                MixerW::Mla(mla) => batch.mla_mixer(layer, mla, state, pos, so)?,
+                MixerW::Mla(mla) => batch.mla_mixer(layer, mla, state, &self.positions, pos, so)?,
             }
             batch.hc_combine(so, so.attn_out);
             batch.hc_read(
@@ -4633,11 +4777,11 @@ impl Glm5NextHybridRunner {
     }
 
     pub fn kv_type(&self) -> crate::config::KvCacheType {
-        crate::config::KvCacheType::F32
+        crate::config::KvCacheType::F16
     }
 
     pub fn kv_type_label(&self) -> &'static str {
-        "f32"
+        "f16"
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -4648,6 +4792,18 @@ impl Glm5NextHybridRunner {
         self.gpu
             .state_bytes_at(capacity)
             .saturating_add(self.cpu.state_bytes_at(capacity))
+    }
+
+    /// Make room for `capacity` positions, keeping the current sequence.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity == self.capacity || capacity < self.pos {
+            return Ok(());
+        }
+        self.capacity = self.capacity.min(capacity);
+        self.cpu.resize(capacity)?;
+        self.gpu.resize(capacity)?;
+        self.capacity = capacity;
+        Ok(())
     }
 
     /// Per-slot GPU-prefix state bytes at the runner capacity.
@@ -5192,13 +5348,17 @@ mod tests {
         let positions = 6usize;
         let mut state = 23u64;
         let q_abs: Vec<f32> = (0..heads * kv).map(|_| lcg(&mut state) * 0.5).collect();
-        let latents: Vec<f32> = (0..positions * kv).map(|_| lcg(&mut state) * 0.5).collect();
+        // The cache holds half floats.
+        let halves: Vec<half::f16> = (0..positions * kv)
+            .map(|_| half::f16::from_f32(lcg(&mut state) * 0.5))
+            .collect();
+        let latents: Vec<f32> = halves.iter().map(|v| v.to_f32()).collect();
         let attended: Vec<usize> = vec![0, 2, 3, 5];
         let scale = 1.0 / (16.0f32).sqrt();
         let mut cpu_out = vec![0.0f32; heads * kv];
         ops::mla_attention(&q_abs, &latents, &attended, heads, kv, scale, &mut cpu_out);
         // B0 scratch layout: q_abs off0=0, positions u32 off1=heads*kv, agg
-        // off2=heads*kv+8; B1 state latents off3=0.
+        // off2=heads*kv+8; B1 latents.
         let q_words = heads * kv;
         let mut b0w = vec![0u32; q_words + 8 + q_words];
         b0w[..q_words].copy_from_slice(&f32_words(&q_abs));
@@ -5206,9 +5366,13 @@ mod tests {
             b0w[q_words + j] = p as u32;
         }
         let b0 = storage_rw(&t.device, "mla-b0", b0w.len() as u64 * 4);
-        let b1 = storage_rw(&t.device, "mla-b1", latents.len() as u64 * 4);
+        let b1 = storage_rw(&t.device, "mla-b1", halves.len() as u64 * 2);
         write_words(&b0, &t.queue, &b0w);
-        write_words(&b1, &t.queue, &f32_words(&latents));
+        let words: Vec<u32> = halves
+            .chunks_exact(2)
+            .map(|pair| pair[0].to_bits() as u32 | (pair[1].to_bits() as u32) << 16)
+            .collect();
+        write_words(&b1, &t.queue, &words);
         let d = &t.dummy;
         let p = OpParams::new()
             .n(attended.len())
@@ -5218,7 +5382,6 @@ mod tests {
             .off(0, 0)
             .off(1, q_words as u32)
             .off(2, (q_words + 8) as u32)
-            .off(3, 0)
             .f0(scale);
         t.ops(
             "mla_attention",
@@ -5255,7 +5418,6 @@ mod tests {
             .off(0, 0)
             .off(1, q_words as u32)
             .off(2, (q_words + 8) as u32)
-            .off(3, 0)
             .f0(scale);
         t.ops(
             "mla_attention",

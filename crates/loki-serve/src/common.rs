@@ -60,6 +60,11 @@ pub fn classify_engine_error(err: &EngineError) -> (StatusCode, &'static str, St
                 "This model's context capacity is {capacity} tokens, but the request needs {needed} tokens."
             ),
         ),
+        EngineError::ContextMemory(reason) => (
+            StatusCode::BAD_REQUEST,
+            "context_length_exceeded",
+            format!("This computer has not enough memory for a conversation of this length: {reason}. Shorten the conversation or free some memory."),
+        ),
         EngineError::EmptyPrompt => (
             StatusCode::BAD_REQUEST,
             "invalid_request_error",

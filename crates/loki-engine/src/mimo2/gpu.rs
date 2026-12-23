@@ -25,6 +25,7 @@ use wgpu::util::DeviceExt;
 use crate::config::{KvCacheType, MoeFastPath};
 use crate::gpu::QUANT_SEGMENTS_WGSL;
 use crate::gpu_awake::GpuKeepAwake;
+use crate::gpu_context::{Placement, Resize};
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertView, HostExperts, RoutedExpert, VramExperts,
@@ -92,22 +93,30 @@ impl Default for Mimo2GpuOptions {
     }
 }
 
-/// Exact per-layer f32 KV bytes for `capacity` positions: full layers reserve
-/// `capacity` rows, sliding layers reserve `min(capacity, swa_span)` rows (both
-/// the CPU `SlotState` and the GPU KV buffer use this same formula).
-pub(crate) fn mimo2_kv_layer_bytes(cfg: &Mimo2Config, layer: usize, capacity: usize) -> u64 {
-    let rows = if cfg.is_swa(layer) {
-        capacity.min(cfg.swa_span) as u64
+/// KV rows of a layer for `capacity` positions: full layers reserve `capacity`
+/// rows, sliding layers `min(capacity, swa_span)`.
+fn mimo2_kv_rows(cfg: &Mimo2Config, layer: usize, capacity: usize) -> usize {
+    if cfg.is_swa(layer) {
+        capacity.min(cfg.swa_span)
     } else {
-        capacity as u64
-    };
-    rows.saturating_mul(cfg.kv_heads(layer) as u64)
-        .saturating_mul((cfg.head_dim + cfg.v_head_dim) as u64)
-        .saturating_mul(4)
+        capacity
+    }
 }
 
-/// Exact f32 KV bytes for text layers `start_layer..end_layer`.
-pub(crate) fn mimo2_kv_layers_bytes(
+/// Bytes of the half-float key and value of one position.
+fn mimo2_kv_row_bytes(cfg: &Mimo2Config, layer: usize) -> u64 {
+    (cfg.kv_heads(layer) as u64)
+        .saturating_mul((cfg.head_dim + cfg.v_head_dim) as u64)
+        .saturating_mul(2)
+}
+
+/// Exact half-float KV bytes of a GPU layer for `capacity` positions.
+pub(crate) fn mimo2_gpu_kv_layer_bytes(cfg: &Mimo2Config, layer: usize, capacity: usize) -> u64 {
+    (mimo2_kv_rows(cfg, layer, capacity) as u64).saturating_mul(mimo2_kv_row_bytes(cfg, layer))
+}
+
+/// Exact half-float KV bytes for text layers `start_layer..end_layer`.
+pub(crate) fn mimo2_gpu_kv_layers_bytes(
     cfg: &Mimo2Config,
     capacity: usize,
     start_layer: usize,
@@ -117,9 +126,16 @@ pub(crate) fn mimo2_kv_layers_bytes(
     let end = end_layer.min(cfg.text_layers).max(start);
     let mut total = 0u64;
     for layer in start..end {
-        total = total.saturating_add(mimo2_kv_layer_bytes(cfg, layer, capacity));
+        total = total.saturating_add(mimo2_gpu_kv_layer_bytes(cfg, layer, capacity));
     }
     total
+}
+
+/// Bytes of the attention scores of one token.
+fn score_bytes(cfg: &Mimo2Config, capacity: usize) -> u64 {
+    (cfg.n_head as u64)
+        .saturating_mul(capacity as u64)
+        .saturating_mul(4)
 }
 
 /// Exact float count of the aux buffer (norms/sinks/router biases/inv freqs).
@@ -629,8 +645,8 @@ fn batch_buffer_sizes(
         route_bytes,
         route_bytes,
         route_bytes,
-        align_up_u64(mul(mul(b, max_k_row)?, 4)?, 256),
-        align_up_u64(mul(mul(b, max_v_row)?, 4)?, 256),
+        align_up_u64(mul(mul(b, max_k_row)?, 2)?, 256),
+        align_up_u64(mul(mul(b, max_v_row)?, 2)?, 256),
     ];
     let _ = layers;
     Ok(sizes)
@@ -1595,10 +1611,10 @@ struct SharedLayer {
     k_rows: usize,
     inv_off: u32,
     sink_off: Option<u32>,
-    k_cache_off: u32,
-    v_cache_off: u32,
-    k_row_stride: u32,
-    v_row_stride: u32,
+    /// Halves of a key; the value of the same position follows.
+    k_row: u32,
+    /// Halves of a key and a value.
+    kv_row: u32,
     kv_span: u32,
     // weight matrices (kept alive alongside their bind groups)
     _qkv_mat: GpuMatrix,
@@ -2041,8 +2057,6 @@ pub(crate) struct Mimo2GpuShared {
     awake: Option<GpuKeepAwake>,
     prefill_chunk: usize,
     batch: Option<BatchOps>,
-    kv_total_floats: u32,
-    kv_bytes_gpu: usize,
     #[allow(dead_code)]
     dense_weight_bytes: u64,
     #[allow(dead_code)]
@@ -2189,45 +2203,26 @@ impl Mimo2GpuShared {
             wgpu::BufferUsages::COPY_SRC,
         )?;
 
-        // KV layout for layers 0..layers (one buffer per runner).
-        let mut kv_cur: u32 = 0;
-        let mut kv_info: Vec<(u32, u32, u32, u32, u32)> = Vec::with_capacity(layers);
-        for layer in 0..layers {
-            let kv_heads = cfg.kv_heads(layer) as u32;
-            let k_row = kv_heads * cfg.head_dim as u32;
-            let v_row = kv_heads * cfg.v_head_dim as u32;
-            let rows = if cfg.is_swa(layer) {
-                capacity.min(cfg.swa_span) as u32
-            } else {
-                capacity as u32
-            };
-            let k_floats = rows
-                .checked_mul(k_row)
-                .ok_or_else(|| gpu_err("KV cache layout overflow"))?;
-            let v_floats = rows
-                .checked_mul(v_row)
-                .ok_or_else(|| gpu_err("KV cache layout overflow"))?;
-            let k_off = kv_cur;
-            let v_off = kv_cur
-                .checked_add(k_floats)
-                .ok_or_else(|| gpu_err("KV cache layout overflow"))?;
-            kv_cur = v_off
-                .checked_add(v_floats)
-                .ok_or_else(|| gpu_err("KV cache layout overflow"))?;
-            kv_info.push((k_off, v_off, k_row, v_row, rows));
+        if cfg.head_dim % 2 != 0 || cfg.v_head_dim % 2 != 0 {
+            return Err(gpu_err(format!(
+                "head sizes {}/{} must be even",
+                cfg.head_dim, cfg.v_head_dim
+            )));
         }
-        let kv_total_floats = kv_cur;
-        let kv_bytes_gpu_slot = kv_total_floats as u64 * 4;
+        let kv_bytes_gpu_slot = mimo2_gpu_kv_layers_bytes(&cfg, capacity, 0, layers);
+        let kv_bytes_gpu_layer = (0..layers)
+            .map(|layer| mimo2_gpu_kv_layer_bytes(&cfg, layer, capacity))
+            .max()
+            .unwrap_or(0);
         let kv_bytes_gpu = usize::try_from(kv_bytes_gpu_slot)
             .map_err(|_| gpu_err("mimo2 GPU KV cache size overflow"))?;
         let max_buffer = limits.max_buffer_size;
         let max_binding = limits.max_storage_buffer_binding_size as u64;
-        if kv_bytes_gpu_slot > max_buffer || kv_bytes_gpu_slot > max_binding {
+        if kv_bytes_gpu_layer > max_buffer || kv_bytes_gpu_layer > max_binding {
             return Err(gpu_err(format!(
-                "mimo2 GPU KV cache needs {} MiB per slot for context {} and {} GPU layers, above device buffer limit {} MiB; lower --ctx-size",
-                kv_bytes_gpu_slot / MIB,
+                "mimo2 GPU KV cache needs {} MiB per layer for context {}, above device buffer limit {} MiB; lower --ctx-size",
+                kv_bytes_gpu_layer / MIB,
                 capacity,
-                layers,
                 (max_buffer.min(max_binding)) / MIB
             )));
         }
@@ -2564,13 +2559,13 @@ impl Mimo2GpuShared {
             let b_bk_tmp = make_storage(
                 &device,
                 "mimo2-batch-k-tmp",
-                (prefill_chunk * max_k_row) as u64 * 4,
+                (prefill_chunk * max_k_row) as u64 * 2,
                 wgpu::BufferUsages::COPY_SRC,
             )?;
             let b_bv_tmp = make_storage(
                 &device,
                 "mimo2-batch-v-tmp",
-                (prefill_chunk * max_v_row) as u64 * 4,
+                (prefill_chunk * max_v_row) as u64 * 2,
                 wgpu::BufferUsages::COPY_SRC,
             )?;
             let b_embed_param = make_uniform(
@@ -2626,7 +2621,8 @@ impl Mimo2GpuShared {
             let is_moe = cfg.is_moe(layer);
             let kv_heads = cfg.kv_heads(layer);
             let (q_rows, k_rows, _v_rows) = cfg.qkv_layout(layer);
-            let (k_cache_off, v_cache_off, k_row_stride, v_row_stride, _rows) = kv_info[layer];
+            let k_row = (cfg.kv_heads(layer) * cfg.head_dim) as u32;
+            let v_row = (cfg.kv_heads(layer) * cfg.v_head_dim) as u32;
             let qkv_mat = upload_matrix(&device, &queue, &gguf, &format!("{p}attn_qkv.weight"))?;
             let attn_out_mat =
                 upload_matrix(&device, &queue, &gguf, &format!("{p}attn_output.weight"))?;
@@ -3298,10 +3294,8 @@ impl Mimo2GpuShared {
                 k_rows,
                 inv_off,
                 sink_off: aux_layout.sinks[layer],
-                k_cache_off,
-                v_cache_off,
-                k_row_stride,
-                v_row_stride,
+                k_row,
+                kv_row: k_row + v_row,
                 kv_span: cfg.swa_span as u32,
                 _qkv_mat: qkv_mat,
                 _attn_out_mat: attn_out_mat,
@@ -3872,8 +3866,6 @@ impl Mimo2GpuShared {
             host,
             prefill_chunk: effective_prefill_chunk,
             batch,
-            kv_total_floats,
-            kv_bytes_gpu,
             dense_weight_bytes: dense_weight_bytes + fixed_f32_expert,
             budget_mib,
             prefetch,
@@ -3886,12 +3878,12 @@ impl Mimo2GpuShared {
         let s = &self.summary_base;
         let mut label = if s.cpu_layers == 0 {
             format!(
-                "gpu (mimo2, {}, {}/{} layers, kv f32, experts {})",
+                "gpu (mimo2, {}, {}/{} layers, kv f16, experts {})",
                 s.adapter, s.gpu_layers, self.cfg.text_layers, s.expert_format
             )
         } else {
             format!(
-                "hybrid (mimo2, {}, {} GPU layers (first) + {} CPU layers, kv f32, experts {})",
+                "hybrid (mimo2, {}, {} GPU layers (first) + {} CPU layers, kv f16, experts {})",
                 s.adapter, s.gpu_layers, s.cpu_layers, s.expert_format
             )
         };
@@ -3931,16 +3923,43 @@ impl Mimo2GpuShared {
     }
 
     fn create_runner(self: &Arc<Self>) -> Result<Mimo2GpuRunner, EngineError> {
-        let kv_bytes = self.kv_total_floats as u64 * 4;
-        let kv = make_storage(
-            &self.device,
-            "mimo2-kv",
-            kv_bytes,
-            wgpu::BufferUsages::empty(),
-        )?;
+        let kv = (0..self.layers)
+            .map(|layer| {
+                let bytes = mimo2_gpu_kv_layer_bytes(&self.cfg, layer, self.capacity);
+                make_storage(
+                    &self.device,
+                    "mimo2-kv",
+                    bytes,
+                    wgpu::BufferUsages::COPY_SRC,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let layer_res = self.layer_resources(&kv, None);
+        Ok(Mimo2GpuRunner {
+            shared: Arc::clone(self),
+            kv,
+            scores: None,
+            layer_res,
+            pos: 0,
+            tokens: Vec::new(),
+            capacity: self.capacity,
+            layers: self.layers,
+            logits: vec![0.0f32; self.cfg.n_vocab],
+            images: PromptImages::default(),
+        })
+    }
+
+    /// Bind groups and parameters of a runner with the given KV layers. Its
+    /// attention scores go to `own_scores` if the shared ones are too small.
+    fn layer_resources(
+        &self,
+        kv_layers: &[wgpu::Buffer],
+        own_scores: Option<&ScoreBuffers>,
+    ) -> Vec<RunnerLayerRes> {
         let mut layer_res = Vec::with_capacity(self.layers);
         for layer in 0..self.layers {
             let sl = &self.layers_data[layer];
+            let kv = &kv_layers[layer];
             let kvh = sl.kv_heads as u32;
             let lcfg = &self.cfg;
             let rope_param = make_uniform(
@@ -3956,10 +3975,10 @@ impl Mimo2GpuShared {
                     q_off: self.act_layout.qkv,
                     k_off: self.act_layout.qkv + sl.q_rows as u32,
                     v_off: self.act_layout.qkv + (sl.q_rows + sl.k_rows) as u32,
-                    k_cache_off: sl.k_cache_off,
-                    v_cache_off: sl.v_cache_off,
-                    k_row_stride: sl.k_row_stride,
-                    v_row_stride: sl.v_row_stride,
+                    k_cache_off: 0,
+                    v_cache_off: sl.k_row,
+                    k_row_stride: sl.kv_row,
+                    v_row_stride: sl.kv_row,
                     value_scale: lcfg.value_scale,
                     is_ring: if sl.is_swa { 1 } else { 0 },
                     span: sl.kv_span,
@@ -3975,7 +3994,7 @@ impl Mimo2GpuShared {
                 "mimo2-rope-bg",
                 &[
                     bind_buf(0, &self.act),
-                    bind_buf(1, &kv),
+                    bind_buf(1, kv),
                     bind_buf(2, &self.aux),
                     bind_buf(3, &rope_param),
                 ],
@@ -3994,10 +4013,10 @@ impl Mimo2GpuShared {
                     q_off: self.act_layout.qkv,
                     out_off: self.act_layout.attn_out,
                     scores_off: 0,
-                    k_cache_off: sl.k_cache_off,
-                    v_cache_off: sl.v_cache_off,
-                    k_row_stride: sl.k_row_stride,
-                    v_row_stride: sl.v_row_stride,
+                    k_cache_off: 0,
+                    v_cache_off: sl.k_row,
+                    k_row_stride: sl.kv_row,
+                    v_row_stride: sl.kv_row,
                     score_stride: self.capacity as u32,
                     scale: 1.0 / (lcfg.head_dim as f32).sqrt(),
                     sink_off: sl.sink_off.unwrap_or(u32::MAX),
@@ -4016,9 +4035,9 @@ impl Mimo2GpuShared {
                 "mimo2-attn-bg",
                 &[
                     bind_buf(0, &self.act),
-                    bind_buf(1, &kv),
+                    bind_buf(1, kv),
                     bind_buf(2, &self.aux),
-                    bind_buf(3, &self.scores),
+                    bind_buf(3, own_scores.map_or(&self.scores, |own| &own.token)),
                     bind_buf(4, &attn_param),
                 ],
             );
@@ -4029,7 +4048,7 @@ impl Mimo2GpuShared {
                     "mimo2-batch-rope-bg",
                     &[
                         bind_buf(0, &batch.act),
-                        bind_buf(1, &kv),
+                        bind_buf(1, kv),
                         bind_buf(2, &batch.bk_tmp),
                         bind_buf(3, &batch.bv_tmp),
                         bind_buf(4, &self.aux),
@@ -4042,11 +4061,11 @@ impl Mimo2GpuShared {
                     "mimo2-batch-attn-bg",
                     &[
                         bind_buf(0, &batch.act),
-                        bind_buf(1, &kv),
+                        bind_buf(1, kv),
                         bind_buf(2, &batch.bk_tmp),
                         bind_buf(3, &batch.bv_tmp),
                         bind_buf(4, &self.aux),
-                        bind_buf(5, &batch.scores),
+                        bind_buf(5, own_scores.map_or(&batch.scores, |own| &own.batch)),
                         bind_buf(6, &batch.attn_param),
                     ],
                 );
@@ -4063,19 +4082,21 @@ impl Mimo2GpuShared {
                 batch_attn_bg,
             });
         }
-        Ok(Mimo2GpuRunner {
-            shared: Arc::clone(self),
-            _kv: kv,
-            layer_res,
-            pos: 0,
-            tokens: Vec::new(),
-            capacity: self.capacity,
-            layers: self.layers,
-            logits: vec![0.0f32; self.cfg.n_vocab],
-            images: PromptImages::default(),
-        })
+        layer_res
     }
 }
+
+/// Attention scores of a runner whose context outgrew the shared buffers.
+struct ScoreBuffers {
+    token: wgpu::Buffer,
+    batch: wgpu::Buffer,
+    /// Prompt tokens per batch that `batch` has room for.
+    batch_tokens: usize,
+}
+
+/// VRAM for the scores of a batch with a long context. Longer contexts take
+/// smaller batches.
+const LONG_BATCH_SCORE_BYTES: u64 = 256 * MIB;
 
 struct RunnerLayerRes {
     rope_param: wgpu::Buffer,
@@ -4100,8 +4121,9 @@ enum PrefillChunkOut {
 
 pub struct Mimo2GpuRunner {
     shared: Arc<Mimo2GpuShared>,
-    // Kept alive for the runner bind groups' KV storage.
-    _kv: wgpu::Buffer,
+    /// Rows of a key and a value of each GPU layer.
+    kv: Vec<wgpu::Buffer>,
+    scores: Option<ScoreBuffers>,
     layer_res: Vec<RunnerLayerRes>,
     pos: usize,
     tokens: Vec<u32>,
@@ -4229,22 +4251,86 @@ impl Mimo2GpuRunner {
         &self.shared.cfg
     }
 
+    /// Make room for `capacity` positions, keeping the current sequence. More
+    /// positions than reserved at load time live in host memory.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity == self.capacity || capacity < self.pos {
+            return Ok(());
+        }
+        let shared = Arc::clone(&self.shared);
+        let cfg = &shared.cfg;
+        let old = self.capacity;
+        let _exec = shared.exec.lock().unwrap_or_else(|p| p.into_inner());
+        let resize = Resize::begin(&shared.device, &shared.queue);
+        let (placement, scores) = if capacity <= shared.capacity {
+            (Placement::Vram, None)
+        } else {
+            let token_bytes = score_bytes(cfg, capacity);
+            let batch_tokens = usize::try_from(LONG_BATCH_SCORE_BYTES / token_bytes)
+                .unwrap_or(1)
+                .clamp(1, shared.prefill_chunk.max(1));
+            let vram = Placement::Vram;
+            let scores = ScoreBuffers {
+                token: resize.allocate("mimo2-scores", token_bytes, vram)?,
+                batch: resize.allocate(
+                    "mimo2-batch-scores",
+                    token_bytes * batch_tokens as u64,
+                    vram,
+                )?,
+                batch_tokens,
+            };
+            (Placement::Host, Some(scores))
+        };
+        // While shrinking, some layers may already be small.
+        self.capacity = old.min(capacity);
+        for (layer, kv) in self.kv.iter_mut().enumerate() {
+            if mimo2_kv_rows(cfg, layer, capacity) == mimo2_kv_rows(cfg, layer, old) {
+                continue;
+            }
+            // A sliding ring of another length has not wrapped around yet.
+            let placement = if cfg.is_swa(layer) {
+                Placement::Vram
+            } else {
+                placement
+            };
+            let bytes = mimo2_gpu_kv_layer_bytes(cfg, layer, capacity);
+            let keep = self.pos as u64 * mimo2_kv_row_bytes(cfg, layer);
+            let result = resize.replace(kv, "mimo2-kv", bytes, keep, placement);
+            if result.is_err() {
+                self.layer_res = shared.layer_resources(&self.kv, self.scores.as_ref());
+                return result;
+            }
+            // The bind groups keep the replaced buffer alive.
+            self.layer_res.clear();
+            resize.release_replaced();
+        }
+        self.capacity = capacity;
+        self.scores = scores;
+        self.layer_res = shared.layer_resources(&self.kv, self.scores.as_ref());
+        Ok(())
+    }
+
+    /// Prompt tokens to process at once.
+    fn batch_tokens(&self) -> usize {
+        let shared = self.shared.prefill_chunk.max(1);
+        self.scores.as_ref().map_or(shared, |own| own.batch_tokens)
+    }
+
     pub fn kv_type(&self) -> KvCacheType {
-        KvCacheType::F32
+        KvCacheType::F16
     }
 
     pub fn kv_type_label(&self) -> &'static str {
-        "f32"
+        "f16"
     }
 
     pub fn kv_bytes(&self) -> usize {
-        self.shared.kv_bytes_gpu
+        self.kv_bytes_at(self.capacity)
     }
 
-    /// Exact per-slot GPU KV bytes at `capacity` positions (matches the CPU
-    /// `state_bytes_at` formula and the GPU allocation).
+    /// Exact per-slot GPU KV bytes at `capacity` positions.
     pub fn kv_bytes_at(&self, capacity: usize) -> usize {
-        let bytes = mimo2_kv_layers_bytes(&self.shared.cfg, capacity, 0, self.shared.layers);
+        let bytes = mimo2_gpu_kv_layers_bytes(&self.shared.cfg, capacity, 0, self.shared.layers);
         usize::try_from(bytes).unwrap_or(usize::MAX)
     }
 
@@ -4339,7 +4425,7 @@ impl Mimo2GpuRunner {
             });
         }
         if self.shared.batch.is_some() && tokens.len() > 1 {
-            let chunk_size = self.shared.prefill_chunk.max(1);
+            let chunk_size = self.batch_tokens();
             let mut offset = 0usize;
             let mut last_logits = None;
             while offset < tokens.len() {
@@ -4445,7 +4531,7 @@ impl Mimo2GpuRunner {
     ) -> Result<PrefillChunkOut, EngineError> {
         let len = tokens.len();
         let shared = Arc::clone(&self.shared);
-        if shared.batch.is_none() || len == 0 || len > shared.prefill_chunk {
+        if shared.batch.is_none() || len == 0 || len > self.batch_tokens() {
             return Err(gpu_err("invalid batched prefill chunk"));
         }
         if start_pos != self.pos {
@@ -4521,10 +4607,10 @@ impl Mimo2GpuRunner {
                 k_off: batch.layout.qkv + q_rows as u32,
                 v_off: batch.layout.qkv + (q_rows + k_rows) as u32,
                 qkv_stride,
-                k_cache_off: sl.k_cache_off,
-                v_cache_off: sl.v_cache_off,
-                k_row_stride: sl.k_row_stride,
-                v_row_stride: sl.v_row_stride,
+                k_cache_off: 0,
+                v_cache_off: sl.k_row,
+                k_row_stride: sl.kv_row,
+                v_row_stride: sl.kv_row,
                 value_scale: cfg.value_scale,
                 is_ring: if sl.is_swa { 1 } else { 0 },
                 span: sl.kv_span,
@@ -4548,10 +4634,10 @@ impl Mimo2GpuRunner {
                 out_off: batch.layout.attn_out,
                 qkv_stride,
                 out_stride: (cfg.n_head * cfg.v_head_dim) as u32,
-                k_cache_off: sl.k_cache_off,
-                v_cache_off: sl.v_cache_off,
-                k_row_stride: sl.k_row_stride,
-                v_row_stride: sl.v_row_stride,
+                k_cache_off: 0,
+                v_cache_off: sl.k_row,
+                k_row_stride: sl.kv_row,
+                v_row_stride: sl.kv_row,
                 score_stride: self.capacity as u32,
                 scale: 1.0 / (cfg.head_dim as f32).sqrt(),
                 sink_off: sl.sink_off.unwrap_or(u32::MAX),
@@ -4587,9 +4673,7 @@ impl Mimo2GpuRunner {
                 pass.dispatch_workgroups(len as u32, 1, 1);
                 encode_gemv_batch(&mut pass, &shared, &bops.qkv, len);
                 let total_items = (cfg.n_head * (cfg.rope_dim / 2))
-                    + (sl.kv_heads * (cfg.rope_dim / 2))
-                    + (sl.kv_heads * (cfg.head_dim - cfg.rope_dim))
-                    + (sl.kv_heads * cfg.v_head_dim);
+                    + (sl.kv_heads * (cfg.head_dim + cfg.v_head_dim) / 2);
                 pass.set_pipeline(&shared.pipelines.rope_batch);
                 pass.set_bind_group(0, batch_rope_bg, &[]);
                 pass.dispatch_workgroups((total_items as u32).div_ceil(128), len as u32, 1);
@@ -4619,17 +4703,18 @@ impl Mimo2GpuRunner {
             }
             if sl.is_swa {
                 let span = cfg.swa_span;
-                let k_bytes = sl.k_row_stride as u64 * 4;
-                let v_bytes = sl.v_row_stride as u64 * 4;
+                let k_bytes = sl.k_row as u64 * 2;
+                let v_bytes = (sl.kv_row - sl.k_row) as u64 * 2;
                 for t in 0..len {
                     let pos = start_pos + t;
                     let slot = (pos % span) as u64;
                     let src_k = t as u64 * k_bytes;
                     let src_v = t as u64 * v_bytes;
-                    let dst_k = (sl.k_cache_off as u64 + slot * sl.k_row_stride as u64) * 4;
-                    let dst_v = (sl.v_cache_off as u64 + slot * sl.v_row_stride as u64) * 4;
-                    encoder.copy_buffer_to_buffer(&batch.bk_tmp, src_k, &self._kv, dst_k, k_bytes);
-                    encoder.copy_buffer_to_buffer(&batch.bv_tmp, src_v, &self._kv, dst_v, v_bytes);
+                    let dst_k = slot * sl.kv_row as u64 * 2;
+                    let dst_v = dst_k + k_bytes;
+                    let kv = &self.kv[layer];
+                    encoder.copy_buffer_to_buffer(&batch.bk_tmp, src_k, kv, dst_k, k_bytes);
+                    encoder.copy_buffer_to_buffer(&batch.bv_tmp, src_v, kv, dst_v, v_bytes);
                 }
             }
             if let (true, Some(host)) = (sl.is_moe, shared.host.as_ref()) {
@@ -5018,10 +5103,10 @@ impl Mimo2GpuRunner {
                 q_off: act_layout.qkv,
                 k_off: act_layout.qkv + sl.q_rows as u32,
                 v_off: act_layout.qkv + (sl.q_rows + sl.k_rows) as u32,
-                k_cache_off: sl.k_cache_off,
-                v_cache_off: sl.v_cache_off,
-                k_row_stride: sl.k_row_stride,
-                v_row_stride: sl.v_row_stride,
+                k_cache_off: 0,
+                v_cache_off: sl.k_row,
+                k_row_stride: sl.kv_row,
+                v_row_stride: sl.kv_row,
                 value_scale: cfg.value_scale,
                 is_ring: if sl.is_swa { 1 } else { 0 },
                 span: sl.kv_span,
@@ -5042,10 +5127,10 @@ impl Mimo2GpuRunner {
                 q_off: act_layout.qkv,
                 out_off: act_layout.attn_out,
                 scores_off: 0,
-                k_cache_off: sl.k_cache_off,
-                v_cache_off: sl.v_cache_off,
-                k_row_stride: sl.k_row_stride,
-                v_row_stride: sl.v_row_stride,
+                k_cache_off: 0,
+                v_cache_off: sl.k_row,
+                k_row_stride: sl.kv_row,
+                v_row_stride: sl.kv_row,
                 score_stride: self.capacity as u32,
                 scale: 1.0 / (cfg.head_dim as f32).sqrt(),
                 sink_off: sl.sink_off.unwrap_or(u32::MAX),
@@ -5072,9 +5157,7 @@ impl Mimo2GpuRunner {
                 encode_gemv(&mut pass, &shared, &sl.qkv);
                 // fused RoPE (Q/K) + V scale + KV store
                 let total_items = (cfg.n_head * (cfg.rope_dim / 2))
-                    + (sl.kv_heads * (cfg.rope_dim / 2))
-                    + (sl.kv_heads * (cfg.head_dim - cfg.rope_dim))
-                    + (sl.kv_heads * cfg.v_head_dim);
+                    + (sl.kv_heads * (cfg.head_dim + cfg.v_head_dim) / 2);
                 pass.set_pipeline(&shared.pipelines.rope_fused);
                 pass.set_bind_group(0, &lr.rope_bg, &[]);
                 pass.dispatch_workgroups((total_items as u32).div_ceil(128), 1, 1);
@@ -6063,8 +6146,7 @@ pub(crate) fn plan_mimo2_gpu_prefix_layers(
         .checked_div(100 + VRAM_HEADROOM_PERCENT)
         .unwrap_or(0);
     for layers in (1..=cfg.text_layers).rev() {
-        let kv_per_slot = mimo2_kv_layers_bytes(cfg, capacity, 0, layers);
-        if kv_per_slot > kv_buffer_limit {
+        if mimo2_gpu_kv_layer_bytes(cfg, layers - 1, capacity) > kv_buffer_limit {
             continue;
         }
         let bytes = estimate_fixed_bytes(gguf, cfg, capacity, slots, layers)?;
@@ -6128,7 +6210,7 @@ fn estimate_fixed_bytes(
     let aux_bytes = aux_float_count(cfg, layers)?
         .checked_mul(4)
         .ok_or_else(|| gpu_err("aux byte estimate overflow"))?;
-    let kv_bytes = mimo2_kv_layers_bytes(cfg, capacity, 0, layers).saturating_mul(slots);
+    let kv_bytes = mimo2_gpu_kv_layers_bytes(cfg, capacity, 0, layers).saturating_mul(slots);
     let raw_layout = raw_slot_layout(gguf, cfg, layers)?;
     let all_moe_raw = raw_layout
         .as_ref()
@@ -6309,12 +6391,24 @@ impl Mimo2HybridRunner {
         self.gpu.config()
     }
 
+    /// Make room for `capacity` positions, keeping the current sequence.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity == self.capacity || capacity < self.position() {
+            return Ok(());
+        }
+        self.capacity = self.capacity.min(capacity);
+        self.cpu.resize(capacity)?;
+        self.gpu.resize(capacity)?;
+        self.capacity = capacity;
+        Ok(())
+    }
+
     pub fn kv_type(&self) -> KvCacheType {
         KvCacheType::F32
     }
 
     pub fn kv_type_label(&self) -> &'static str {
-        "f32"
+        "f16 on the GPU, f32 on the CPU"
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -6450,7 +6544,7 @@ impl Mimo2HybridRunner {
             });
         }
         if self.gpu.shared.batch.is_some() && tokens.len() > 1 {
-            let chunk_size = self.gpu.shared.prefill_chunk.max(1);
+            let chunk_size = self.gpu.batch_tokens();
             let mut offset = 0usize;
             while offset < tokens.len() {
                 let chunk_end = (offset + chunk_size).min(tokens.len());
@@ -6959,10 +7053,11 @@ mod tests {
         cfg.block_count = 1;
         cfg.layer_kinds = vec![LayerKind::Full];
         cfg.moe_layers = vec![false];
+        cfg.kv_full = 2;
         let gguf = tiny_dense_gguf(&cfg);
         let capacity = 8192usize;
-        let kv_slot = mimo2_kv_layers_bytes(&cfg, capacity, 0, 1);
-        assert_eq!(kv_slot, 8192 * 1 * 24 * 4);
+        let kv_slot = mimo2_gpu_kv_layers_bytes(&cfg, capacity, 0, 1);
+        assert_eq!(kv_slot, 8192 * 2 * 24 * 2);
         let fixed1 = estimate_fixed_bytes(&gguf, &cfg, capacity, 1, 1).unwrap();
         let fixed8 = estimate_fixed_bytes(&gguf, &cfg, capacity, 8, 1).unwrap();
         assert_eq!(fixed8 - fixed1, kv_slot * 7);
@@ -7003,10 +7098,11 @@ mod tests {
         cfg.block_count = 1;
         cfg.layer_kinds = vec![LayerKind::Full];
         cfg.moe_layers = vec![false];
+        cfg.kv_full = 2;
         let gguf = Arc::new(tiny_dense_gguf(&cfg));
         let capacity = 16384usize;
-        let kv_slot = mimo2_kv_layers_bytes(&cfg, capacity, 0, 1); // ~1.5 MiB
-                                                                   // 5 MiB budget (allowed ~4.55 MiB) fits 1 slot (~3.6 MiB) not 2.
+        let kv_slot = mimo2_gpu_kv_layers_bytes(&cfg, capacity, 0, 1); // ~1.5 MiB
+                                                                       // 5 MiB budget (allowed ~4.55 MiB) fits 1 slot (~3.6 MiB) not 2.
         let one = Mimo2GpuShared::new(
             Arc::clone(&gguf),
             cfg.clone(),

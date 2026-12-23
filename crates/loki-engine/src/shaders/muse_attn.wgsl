@@ -1,6 +1,7 @@
 // Muse-Glimmer GQA attention (full causal NoPE table or sliding-window RoPE
 // ring, no sinks). One workgroup (256 lanes) per query head; per-head scores
-// live in the activation scratch buffer.
+// live in the activation scratch buffer. The KV cache holds half floats; its
+// offsets, strides and the head size are even.
 
 struct AttnParams {
     pos: u32,
@@ -27,7 +28,7 @@ struct AttnParams {
 
 @group(0) @binding(0) var<uniform> p: AttnParams;
 @group(0) @binding(1) var<storage, read_write> act: array<f32>;
-@group(0) @binding(4) var<storage, read_write> kv: array<f32>;
+@group(0) @binding(4) var<storage, read_write> kv: array<u32>;
 
 var<workgroup> red: array<f32, 256>;
 
@@ -56,8 +57,10 @@ fn main(
         let slot = select(j, j % p.span, p.is_ring != 0u);
         let kbase = p.k_cache_off + slot * p.row_stride + kvh * p.head_dim;
         var dot: f32 = 0.0;
-        for (var d: u32 = 0u; d < p.head_dim; d = d + 1u) {
-            dot = dot + act[qbase + d] * kv[kbase + d];
+        for (var d: u32 = 0u; d < p.head_dim; d = d + 2u) {
+            let k = unpack2x16float(kv[(kbase + d) >> 1u]);
+            dot = dot + act[qbase + d] * k.x;
+            dot = dot + act[qbase + d + 1u] * k.y;
         }
         let s = dot * p.scale;
         act[sbase + t] = s;
@@ -122,7 +125,8 @@ fn main(
             let j = p.start + tt;
             let slot = select(j, j % p.span, p.is_ring != 0u);
             let vbase = p.v_cache_off + slot * p.row_stride + kvh * p.head_dim;
-            acc = acc + act[sbase + tt] * kv[vbase + d_v];
+            let v = unpack2x16float(kv[(vbase + d_v) >> 1u])[d_v & 1u];
+            acc = acc + act[sbase + tt] * v;
             tt = tt + 1u;
         }
         act[p.out_off + head * p.head_dim + d_v] = acc * inv;

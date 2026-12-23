@@ -824,6 +824,18 @@ impl Qwen4ExpRunner {
         self.capacity
     }
 
+    /// Allow `capacity` positions. Their memory is taken as they fill up.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity >= self.position() {
+            let more = self
+                .state_bytes_at(capacity)
+                .saturating_sub(self.state_bytes_at(self.position()));
+            crate::context::require_host_memory(more as u64)?;
+            self.capacity = capacity;
+        }
+        Ok(())
+    }
+
     pub fn config(&self) -> &Qwen4ExpConfig {
         &self.cfg
     }

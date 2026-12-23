@@ -67,6 +67,10 @@ fn r0(i: u32) -> f32 {
 fn r1(i: u32) -> f32 {
     return bitcast<f32>(B1[i]);
 }
+// Half float `i` of B1.
+fn half1(i: u32) -> f32 {
+    return unpack2x16float(B1[i >> 1u])[i & 1u];
+}
 fn r2(i: u32) -> f32 {
     return bitcast<f32>(B2[i]);
 }
@@ -392,7 +396,7 @@ fn kda_gated_norm(
 
 // ---- indexer ----
 // B0 = scratch (k_norm off0, gates off1); B1 = state (tail_k off2,
-// tail_gate off3, idx_keys off4); B2 = aux ape off5.
+// tail_gate off3); B2 = aux ape off5; B3 = idx_keys (half floats).
 // P.n = dim, P.groups = kpool, P.a = tail row, P.b = completing, P.c = group idx.
 @compute @workgroup_size(256)
 fn indexer_update(@builtin(local_invocation_index) tid: u32) {
@@ -406,6 +410,7 @@ fn indexer_update(@builtin(local_invocation_index) tid: u32) {
     workgroupBarrier();
     if (P.b != 0u) {
         for (var d: u32 = tid; d < dim; d = d + 256u) {
+            // Two lanes compute the halves of one word.
             var mx: f32 = -1.0e30;
             for (var j: u32 = 0u; j < kpool; j = j + 1u) {
                 let logit = r1(P.off3 + j * dim + d) + r2(P.off5 + j * dim + d);
@@ -422,12 +427,16 @@ fn indexer_update(@builtin(local_invocation_index) tid: u32) {
                 let w = exp(logit - mx) / sum;
                 acc = acc + w * r1(P.off2 + j * dim + d);
             }
-            w1(P.off4 + P.c * dim + d, acc);
+            sh_g[d] = acc;
+        }
+        workgroupBarrier();
+        if (tid < dim && (tid & 1u) == 0u) {
+            B3[(P.c * dim + tid) >> 1u] = pack2x16float(vec2<f32>(sh_g[tid], sh_g[tid + 1u]));
         }
     }
 }
 
-// B0 = q off0, weights off1, scores out off2; B1 = idx_keys state off3.
+// B0 = q off0, weights off1; B1 = idx_keys (half floats); B2 = scores out.
 // P.n = complete groups, P.k = dim, P.a = heads, f0 = 1/sqrt(dim).
 @compute @workgroup_size(256)
 fn indexer_scores(
@@ -444,7 +453,7 @@ fn indexer_scores(
     for (var h: u32 = 0u; h < heads; h = h + 1u) {
         var part: f32 = 0.0;
         if (tid < dim) {
-            part = r0(P.off0 + h * dim + tid) * r1(P.off3 + g * dim + tid);
+            part = r0(P.off0 + h * dim + tid) * half1(g * dim + tid);
         }
         let dot = reduce_sum_256(part, tid);
         if (tid == 0u) {
@@ -453,7 +462,7 @@ fn indexer_scores(
         workgroupBarrier();
     }
     if (tid == 0u) {
-        w0(P.off2 + g, acc * fp(P.f1));
+        w2(g, acc * fp(P.f1));
     }
 }
 
@@ -577,8 +586,27 @@ fn indexer_select_attended(@builtin(local_invocation_index) tid: u32) {
 }
 
 // ---- MLA attention ----
+// Collects the attended rows of a latent cache in host memory, which every head
+// would read again. B0 = positions u32 off1, B1 = latent cache, B2 = rows out.
+// P.n = attended count, P.k = words per row (at most 256), P.c = indirect flag.
+@compute @workgroup_size(256)
+fn gather_rows(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let j = wg.x;
+    if (j >= P.n || tid >= P.k) {
+        return;
+    }
+    var pos = j;
+    if (P.c != 0u) {
+        pos = B0[P.off1 + j];
+    }
+    B2[j * P.k + tid] = B1[pos * P.k + tid];
+}
+
 // B0 = scratch (q_abs off0, positions u32 off1, agg out off2);
-// B1 = state latent cache (layer base off3).
+// B1 = latent cache (half floats).
 // P.n = attended count, P.k = kv_lora, P.a = heads, P.c = indirect flag,
 // f0 = scale.
 @compute @workgroup_size(256)
@@ -609,7 +637,7 @@ fn mla_attention(
                 pos = B0[P.off1 + j];
             }
             for (var d: u32 = lane; d < kv; d = d + 32u) {
-                part = part + r0(qb + d) * r1(P.off3 + pos * kv + d);
+                part = part + r0(qb + d) * half1(pos * kv + d);
             }
         }
         sh_g[tid] = part;
@@ -651,7 +679,7 @@ fn mla_attention(
             if (indirect) {
                 pos = B0[P.off1 + j];
             }
-            acc = acc + sh_f[j] * r1(P.off3 + pos * kv + d);
+            acc = acc + sh_f[j] * half1(pos * kv + d);
         }
         w0(P.off2 + h * kv + d, acc);
     }
@@ -859,14 +887,15 @@ fn stream_mean(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---- generic copies / zero ----
-// B0 src off0, B1 dst off1, P.n len.
+// B0 src off0, B1 dst off1 (in half floats, even), P.n len (even).
 @compute @workgroup_size(256)
-fn copy_words(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn store_halves(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x * 2u;
     if (i >= P.n) {
         return;
     }
-    B1[P.off1 + i] = B0[P.off0 + i];
+    let pair = vec2<f32>(r0(P.off0 + i), r0(P.off0 + i + 1u));
+    B1[(P.off1 + i) >> 1u] = pack2x16float(pair);
 }
 
 // B0 target off0, P.n words, P.a = grid-stride in words (grid_x * 256).

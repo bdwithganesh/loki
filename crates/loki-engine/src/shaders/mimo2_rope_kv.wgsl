@@ -1,7 +1,7 @@
 // Fused partial split-half RoPE (Q/K) + value scaling + KV cache store for
-// mimo2. One dispatch performs all four independent phases: Q pairs, K pairs
-// (rotated and stored to the cache), non-rotary K tail stores, and scaled V
-// stores.
+// mimo2. One dispatch performs all independent phases: Q pairs rotated in
+// place, and pairs of neighbouring K and V values, rotated or scaled, stored to
+// the cache as half floats.
 
 struct RopeParams {
     pos: u32,
@@ -27,19 +27,31 @@ struct RopeParams {
 };
 
 @group(0) @binding(0) var<storage, read_write> act: array<f32>;
-@group(0) @binding(1) var<storage, read_write> kv: array<f32>;
+@group(0) @binding(1) var<storage, read_write> kv: array<u32>;
 @group(0) @binding(2) var<storage, read> aux: array<f32>;
 @group(0) @binding(3) var<uniform> p: RopeParams;
+
+// Dimension `d` of the rotated key at `base`.
+fn rotated_key(base: u32, d: u32) -> f32 {
+    if (d >= 2u * p.rope_half) {
+        return act[base + d];
+    }
+    let j = d % p.rope_half;
+    let angle = f32(p.pos) * aux[p.inv_off + j];
+    let a = act[base + j];
+    let b = act[base + j + p.rope_half];
+    if (d < p.rope_half) {
+        return a * cos(angle) - b * sin(angle);
+    }
+    return b * cos(angle) + a * sin(angle);
+}
 
 @compute @workgroup_size(128)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     let q_items = p.n_q_head * p.rope_half;
-    let k_rope_items = p.n_kv_head * p.rope_half;
-    let rope_dim = p.rope_half * 2u;
-    let tail_dim = p.head_dim - rope_dim;
-    let k_tail_items = p.n_kv_head * tail_dim;
-    let total = q_items + k_rope_items + k_tail_items + p.n_kv_head * p.v_head_dim;
+    let k_items = p.n_kv_head * p.head_dim / 2u;
+    let total = q_items + k_items + p.n_kv_head * p.v_head_dim / 2u;
     if (idx >= total) {
         return;
     }
@@ -57,39 +69,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let slot = select(p.pos, p.pos % p.span, p.is_ring != 0u);
-    if (idx < q_items + k_rope_items) {
-        let t = idx - q_items;
-        let head = t / p.rope_half;
-        let j = t % p.rope_half;
-        let base = p.k_off + head * p.head_dim;
-        let angle = f32(p.pos) * aux[p.inv_off + j];
-        let cs = cos(angle);
-        let sn = sin(angle);
-        let a = act[base + j];
-        let b = act[base + j + p.rope_half];
-        let na = a * cs - b * sn;
-        let nb = b * cs + a * sn;
-        act[base + j] = na;
-        act[base + j + p.rope_half] = nb;
-        let dst = p.k_cache_off + slot * p.k_row_stride + head * p.head_dim;
-        kv[dst + j] = na;
-        kv[dst + j + p.rope_half] = nb;
+    if (idx < q_items + k_items) {
+        let t = 2u * (idx - q_items);
+        let d = t % p.head_dim;
+        let base = p.k_off + t - d;
+        let pair = vec2<f32>(rotated_key(base, d), rotated_key(base, d + 1u));
+        kv[(p.k_cache_off + slot * p.k_row_stride + t) >> 1u] = pack2x16float(pair);
         return;
     }
-    if (idx < q_items + k_rope_items + k_tail_items) {
-        let t = idx - q_items - k_rope_items;
-        let tail_div = max(tail_dim, 1u);
-        let head = t / tail_div;
-        let d = t % tail_div;
-        let dim = rope_dim + d;
-        let src = p.k_off + head * p.head_dim + dim;
-        let dst = p.k_cache_off + slot * p.k_row_stride + head * p.head_dim + dim;
-        kv[dst] = act[src];
-        return;
-    }
-    let t = idx - q_items - k_rope_items - k_tail_items;
-    let head = t / p.v_head_dim;
-    let d = t % p.v_head_dim;
-    let v = act[p.v_off + head * p.v_head_dim + d] * p.value_scale;
-    kv[p.v_cache_off + slot * p.v_row_stride + head * p.v_head_dim + d] = v;
+    let t = 2u * (idx - q_items - k_items);
+    let v = vec2<f32>(act[p.v_off + t], act[p.v_off + t + 1u]) * p.value_scale;
+    kv[(p.v_cache_off + slot * p.v_row_stride + t) >> 1u] = pack2x16float(v);
 }

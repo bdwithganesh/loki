@@ -20,6 +20,14 @@ pub struct LayerKv {
 }
 
 impl LayerKv {
+    fn ring_len(cfg: &MuseGlimmerConfig, layer: usize, capacity: usize) -> usize {
+        if cfg.sliding[layer] {
+            capacity.min(cfg.sliding_window.saturating_add(RING_MARGIN))
+        } else {
+            capacity
+        }
+    }
+
     fn try_new(
         cfg: &MuseGlimmerConfig,
         layer: usize,
@@ -27,11 +35,7 @@ impl LayerKv {
     ) -> Result<Self, EngineError> {
         let sliding = cfg.sliding[layer];
         let window = if sliding { cfg.sliding_window } else { 0 };
-        let ring_len = if sliding {
-            capacity.min(cfg.sliding_window.saturating_add(RING_MARGIN))
-        } else {
-            capacity
-        };
+        let ring_len = Self::ring_len(cfg, layer, capacity);
         let kv_dim = cfg.kv_dim();
         let len = ring_len.saturating_mul(kv_dim);
         let mut k = Vec::new();
@@ -129,6 +133,27 @@ impl SlotState {
             pos: 0,
             high_water: 0,
         })
+    }
+
+    /// Change the number of positions that fit to `capacity`, which is not below
+    /// the current one.
+    pub fn resize(&mut self, cfg: &MuseGlimmerConfig, capacity: usize) -> Result<(), EngineError> {
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let old = layer.ring_len;
+            let ring_len = LayerKv::ring_len(cfg, self.layer_start + i, capacity);
+            // A ring of another length has not wrapped around yet, so the rows
+            // stay where they are.
+            let len = ring_len.saturating_mul(cfg.kv_dim());
+            layer.ring_len = old.min(ring_len);
+            for rows in [&mut layer.k, &mut layer.v] {
+                rows.try_reserve_exact(len.saturating_sub(rows.len()))
+                    .map_err(|e| EngineError::ContextMemory(e.to_string()))?;
+                rows.resize(len, 0.0);
+                rows.shrink_to_fit();
+            }
+            layer.ring_len = ring_len;
+        }
+        Ok(())
     }
 
     /// Store `k`/`v` for `(pos, layer_idx)` in the proper table/ring row.

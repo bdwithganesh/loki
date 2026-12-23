@@ -15,10 +15,6 @@ pub const METADATA_PREFIX: &str = "minimax-m3.";
 pub const DEFAULT_CONTEXT_CAP: usize = 8192;
 /// Upper bound accepted for `--moe-expert-cache-mib` (256 GiB).
 pub const MAX_EXPERT_CACHE_MIB: u64 = 256 * 1024;
-/// Maximum state bytes per sequence slot (64 GiB).
-pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-/// Maximum supported per-slot context capacity for the CPU runner (32K tokens).
-pub const MAX_CONTEXT_CAP: usize = 32768;
 /// Routed-expert normalization sum clamp (2^-14).
 pub const MOE_NORM_MIN_SUM: f32 = 6.103_515_625e-5;
 /// SwiGLU-OAI clamp and sigmoid slope.
@@ -555,31 +551,19 @@ impl MinimaxM3Config {
         self.state_bytes(1).unwrap_or(usize::MAX)
     }
 
-    /// Validate that `capacity` fits the numeric CPU state limits (positive,
-    /// <= [`MAX_CONTEXT_CAP`], <= [`MAX_STATE_BYTES`]). RAM-aware admission is
-    /// enforced by the engine/backend with the effective host memory profile.
+    /// State bytes for `capacity` positions, which must be positive. Whether they
+    /// fit into the memory of this machine is up to the caller.
     pub fn validate_capacity(&self, capacity: usize) -> Result<usize, EngineError> {
         if capacity == 0 {
             return Err(EngineError::Inference(
                 "minimaxm3 context capacity must be positive".into(),
             ));
         }
-        if capacity > MAX_CONTEXT_CAP {
-            return Err(EngineError::Inference(format!(
-                "minimaxm3 context capacity {capacity} exceeds the supported CPU limit of {MAX_CONTEXT_CAP} tokens per slot"
-            )));
-        }
-        let bytes = self.state_bytes(capacity).ok_or_else(|| {
+        self.state_bytes(capacity).ok_or_else(|| {
             EngineError::Inference(format!(
                 "minimaxm3 state size overflow for context capacity {capacity}"
             ))
-        })?;
-        if bytes as u64 > MAX_STATE_BYTES {
-            return Err(EngineError::Inference(format!(
-                "minimaxm3 state needs {bytes} bytes for {capacity} positions, exceeding the 64 GiB per-slot state cap"
-            )));
-        }
-        Ok(bytes)
+        })
     }
 
     pub fn summary(&self, expert_cache_mib: u64) -> MinimaxM3Summary {
@@ -1057,8 +1041,9 @@ pub(crate) mod tests {
         assert_eq!(cfg.state_bytes(1), Some(153_600));
         assert_eq!(cfg.state_bytes(8192), Some(1_258_291_200));
         assert!(cfg.validate_capacity(8192).is_ok());
-        assert!(cfg.validate_capacity(32768).is_ok());
-        assert!(cfg.validate_capacity(32769).is_err());
+        assert!(cfg.validate_capacity(1 << 20).is_ok());
+        assert!(cfg.validate_capacity(0).is_err());
+        assert!(cfg.validate_capacity(usize::MAX / 2).is_err());
         let expected = cfg.expected_tensors().unwrap();
         assert_eq!(expected.len(), 1188);
     }

@@ -764,6 +764,25 @@ impl MinimaxM3Runner {
         self.capacity
     }
 
+    /// Make room for `capacity` positions, keeping the current sequence.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity == self.capacity || capacity < self.state.pos {
+            return Ok(());
+        }
+        let cfg = self.model.config();
+        let bytes = cfg.validate_capacity(capacity)?;
+        // One layer at a time exists twice.
+        let layer = bytes / cfg.n_layer.max(1);
+        let more = bytes.saturating_sub(self.kv_bytes()).saturating_add(layer);
+        crate::context::require_host_memory(more as u64)?;
+        let old = self.capacity;
+        // While shrinking, some layers may already be small.
+        self.capacity = old.min(capacity);
+        self.state.resize(cfg, capacity)?;
+        self.capacity = capacity;
+        Ok(())
+    }
+
     pub fn config(&self) -> &MinimaxM3Config {
         self.model.config()
     }

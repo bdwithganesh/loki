@@ -1507,7 +1507,14 @@ async fn cmd_download(args: DownloadArgs, models_dir: &Path) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("--file is required with --repo"))?;
         if let Some(output) = &args.output {
             let url = registry::hf_resolve_url(repo, file, args.revision.as_deref());
-            registry::download_file(&url, output, args.force, None, Some(progress)).await?
+            registry::download_file(
+                &url,
+                output,
+                args.force,
+                &registry::Expected::default(),
+                Some(progress),
+            )
+            .await?
         } else {
             registry::download_from_repo(
                 repo,
@@ -1741,16 +1748,15 @@ fn cpu_validation_runtime(mut rt: RuntimeFlags) -> RuntimeFlags {
 
 fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    // Load with a 1-token cache just to validate weights; report the default
-    // capacity (min(context_length, 8192)) that `run`/`serve` use.
+    // Load with a 1-token cache just to validate weights; report the context
+    // that `run`/`serve` use by default.
     let kv_type = rt.kv_type;
     let cpu_rt = cpu_validation_runtime(rt);
     let engine = load_model(&path, Some(1), cpu_rt, false)?;
     let mut info = engine.info().clone();
-    let capacity = info.context_length.min(8192);
-    info.context_capacity = capacity;
+    (info.context_capacity, info.context_reserved) = engine.default_context();
     info.kv_cache_bytes = engine
-        .kv_cache_bytes_at(capacity, kv_type)
+        .kv_cache_bytes_at(info.context_reserved, kv_type)
         .context("KV cache size overflow")?;
     println!("{}", serde_json::to_string_pretty(&info)?);
     Ok(())

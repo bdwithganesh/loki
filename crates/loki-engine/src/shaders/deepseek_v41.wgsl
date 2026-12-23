@@ -2,9 +2,10 @@
 //
 // Shared bind-group layout of the DeepSeek-V4.1 GPU backend (all kernels here):
 //   binding 0:  uniform Params (64 u32 words, dynamic offset into a uniform arena)
-//   binding 1:  B1 weight buffer (raw Q8_0/Q5_K/F32 dense weights or staged expert pool)
+//   binding 1:  B1 weight buffer (raw Q8_0/Q5_K/F32 dense weights or staged expert pool),
+//               or the compressed or index key cache of a layer
 //   binding 2:  B2 scratch activation buffer (f32 bits)
-//   binding 3:  B3 per-slot state buffer (window rings, compressed/index caches)
+//   binding 3:  B3 per-slot state buffer (window rings, partial groups)
 //   binding 4:  B4 auxiliary f32 buffer (norms, bases, scales, sinks, inv_freq, gates)
 //   binding 5:  B5 u32 ids buffer (attention row refs, expert route slots)
 //   binding 6:  B6 staged expert weight pool (u32 bits)
@@ -64,6 +65,7 @@ fn set_f32(sel: u32, idx: u32, v: f32) {
     if (sel == 1u) { w3(idx, v); }
     else if (sel == 2u) { w2(idx, v); }
     else if (sel == 3u) { w7(idx, v); }
+    else if (sel == 4u) { B1[idx] = bitcast<u32>(v); }
     else { w2(idx, v); }
 }
 
@@ -723,19 +725,18 @@ fn indexer_scores(
     let ih = P.p1;
     let id = P.p2;
     let q_off = P.p3;
-    let k_off = P.p4;
-    let w_off = P.p5;
-    let out_off = P.p6;
+    let w_off = P.p4;
+    let out_off = P.p5;
     let warp = tid >> 5u;
     let lane = tid & 31u;
     let row = (wg.x + wg.y * 65535u) * 8u + warp;
     var total: f32 = 0.0;
     if (row < n_idx && lane < ih) {
         let qb = q_off + lane * id;
-        let kb = k_off + row * id;
+        let kb = row * id;
         var dot: f32 = 0.0;
         for (var d: u32 = 0u; d < id; d = d + 1u) {
-            dot = dot + f2(qb + d) * f3(kb + d);
+            dot = dot + f2(qb + d) * f1(kb + d);
         }
         if (dot > 0.0) {
             total = dot * f2(w_off + lane);
@@ -768,10 +769,9 @@ fn sparse_attn(
     let q_off = P.p3;
     let out_off = P.p4;
     let window_base = P.p5;
-    let comp_base = P.p6;
-    let sinks_off = P.p7;
-    let scale = bitcast<f32>(P.p8);
-    let refs_off = P.p9;
+    let sinks_off = P.p6;
+    let scale = bitcast<f32>(P.p7);
+    let refs_off = P.p8;
     let head = wg.x;
     if (head >= n_heads) {
         return;
@@ -789,15 +789,17 @@ fn sparse_attn(
     workgroupBarrier();
     for (var idx: u32 = tid; idx < n_refs; idx = idx + 128u) {
         let rref = B5[refs_off + idx];
-        var addr: u32;
-        if ((rref & 0x80000000u) != 0u) {
-            addr = comp_base + (rref & 0x7fffffffu) * hd;
-        } else {
-            addr = window_base + rref * hd;
-        }
         var dot: f32 = 0.0;
-        for (var d: u32 = 0u; d < hd; d = d + 1u) {
-            dot = dot + sh_q[d] * f3(addr + d);
+        if ((rref & 0x80000000u) != 0u) {
+            let addr = (rref & 0x7fffffffu) * hd;
+            for (var d: u32 = 0u; d < hd; d = d + 1u) {
+                dot = dot + sh_q[d] * f1(addr + d);
+            }
+        } else {
+            let addr = window_base + rref * hd;
+            for (var d: u32 = 0u; d < hd; d = d + 1u) {
+                dot = dot + sh_q[d] * f3(addr + d);
+            }
         }
         sh_sc[idx] = dot * scale;
     }
@@ -854,13 +856,11 @@ fn sparse_attn(
             let w = sh_sc[idx];
             if (w != 0.0) {
                 let rref = B5[refs_off + idx];
-                var addr: u32;
                 if ((rref & 0x80000000u) != 0u) {
-                    addr = comp_base + (rref & 0x7fffffffu) * hd;
+                    acc = acc + w * f1((rref & 0x7fffffffu) * hd + d);
                 } else {
-                    addr = window_base + rref * hd;
+                    acc = acc + w * f3(window_base + rref * hd + d);
                 }
-                acc = acc + w * f3(addr + d);
             }
         }
         w2(out_base + d, acc);

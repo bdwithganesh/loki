@@ -58,6 +58,9 @@ struct OpsParams {
 @group(0) @binding(5) var<storage, read_write> V4: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> V5: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> V6: array<vec4<f32>>;
+// Four half floats per element.
+@group(0) @binding(3) var<storage, read_write> H2: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read_write> H3: array<vec2<u32>>;
 
 var<workgroup> sh_g: array<f32, 256>;
 var<workgroup> sh_f: array<f32, 2056>;
@@ -90,6 +93,9 @@ fn w6(i: u32, v: f32) { B6[i] = bitcast<u32>(v); }
 fn w7(i: u32, v: f32) { B7[i] = bitcast<u32>(v); }
 
 fn fp(v: u32) -> f32 { return bitcast<f32>(v); }
+fn halves(v: vec2<u32>) -> vec4<f32> {
+    return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
+}
 fn sigmoid(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
 fn silu(x: f32) -> f32 { return x * sigmoid(x); }
 fn softplus(x: f32) -> f32 {
@@ -663,9 +669,9 @@ fn qsa_q_norm_rope_gate(
     workgroupBarrier();
 }
 
-// B0 = k_raw, B1 = v_raw, B2 = k_norm, B3 = rotary table, B4 = kv_k, B5 = kv_v.
-// P.n = n_head_kv, P.k = hd, P.a = rope_dim, P.b = pos, P.c = kvdim,
-// P.off0..5, P.f0 = eps.
+// B0 = k_raw, B1 = v_raw, B2 = k_norm, B3 = rotary table, B4 = kv_k, B5 = kv_v
+// (half floats). P.n = n_head_kv, P.k = hd, P.a = rope_dim, P.b = pos,
+// P.c = kvdim, P.off0..2, P.f0 = eps.
 @compute @workgroup_size(256)
 fn qsa_k_norm_rope_store(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -689,11 +695,15 @@ fn qsa_k_norm_rope_store(
         sh_f[tid] = r0(P.off0 + td + h * hd + tid) * inv * r2(P.off2 + tid);
     }
     workgroupBarrier();
-    if (tid < hd) {
-        let v = rope_from_shared(tid, hd, P.a, pos);
-        let dst = P.off4 + pos * P.c + h * hd + tid;
-        w4(dst, v);
-        w5(P.off5 + pos * P.c + h * hd + tid, r1(P.off1 + td + h * hd + tid));
+    if (tid < hd && (tid & 1u) == 0u) {
+        let k = vec2<f32>(
+            rope_from_shared(tid, hd, P.a, pos),
+            rope_from_shared(tid + 1u, hd, P.a, pos),
+        );
+        let raw = P.off1 + td + h * hd + tid;
+        let dst = (pos * P.c + h * hd + tid) >> 1u;
+        B4[dst] = pack2x16float(k);
+        B5[dst] = pack2x16float(vec2<f32>(r1(raw), r1(raw + 1u)));
     }
     workgroupBarrier();
 }
@@ -730,8 +740,8 @@ fn indexer_q_norm_rope(
 }
 
 // B0 = ik_raw, B1 = ring of raw keys [P.e positions, idim], B2 = index_k_norm,
-// B3 = rotary table, B4 = pooled. P.k = idim, P.a = rope_dim, P.b = first position,
-// P.d = compress ratio, P.off0..4, P.f0 = eps. One workgroup per token (y): the
+// B3 = rotary table, B4 = pooled (half floats). P.k = idim, P.a = rope_dim,
+// P.b = first position, P.d = compress ratio, P.off0..2, P.f0 = eps. One workgroup per token (y): the
 // token's key enters the ring, and the last token of a block writes the
 // normalized mean key of the block.
 @compute @workgroup_size(256)
@@ -768,26 +778,31 @@ fn indexer_pool(
         sh_f[tid] = mean * inv * r2(P.off2 + tid);
     }
     workgroupBarrier();
-    if (tid < k) {
-        let v = rope_from_shared(tid, k, P.a, start);
-        w4(P.off4 + (pos / ratio) * k + tid, v);
+    if (tid < k && (tid & 1u) == 0u) {
+        B4[((pos / ratio) * k + tid) >> 1u] = pack2x16float(vec2<f32>(
+            rope_from_shared(tid, k, P.a, start),
+            rope_from_shared(tid + 1u, k, P.a, start),
+        ));
     }
 }
 
-// B0 = iq, B1 = pooled, B2 = scores. P.k = idim, P.a = iheads,
-// P.b = first position, P.d = compress ratio, P.off0..2, P.f0 = 1/sqrt(idim).
-// One workgroup per block (x) and token (y); a token scores the blocks that are
-// complete at its position.
+// B0 = iq, B1 = pooled (half floats), B2 = scores [tokens, P.c]. P.k = idim,
+// P.a = iheads, P.b = first position, P.d = compress ratio, P.g = tokens, P.off0,
+// P.f0 = 1/sqrt(idim). One workgroup per block and token: the x axis holds up to
+// `SCORE_ROW` blocks, further blocks follow after the P.g tokens of the y axis. A
+// token scores the blocks that are complete at its position.
+const SCORE_ROW: u32 = 32768u;
 @compute @workgroup_size(256)
 fn indexer_scores(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
 ) {
-    let b = wg.x;
-    if (b >= (P.b + wg.y + 1u) / P.d) {
+    let token = wg.y % P.g;
+    let b = wg.x + (wg.y / P.g) * SCORE_ROW;
+    if (b >= (P.b + token + 1u) / P.d) {
         return;
     }
-    let td = wg.y * P.h;
+    let td = token * P.h;
     let k = P.k;
     if (tid == 0u) {
         sh_s = 0.0;
@@ -796,7 +811,9 @@ fn indexer_scores(
     for (var h: u32 = 0u; h < P.a; h = h + 1u) {
         var part: f32 = 0.0;
         if (tid < k) {
-            part = r0(P.off0 + td + h * k + tid) * r1(P.off1 + b * k + tid);
+            let at = b * k + tid;
+            let key = unpack2x16float(B1[at >> 1u])[at & 1u];
+            part = r0(P.off0 + td + h * k + tid) * key;
         }
         let dot = reduce_sum_256(part, tid);
         if (tid == 0u) {
@@ -805,29 +822,29 @@ fn indexer_scores(
         workgroupBarrier();
     }
     if (tid == 0u) {
-        w2(P.off2 + td + b, sh_s * fp(P.f0));
+        w2(token * P.c + b, sh_s * fp(P.f0));
     }
 }
 
 // Sum over 16 vec4s from `part` of query (in `sh_v`) times key. All loads are in
 // flight together: their latency dominates.
 fn attention_score(key: u32, part: u32) -> f32 {
-    let k0 = V2[key + 0u];
-    let k1 = V2[key + 1u];
-    let k2 = V2[key + 2u];
-    let k3 = V2[key + 3u];
-    let k4 = V2[key + 4u];
-    let k5 = V2[key + 5u];
-    let k6 = V2[key + 6u];
-    let k7 = V2[key + 7u];
-    let k8 = V2[key + 8u];
-    let k9 = V2[key + 9u];
-    let k10 = V2[key + 10u];
-    let k11 = V2[key + 11u];
-    let k12 = V2[key + 12u];
-    let k13 = V2[key + 13u];
-    let k14 = V2[key + 14u];
-    let k15 = V2[key + 15u];
+    let k0 = halves(H2[key + 0u]);
+    let k1 = halves(H2[key + 1u]);
+    let k2 = halves(H2[key + 2u]);
+    let k3 = halves(H2[key + 3u]);
+    let k4 = halves(H2[key + 4u]);
+    let k5 = halves(H2[key + 5u]);
+    let k6 = halves(H2[key + 6u]);
+    let k7 = halves(H2[key + 7u]);
+    let k8 = halves(H2[key + 8u]);
+    let k9 = halves(H2[key + 9u]);
+    let k10 = halves(H2[key + 10u]);
+    let k11 = halves(H2[key + 11u]);
+    let k12 = halves(H2[key + 12u]);
+    let k13 = halves(H2[key + 13u]);
+    let k14 = halves(H2[key + 14u]);
+    let k15 = halves(H2[key + 15u]);
     return 0.0
         + dot(k0, sh_v[part + 0u]) + dot(k1, sh_v[part + 1u])
         + dot(k2, sh_v[part + 2u]) + dot(k3, sh_v[part + 3u])
@@ -860,14 +877,14 @@ fn attention_values(j: u32, natt: u32, positions: u32, indirect: bool, value: u3
     let a5 = attended(j + 20u, natt, positions, indirect);
     let a6 = attended(j + 24u, natt, positions, indirect);
     let a7 = attended(j + 28u, natt, positions, indirect);
-    let v0 = V3[value + a0.x * stride];
-    let v1 = V3[value + a1.x * stride];
-    let v2 = V3[value + a2.x * stride];
-    let v3 = V3[value + a3.x * stride];
-    let v4 = V3[value + a4.x * stride];
-    let v5 = V3[value + a5.x * stride];
-    let v6 = V3[value + a6.x * stride];
-    let v7 = V3[value + a7.x * stride];
+    let v0 = halves(H3[value + a0.x * stride]);
+    let v1 = halves(H3[value + a1.x * stride]);
+    let v2 = halves(H3[value + a2.x * stride]);
+    let v3 = halves(H3[value + a3.x * stride]);
+    let v4 = halves(H3[value + a4.x * stride]);
+    let v5 = halves(H3[value + a5.x * stride]);
+    let v6 = halves(H3[value + a6.x * stride]);
+    let v7 = halves(H3[value + a7.x * stride]);
     return v0 * bitcast<f32>(a0.y)
         + v1 * bitcast<f32>(a1.y)
         + v2 * bitcast<f32>(a2.y)
@@ -878,9 +895,9 @@ fn attention_values(j: u32, natt: u32, positions: u32, indirect: bool, value: u3
         + v7 * bitcast<f32>(a7.y);
 }
 
-// B0 = q, B1 = gate_sig, B2 = kv_k, B3 = kv_v, B4 = attended positions u32,
-// B5 = out attn_out. P.k = hd, P.a = n_head, P.b = n_head_kv, P.c = kvdim,
-// P.e = first position, P.off0..5, P.f0 = 1/sqrt(hd). With P.d == 0 a token
+// B0 = q, B1 = gate_sig, B2 = kv_k, B3 = kv_v (half floats), B4 = attended
+// positions u32, B5 = out attn_out. P.k = hd, P.a = n_head, P.b = n_head_kv,
+// P.c = kvdim, P.e = first position, P.off0, 1, 4, 5, P.f0 = 1/sqrt(hd). With P.d == 0 a token
 // attends to every position up to its own; otherwise to the positions in B4:
 // P.n of selected blocks and those after the last complete block of P.d tokens.
 // One workgroup per query head (x) and token (y); hd <= 256 and a multiple of
@@ -921,7 +938,7 @@ fn qsa_attention(
         if (indirect) {
             pos = B4[positions + j];
         }
-        let key = (P.off2 + kvh * hd + pos * P.c) >> 2u;
+        let key = (kvh * hd + pos * P.c) >> 2u;
         var score: f32 = 0.0;
         for (var part: u32 = 0u; part < vecs; part = part + 16u) {
             score = score + attention_score(key + part, part);
@@ -944,7 +961,7 @@ fn qsa_attention(
     let i = tid & 63u;
     var acc = vec4<f32>(0.0);
     if (i < vecs) {
-        let value = ((P.off3 + kvh * hd) >> 2u) + i;
+        let value = ((kvh * hd) >> 2u) + i;
         for (var j: u32 = tid >> 6u; j < natt; j = j + 32u) {
             acc = acc + attention_values(j, natt, positions, indirect, value);
         }
@@ -1100,8 +1117,8 @@ fn moe_combine_hc_norm(
 }
 
 // GPU-side indexer block selection + attended-position construction.
-// B0 = scores [complete blocks], B1 = positions u32 output.
-// P.k = budget_blocks, P.a = compress ratio, P.b = first position, P.off0/1.
+// B0 = scores [tokens, P.c], B1 = positions u32 output.
+// P.k = budget_blocks, P.a = compress ratio, P.b = first position, P.off1.
 // One workgroup per token (y). Emits the same ascending
 // attended positions as the CPU `select_indexer_blocks` +
 // `indexer_attended_positions` (top-k with ties preferring lower block
@@ -1116,7 +1133,7 @@ fn indexer_select_attended(
     let tokens = P.b + wg.y + 1u;
     let n = tokens / ratio;
     let tail_count = tokens % ratio;
-    let scores = P.off0 + wg.y * P.h;
+    let scores = wg.y * P.c;
     let positions = P.off1 + wg.y * P.h;
     // Radix select the k-th largest score key.
     var prefix: u32 = 0u;

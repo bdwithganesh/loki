@@ -208,6 +208,23 @@ impl MuseGlimmerRunner {
         self.capacity
     }
 
+    /// Make room for `capacity` positions, keeping the current sequence.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity == self.capacity || capacity < self.state.pos {
+            return Ok(());
+        }
+        let more = self
+            .state_bytes_at(capacity)
+            .saturating_sub(self.state_bytes_at(self.capacity));
+        crate::context::require_host_memory(more as u64)?;
+        // While shrinking, some layers may already be small.
+        self.capacity = self.capacity.min(capacity);
+        self.state.resize(&self.cfg, capacity)?;
+        self.scratch.scores = vec![0.0; capacity];
+        self.capacity = capacity;
+        Ok(())
+    }
+
     pub fn config(&self) -> &MuseGlimmerConfig {
         &self.cfg
     }

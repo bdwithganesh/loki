@@ -604,6 +604,89 @@ fn glm5_tiny_gpu_runner_smoke() {
     assert!(hybrid_max < 5e-3, "hybrid diff {hybrid_max}");
 }
 
+/// Bytes of the state of the first `layers` layers on the GPU, where the
+/// attention caches hold half floats.
+#[cfg(feature = "gpu")]
+fn gpu_state_bytes(cfg: &Glm5NextConfig, capacity: usize, layers: usize) -> u64 {
+    let groups = capacity.div_ceil(cfg.indexer.kpool);
+    let mla = (0..layers).filter(|&layer| cfg.is_mla(layer)).count();
+    let halves = mla * (capacity * cfg.mla.kv_lora + groups * cfg.indexer.dim);
+    let full: usize = (0..layers)
+        .map(|layer| SlotState::layer_byte_size(cfg, capacity, layer))
+        .sum();
+    let scores = if mla > 0 { groups * 4 } else { 0 };
+    (full - halves * 2 + scores) as u64
+}
+
+/// A context that grows with the sequence gives the logits of a roomy one, also
+/// when the cache moves to host memory, and gives its memory back.
+#[cfg(feature = "gpu")]
+#[test]
+fn glm5_gpu_context_grows_with_the_sequence() {
+    use loki_engine::glm5_next::gpu::{
+        gpu_available, Glm5NextGpuOptions, Glm5NextGpuRunner, Glm5NextGpuShared,
+        Glm5NextHybridRunner,
+    };
+    const LENGTH: usize = 40;
+    let oracle: serde_json::Value = serde_json::from_str(TINY_ORACLE).unwrap();
+    let cfg = tiny_config(&oracle);
+    if !gpu_available() {
+        eprintln!("skipping glm5_gpu_context_grows_with_the_sequence: no non-CPU GPU adapter");
+        return;
+    }
+    let gguf = Arc::new(build_tiny_gguf(&oracle));
+    let shared = |capacity: usize, layers: usize| {
+        // Experts always run on the GPU, so not a bit may change.
+        let options = Glm5NextGpuOptions {
+            host_expert_cache_mib: Some(0),
+            ..Glm5NextGpuOptions::default()
+        };
+        Glm5NextGpuShared::new(Arc::clone(&gguf), cfg.clone(), capacity, 1, layers, options)
+            .unwrap()
+    };
+    let text: Vec<u32> = (0..LENGTH)
+        .map(|i| (i * 23 + 5) as u32 % cfg.n_vocab as u32)
+        .collect();
+    let mut reference = Glm5NextGpuRunner::from_shared(shared(48, 4), 48).unwrap();
+    let rows: Vec<Vec<f32>> = (0..LENGTH)
+        .map(|pos| reference.forward_token(text[pos], pos).unwrap().to_vec())
+        .collect();
+    let mut reference = Glm5NextHybridRunner::new(shared(48, 3), 48).unwrap();
+    let hybrid_rows: Vec<Vec<f32>> = (0..LENGTH)
+        .map(|pos| reference.forward_token(text[pos], pos).unwrap().to_vec())
+        .collect();
+
+    let mut runner = Glm5NextGpuRunner::from_shared(shared(8, 4), 8).unwrap();
+    let mut hybrid = Glm5NextHybridRunner::new(shared(8, 3), 8).unwrap();
+    let small = (runner.kv_bytes(), hybrid.kv_bytes());
+    // The second round starts over in the buffers of the first.
+    for round in 0..2 {
+        for (start, end, capacity) in [(0, 7, 8), (7, 8, 11), (8, 19, 19), (19, 40, 45)] {
+            runner.resize(capacity).unwrap();
+            hybrid.resize(capacity).unwrap();
+            assert_eq!((runner.capacity(), runner.position()), (capacity, start));
+            for pos in start..end {
+                let row = runner.forward_token(text[pos], pos).unwrap();
+                assert_eq!(row, rows[pos], "round {round}, position {pos}");
+                let row = hybrid.forward_token(text[pos], pos).unwrap();
+                assert_eq!(
+                    row, hybrid_rows[pos],
+                    "hybrid round {round}, position {pos}"
+                );
+            }
+            // Smaller than the sequence is not possible.
+            runner.resize(end - 1).unwrap();
+            assert_eq!(runner.capacity(), capacity);
+        }
+        assert!(runner.kv_bytes() > small.0);
+        runner.reset();
+        hybrid.reset();
+        runner.resize(8).unwrap();
+        hybrid.resize(8).unwrap();
+        assert_eq!((runner.kv_bytes(), hybrid.kv_bytes()), small);
+    }
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 fn glm5_gpu_arena_wrap_concurrent_and_error_scope_recovery() {
@@ -1700,7 +1783,6 @@ fn glm5_gpu_budget_capacity_and_multislot_validation() {
     let oracle: serde_json::Value = serde_json::from_str(TINY_ORACLE).unwrap();
     let cfg = tiny_config(&oracle);
     let gguf = Arc::new(build_tiny_gguf(&oracle));
-    let full_state = SlotState::new(&cfg).byte_size(&cfg, 16) as u64;
     // Budget below the 32 MiB uniform arena fails cleanly with a breakdown.
     match Glm5NextGpuShared::new(
         Arc::clone(&gguf),
@@ -1781,7 +1863,10 @@ fn glm5_gpu_budget_capacity_and_multislot_validation() {
     assert_eq!(layout.expert_cache_slots, 0);
     assert_eq!(layout.expert_cache_bytes, 0);
     assert_eq!(layout.host_expert_cache_slots, 0);
-    assert_eq!(layout.state_vram_bytes_per_slot, full_state);
+    assert_eq!(
+        layout.state_vram_bytes_per_slot,
+        gpu_state_bytes(&cfg, 16, 4)
+    );
     assert_eq!(layout.cpu_state_bytes_per_slot, 0);
     assert_eq!(layout.gpu_layers, 4);
     assert_eq!(layout.cpu_layers, 0);

@@ -1,7 +1,8 @@
 // Batched GQA attention with causal masking, full or sliding-window spans, and
 // optional attention sinks (mimo2). One workgroup (256 lanes) per (token,
 // query head). Sliding-window batches read the current chunk's new K/V rows
-// from the temp buffers and older rows from the ring cache.
+// from the temp buffers and older rows from the ring cache. Keys and values are
+// half floats; their offsets, strides and head sizes are even.
 
 struct AttnBatchParams {
     pos_start: u32,
@@ -34,9 +35,9 @@ struct AttnBatchParams {
 };
 
 @group(0) @binding(0) var<storage, read_write> act: array<f32>;
-@group(0) @binding(1) var<storage, read> kv: array<f32>;
-@group(0) @binding(2) var<storage, read> bk_tmp: array<f32>;
-@group(0) @binding(3) var<storage, read> bv_tmp: array<f32>;
+@group(0) @binding(1) var<storage, read> kv: array<u32>;
+@group(0) @binding(2) var<storage, read> bk_tmp: array<u32>;
+@group(0) @binding(3) var<storage, read> bv_tmp: array<u32>;
 @group(0) @binding(4) var<storage, read> aux: array<f32>;
 @group(0) @binding(5) var<storage, read_write> scores: array<f32>;
 @group(0) @binding(6) var<uniform> p: AttnBatchParams;
@@ -74,14 +75,18 @@ fn main(
         var dot: f32 = 0.0;
         if (p.store_temp != 0u && j >= p.pos_start) {
             let kbase = (j - p.pos_start) * p.temp_k_stride + kvh * p.head_dim;
-            for (var d: u32 = 0u; d < p.head_dim; d = d + 1u) {
-                dot = dot + act[qbase + d] * bk_tmp[kbase + d];
+            for (var d: u32 = 0u; d < p.head_dim; d = d + 2u) {
+                let k = unpack2x16float(bk_tmp[(kbase + d) >> 1u]);
+                dot = dot + act[qbase + d] * k.x;
+                dot = dot + act[qbase + d + 1u] * k.y;
             }
         } else {
             let slot = select(j, j % p.span, p.is_ring != 0u);
             let kbase = p.k_cache_off + slot * p.k_row_stride + kvh * p.head_dim;
-            for (var d: u32 = 0u; d < p.head_dim; d = d + 1u) {
-                dot = dot + act[qbase + d] * kv[kbase + d];
+            for (var d: u32 = 0u; d < p.head_dim; d = d + 2u) {
+                let k = unpack2x16float(kv[(kbase + d) >> 1u]);
+                dot = dot + act[qbase + d] * k.x;
+                dot = dot + act[qbase + d + 1u] * k.y;
             }
         }
         let s = dot * p.scale;
@@ -155,11 +160,13 @@ fn main(
             let j = start + tt;
             if (p.store_temp != 0u && j >= p.pos_start) {
                 let vbase = (j - p.pos_start) * p.temp_v_stride + kvh * p.v_head_dim;
-                acc = acc + scores[sbase + tt] * bv_tmp[vbase + d_v];
+                let v = unpack2x16float(bv_tmp[(vbase + d_v) >> 1u])[d_v & 1u];
+                acc = acc + scores[sbase + tt] * v;
             } else {
                 let slot = select(j, j % p.span, p.is_ring != 0u);
                 let vbase = p.v_cache_off + slot * p.v_row_stride + kvh * p.v_head_dim;
-                acc = acc + scores[sbase + tt] * kv[vbase + d_v];
+                let v = unpack2x16float(kv[(vbase + d_v) >> 1u])[d_v & 1u];
+                acc = acc + scores[sbase + tt] * v;
             }
             tt = tt + 1u;
         }

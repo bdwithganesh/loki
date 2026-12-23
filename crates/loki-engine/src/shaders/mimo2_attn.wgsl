@@ -1,6 +1,7 @@
 // GQA attention with full causal or sliding-window span and optional attention
 // sink logits (mimo2). One workgroup (256 lanes) per query head; scores live in
-// a per-head scratch buffer with per-position exponential weights.
+// a per-head scratch buffer with per-position exponential weights. The KV cache
+// holds half floats; its offsets, strides and the head sizes are even.
 
 struct AttnParams {
     pos: u32,
@@ -30,7 +31,7 @@ struct AttnParams {
 };
 
 @group(0) @binding(0) var<storage, read_write> act: array<f32>;
-@group(0) @binding(1) var<storage, read> kv: array<f32>;
+@group(0) @binding(1) var<storage, read> kv: array<u32>;
 @group(0) @binding(2) var<storage, read> aux: array<f32>;
 @group(0) @binding(3) var<storage, read_write> scores: array<f32>;
 @group(0) @binding(4) var<uniform> p: AttnParams;
@@ -62,8 +63,10 @@ fn main(
         let slot = select(j, j % p.span, p.is_ring != 0u);
         let kbase = p.k_cache_off + slot * p.k_row_stride + kvh * p.head_dim;
         var dot: f32 = 0.0;
-        for (var d: u32 = 0u; d < p.head_dim; d = d + 1u) {
-            dot = dot + act[qbase + d] * kv[kbase + d];
+        for (var d: u32 = 0u; d < p.head_dim; d = d + 2u) {
+            let k = unpack2x16float(kv[(kbase + d) >> 1u]);
+            dot = dot + act[qbase + d] * k.x;
+            dot = dot + act[qbase + d + 1u] * k.y;
         }
         let s = dot * p.scale;
         scores[sbase + t] = s;
@@ -136,7 +139,8 @@ fn main(
             let j = p.start + tt;
             let slot = select(j, j % p.span, p.is_ring != 0u);
             let vbase = p.v_cache_off + slot * p.v_row_stride + kvh * p.v_head_dim;
-            acc = acc + scores[sbase + tt] * kv[vbase + d_v];
+            let v = unpack2x16float(kv[(vbase + d_v) >> 1u])[d_v & 1u];
+            acc = acc + scores[sbase + tt] * v;
             tt = tt + 1u;
         }
         act[p.out_off + head * p.v_head_dim + d_v] = acc * inv;

@@ -4,6 +4,7 @@
 
 pub mod chat;
 pub mod config;
+mod context;
 mod cpu_moe;
 pub mod deepseek_v41;
 pub mod dense_tier;
@@ -18,6 +19,8 @@ pub mod glm5_next;
 pub mod gpu;
 #[cfg(feature = "gpu")]
 mod gpu_awake;
+#[cfg(feature = "gpu")]
+mod gpu_context;
 #[cfg(feature = "gpu")]
 pub mod gpu_headless;
 #[cfg(feature = "gpu")]
@@ -182,6 +185,9 @@ pub enum EngineError {
     VocabMismatch { tokenizer: usize, embedding: usize },
     #[error("context length exceeded: request needs {needed} positions but the KV cache holds {capacity}")]
     ContextLengthExceeded { needed: usize, capacity: usize },
+    /// The context may be this long, but there is no memory for it.
+    #[error("not enough memory for a longer context: {0}")]
+    ContextMemory(String),
     #[error("empty prompt")]
     EmptyPrompt,
     #[error("invalid sampling parameter: {0}")]

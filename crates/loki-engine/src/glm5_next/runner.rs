@@ -770,6 +770,18 @@ impl Glm5NextRunner {
         self.capacity
     }
 
+    /// Allow `capacity` positions. Their memory is taken as they fill up.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity >= self.pos {
+            let more = self
+                .state_bytes_at(capacity)
+                .saturating_sub(self.state_bytes_at(self.pos));
+            crate::context::require_host_memory(more as u64)?;
+            self.capacity = capacity;
+        }
+        Ok(())
+    }
+
     pub fn config(&self) -> &Glm5NextConfig {
         &self.cfg
     }
@@ -1128,6 +1140,18 @@ impl Glm5NextCpuTailRunner {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Allow `capacity` positions. Their memory is taken as they fill up.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity >= self.pos {
+            let more = self
+                .state_bytes_at(capacity)
+                .saturating_sub(self.state_bytes_at(self.pos));
+            crate::context::require_host_memory(more as u64)?;
+            self.capacity = capacity;
+        }
+        Ok(())
     }
 
     pub fn start_layer(&self) -> usize {

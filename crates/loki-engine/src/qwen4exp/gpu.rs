@@ -26,7 +26,7 @@
 //! `--moe-expert-cache-mib` / `--vram-budget-mib`.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -34,6 +34,7 @@ use loki_gguf::{GgmlType, GgufFile};
 use wgpu::util::DeviceExt;
 
 use crate::gpu::{create_gpu_device, QUANT_SEGMENTS_WGSL};
+use crate::gpu_context::{Placement, Resize};
 use crate::lookahead::{Draft, Speculation, SpeculativeRunner};
 use crate::prompt_images::PromptImages;
 use crate::qwen4exp::config::{Qwen4ExpConfig, Qwen4ExpGpuLayout, HC_STREAMS, PLE_LAYER};
@@ -78,6 +79,10 @@ const UNIFORM_ARENA_BYTES: u64 = 32 * 1024 * 1024;
 /// expert cache. Submissions start with one layer and double, so the GPU starts
 /// early and recording stays ahead of it.
 const MAX_SUBMIT_LAYERS: usize = 10;
+/// Prompt passes queued on the GPU at a time. Two already keep it busy; an
+/// unbounded queue makes the driver lose the device after some ten thousand
+/// dispatches, and delays the reaction to a cancelled request.
+const MAX_QUEUED_PASSES: usize = 3;
 /// Experts per token in the draft block, which was trained with eight. Drafts are
 /// guesses, and the best four carry most of the weight.
 const DRAFT_EXPERTS: usize = 4;
@@ -166,6 +171,8 @@ const EXPERT_STAT_WORDS: usize = 5;
 /// Logits per workgroup of the greedy choice (see `select_spans`), which
 /// combines at most 256 of them.
 const SELECT_SPAN: usize = 4096;
+/// Blocks per row of the `indexer_scores` grid.
+const SCORE_ROW: u32 = 32768;
 /// Token ids follow merge order, so low ones cover most text in Latin script and
 /// code. Drafts consider only the ids below `DRAFT_COMMON_VOCAB` unless
 /// `DRAFT_RARE_LIMIT` of the last `DRAFT_RARE_WINDOW` tokens lie above: a rare
@@ -1407,6 +1414,8 @@ struct Batch<'a> {
     records: Vec<DispatchRec>,
     encoder: wgpu::CommandEncoder,
     error: Option<String>,
+    /// The last submission.
+    submitted: Option<wgpu::SubmissionIndex>,
 }
 
 impl<'a> Batch<'a> {
@@ -1424,6 +1433,7 @@ impl<'a> Batch<'a> {
                     label: Some("loki-qwen4-gpu"),
                 }),
             error: None,
+            submitted: None,
         }
     }
 
@@ -1809,7 +1819,7 @@ impl<'a> Batch<'a> {
                 label: Some("loki-qwen4-gpu"),
             });
         let finished = std::mem::replace(&mut self.encoder, next).finish();
-        self.shared.queue.submit(Some(finished));
+        self.submitted = Some(self.shared.queue.submit(Some(finished)));
         self.base = self.shared.reserve_uniform_region();
         Ok(())
     }
@@ -1981,9 +1991,9 @@ fn validate_gpu_geometry(cfg: &Qwen4ExpConfig) -> Result<(), EngineError> {
             cfg.head_dim
         )));
     }
-    if cfg.indexer_head_dim == 0 || cfg.indexer_head_dim > 256 {
+    if cfg.indexer_head_dim == 0 || cfg.indexer_head_dim > 256 || cfg.indexer_head_dim % 2 != 0 {
         return Err(unsupported(format!(
-            "indexer head_dim {} is outside the 1..=256 kernel range",
+            "indexer head_dim {} is not an even value in the kernel range 2..=256",
             cfg.indexer_head_dim
         )));
     }
@@ -2127,9 +2137,14 @@ impl GdnStateLayout {
 /// and the rings of the next-token prediction block.
 #[derive(Clone, Copy, Debug)]
 struct StateWords {
-    /// Keys; values take as much again.
+    /// Layers with an attention cache.
+    layers: u64,
+    /// Keys of one layer; values take as much again.
     kv: u64,
+    /// Pooled index keys of one layer.
     pooled: u64,
+    /// Index scores of the blocks for every token of a pass.
+    scores: u64,
     index_ring: u64,
     gdn: u64,
     ple_ring: u64,
@@ -2147,11 +2162,14 @@ impl StateWords {
                 .ok_or_else(|| EngineError::Inference(format!("{label} word count overflow")))
         };
         let attention_layers = cfg.qsa_layers() + draft as usize;
-        let blocks = capacity / cfg.indexer_compress_ratio.max(1) + 1;
+        let blocks = index_blocks(cfg, capacity);
         let idim = cfg.indexer_head_dim;
         Ok(Self {
-            kv: product("KV cache", &[attention_layers, capacity, cfg.kv_dim()])?,
-            pooled: product("indexer pool", &[attention_layers, blocks, idim])?,
+            layers: attention_layers as u64,
+            // Two half floats per word.
+            kv: product("KV cache", &[capacity, cfg.kv_dim()])?.div_ceil(2),
+            pooled: product("indexer pool", &[blocks, idim])?.div_ceil(2),
+            scores: product("index scores", &[blocks, PREFILL_CHUNK_TOKENS])?,
             index_ring: product(
                 "indexer ring",
                 &[attention_layers, index_ring_positions(cfg), idim],
@@ -2175,24 +2193,96 @@ impl StateWords {
         })
     }
 
-    /// Every buffer with its label; K and V are separate buffers.
-    fn buffers(&self) -> [(&'static str, u64); 8] {
+    /// Every kind of buffer with its label, words and number of buffers.
+    fn buffers(&self) -> [(&'static str, u64, u64); 8] {
         [
-            ("sparse K cache", self.kv),
-            ("sparse V cache", self.kv),
-            ("indexer block pool", self.pooled),
-            ("indexer ring", self.index_ring),
-            ("GDN state", self.gdn),
-            ("PLE ring", self.ple_ring),
-            ("draft state", self.draft),
-            ("rotary table", self.rope),
+            ("sparse K or V cache", self.kv, 2 * self.layers),
+            ("indexer block pool", self.pooled, self.layers),
+            ("index scores", self.scores, 1),
+            ("indexer ring", self.index_ring, 1),
+            ("GDN state", self.gdn, 1),
+            ("PLE ring", self.ple_ring, 1),
+            ("draft state", self.draft, 1),
+            ("rotary table", self.rope, 1),
         ]
     }
 
     fn bytes(&self) -> u64 {
-        self.buffers()
-            .iter()
-            .fold(0u64, |sum, (_, words)| sum.saturating_add(words * 4))
+        self.buffers().iter().fold(0u64, |sum, (_, words, count)| {
+            sum.saturating_add(words.saturating_mul(4 * count))
+        })
+    }
+}
+
+/// Attention cache of one layer: half-float keys and values per position, and a
+/// pooled index key per block of positions.
+struct AttentionCache {
+    k: wgpu::Buffer,
+    v: wgpu::Buffer,
+    pooled: wgpu::Buffer,
+}
+
+/// The buffers whose size depends on the context capacity.
+struct PositionBuffers {
+    /// Attention layers in order, then the draft block.
+    layers: Vec<AttentionCache>,
+    /// Index scores per token of a pass and block.
+    scores: wgpu::Buffer,
+    /// Rotary frequencies, then the three axes of every position.
+    rope: wgpu::Buffer,
+}
+
+impl PositionBuffers {
+    fn in_vram(device: &wgpu::Device, state: &StateWords) -> Self {
+        let buffer = |label: &str, words: u64| storage_buffer(device, label, words * 4);
+        Self {
+            layers: (0..state.layers)
+                .map(|_| AttentionCache {
+                    k: buffer("loki-qwen4-kv-k", state.kv),
+                    v: buffer("loki-qwen4-kv-v", state.kv),
+                    pooled: buffer("loki-qwen4-pooled", state.pooled),
+                })
+                .collect(),
+            scores: buffer("loki-qwen4-index-scores", state.scores),
+            rope: buffer("loki-qwen4-rope", state.rope),
+        }
+    }
+
+    /// Resize to `state`, keeping the first `rows` positions. No offset depends
+    /// on the capacity, so a failure half way leaves a valid cache of the old
+    /// capacity when growing.
+    fn resize(
+        &mut self,
+        resize: &Resize<'_>,
+        cfg: &Qwen4ExpConfig,
+        state: &StateWords,
+        rows: usize,
+        placement: Placement,
+    ) -> Result<(), EngineError> {
+        let scores =
+            resize.allocate("loki-qwen4-index-scores", state.scores * 4, Placement::Vram)?;
+        let rope = resize.allocate("loki-qwen4-rope", state.rope * 4, Placement::Vram)?;
+        let kept = (rows * cfg.kv_dim() * 2) as u64;
+        let kept_blocks = (index_blocks(cfg, rows) * cfg.indexer_head_dim * 2) as u64;
+        for layer in &mut self.layers {
+            let kv = state.kv * 4;
+            resize.replace(&mut layer.k, "loki-qwen4-kv-k", kv, kept, placement)?;
+            resize.replace(&mut layer.v, "loki-qwen4-kv-v", kv, kept, placement)?;
+            // Every token reads the pooled keys of all blocks: worth some VRAM.
+            let pooled = state.pooled * 4;
+            let label = "loki-qwen4-pooled";
+            let near = Placement::Vram;
+            if resize
+                .replace(&mut layer.pooled, label, pooled, kept_blocks, near)
+                .is_err()
+            {
+                resize.replace(&mut layer.pooled, label, pooled, kept_blocks, placement)?;
+            }
+            resize.release_replaced();
+        }
+        self.scores = scores;
+        self.rope = rope;
+        Ok(())
     }
 }
 
@@ -2212,7 +2302,7 @@ fn validate_gpu_capacity(
         ));
     }
     let state = StateWords::new(cfg, capacity, draft)?;
-    for (label, words) in state.buffers() {
+    for (label, words, _) in state.buffers() {
         if words > u32::MAX as u64 {
             return Err(EngineError::UnsupportedFeature(format!(
                 "qwen4exp gpu: {label} for context capacity {capacity} needs {words} words, exceeding u32 word offsets; reduce --ctx-size"
@@ -2220,7 +2310,7 @@ fn validate_gpu_capacity(
         }
     }
     // build_scratch validates u32 word offsets and all activation/logits sizes.
-    let so = build_scratch(cfg, capacity, draft)?;
+    let so = build_scratch(cfg, draft)?;
     let scratch_bytes = so.total_words as u64 * 4 * PREFILL_CHUNK_TOKENS as u64;
     check_gpu_buffer_limit(
         "activation scratch/logits arena",
@@ -2228,7 +2318,7 @@ fn validate_gpu_capacity(
         max_buffer_bytes,
         max_binding_bytes,
     )?;
-    for (label, words) in state.buffers() {
+    for (label, words, _) in state.buffers() {
         if words > 0 {
             check_gpu_buffer_limit(label, words * 4, max_buffer_bytes, max_binding_bytes)?;
         }
@@ -3194,6 +3284,13 @@ impl Qwen4ExpGpuShared {
         base
     }
 
+    fn forget_bind_groups(&self, gpu_id: u64) {
+        self.bg_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| key[0] != gpu_id as usize);
+    }
+
     fn bind_group_for(&self, gpu_id: u64, buffers: [&wgpu::Buffer; 8]) -> Arc<wgpu::BindGroup> {
         let key: [usize; 9] = [
             gpu_id as usize,
@@ -3264,7 +3361,6 @@ struct ScratchOffsets {
     iq_raw: u32,
     iq: u32,
     ik_raw: u32,
-    scores: u32,
     positions: u32,
     attn_out: u32,
     router_logits: u32,
@@ -3320,7 +3416,6 @@ impl ScratchOffsets {
             iq_raw: self.iq_raw + delta,
             iq: self.iq + delta,
             ik_raw: self.ik_raw + delta,
-            scores: self.scores + delta,
             positions: self.positions + delta,
             attn_out: self.attn_out + delta,
             router_logits: self.router_logits + delta,
@@ -3350,11 +3445,12 @@ impl ScratchOffsets {
     }
 }
 
-fn build_scratch(
-    cfg: &Qwen4ExpConfig,
-    capacity: usize,
-    draft: bool,
-) -> Result<ScratchOffsets, EngineError> {
+/// Index blocks of `capacity` positions.
+fn index_blocks(cfg: &Qwen4ExpConfig, capacity: usize) -> usize {
+    capacity / cfg.indexer_compress_ratio.max(1) + 1
+}
+
+fn build_scratch(cfg: &Qwen4ExpConfig, draft: bool) -> Result<ScratchOffsets, EngineError> {
     let hidden = cfg.n_embd;
     let width = cfg.hc_width();
     let vdim = cfg.gdn_value_dim();
@@ -3363,8 +3459,6 @@ fn build_scratch(
     let kvdim = cfg.kv_dim();
     let iqdim = cfg.indexer_q_dim();
     let idim = cfg.indexer_head_dim;
-    let ratio = cfg.indexer_compress_ratio.max(1);
-    let max_blocks = capacity / ratio + 1;
     let mut cur: u64 = 0;
     macro_rules! alloc {
         ($n:expr) => {{
@@ -3373,9 +3467,9 @@ fn build_scratch(
                 .checked_add($n as u64)
                 .ok_or_else(|| EngineError::Inference("scratch arena size overflow".into()))?;
             if cur > u32::MAX as u64 {
-                return Err(EngineError::UnsupportedFeature(format!(
-                    "qwen4exp gpu: activation scratch arena for context capacity {capacity} exceeds u32 word offsets"
-                )));
+                return Err(EngineError::UnsupportedFeature(
+                    "qwen4exp gpu: activation scratch arena exceeds u32 word offsets".into(),
+                ));
             }
             off as u32
         }};
@@ -3411,7 +3505,6 @@ fn build_scratch(
     let iq_raw = alloc4!(iqdim);
     let ik_raw = alloc!(idim);
     let iq = alloc!(iqdim);
-    let scores = alloc!(max_blocks);
     let positions = alloc!(MAX_ATTENDED);
     let attn_out = alloc4!(qdim);
     // The router matrix may carry the shared-expert score as its last row.
@@ -3462,7 +3555,6 @@ fn build_scratch(
         iq_raw,
         iq,
         ik_raw,
-        scores,
         positions,
         attn_out,
         router_logits,
@@ -3509,22 +3601,20 @@ pub struct Qwen4ExpGpuRunner {
     draft_pos: usize,
     ahead_from: usize,
     ahead: Vec<u32>,
+    /// Last submission of each prompt pass that may still run, oldest first.
+    queued: VecDeque<wgpu::SubmissionIndex>,
     scratch: wgpu::Buffer,
     gdn_state: wgpu::Buffer,
-    kv_k: wgpu::Buffer,
-    kv_v: wgpu::Buffer,
-    pooled: wgpu::Buffer,
+    cache: PositionBuffers,
     index_ring: wgpu::Buffer,
     ple_ring: wgpu::Buffer,
     draft_state: wgpu::Buffer,
-    rope: wgpu::Buffer,
     images: PromptImages,
     active_experts: wgpu::Buffer,
     batch_experts: wgpu::Buffer,
     router_rb: wgpu::Buffer,
     results_rb: wgpu::Buffer,
     so: ScratchOffsets,
-    max_blocks: usize,
     fail_next_readback: Cell<bool>,
     fail_next_staging: Cell<bool>,
 }
@@ -3534,9 +3624,7 @@ impl Drop for Qwen4ExpGpuRunner {
         // Bind groups cached for this runner pin its private buffers (scratch,
         // state, KV, active experts, readbacks). Drop them so a finished slot
         // releases its VRAM even while other slots share the same GpuShared.
-        if let Ok(mut cache) = self.shared.bg_cache.lock() {
-            cache.retain(|key, _| key[0] != self.gpu_id as usize);
-        }
+        self.shared.forget_bind_groups(self.gpu_id);
     }
 }
 
@@ -3552,7 +3640,7 @@ impl Qwen4ExpGpuRunner {
         }
         if capacity > shared.layout_info.configured_capacity {
             return Err(EngineError::Inference(format!(
-                "qwen4exp gpu: runner capacity {capacity} exceeds the shared model capacity {} accounted for by the VRAM budget; reconstruct Qwen4ExpGpuShared for a larger capacity",
+                "qwen4exp gpu: runner capacity {capacity} exceeds the shared model capacity {} accounted for by the VRAM budget; start with that capacity and call `resize`",
                 shared.layout_info.configured_capacity
             )));
         }
@@ -3566,7 +3654,7 @@ impl Qwen4ExpGpuRunner {
         let state =
             validate_gpu_capacity(&cfg, capacity, draft, max_buffer_bytes, max_binding_bytes)?
                 .state;
-        let so = build_scratch(&cfg, capacity, draft)?;
+        let so = build_scratch(&cfg, draft)?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let scratch = storage_buffer(
@@ -3576,17 +3664,10 @@ impl Qwen4ExpGpuRunner {
         );
         let state_buffer = |label: &str, words: u64| storage_buffer(device, label, words * 4);
         let gdn_state = state_buffer("loki-qwen4-gdn-state", state.gdn);
-        let kv_k = state_buffer("loki-qwen4-kv-k", state.kv);
-        let kv_v = state_buffer("loki-qwen4-kv-v", state.kv);
-        let pooled = state_buffer("loki-qwen4-pooled", state.pooled);
+        let cache = PositionBuffers::in_vram(device, &state);
         let index_ring = state_buffer("loki-qwen4-index-ring", state.index_ring);
         let ple_ring = state_buffer("loki-qwen4-ple-ring", state.ple_ring);
         let draft_state = state_buffer("loki-qwen4-draft-state", state.draft);
-        let rope = state_buffer("loki-qwen4-rope", state.rope);
-        let inv_freq = rope_inv_freq(cfg.rope_theta, cfg.rope_dim);
-        shared
-            .queue
-            .write_buffer(&rope, 0, bytemuck::cast_slice(&inv_freq));
         let active_bytes = shared.layout_info.active_expert_bytes;
         let active_experts = storage_buffer(device, "loki-qwen4-active-experts", active_bytes);
         let batch_experts = storage_buffer(
@@ -3626,26 +3707,23 @@ impl Qwen4ExpGpuRunner {
             draft_pos: 0,
             ahead_from: 0,
             ahead: Vec::new(),
+            queued: VecDeque::new(),
             scratch,
             gdn_state,
-            kv_k,
-            kv_v,
-            pooled,
+            cache,
             index_ring,
             ple_ring,
             draft_state,
-            rope,
             images: PromptImages::default(),
             active_experts,
             batch_experts,
             router_rb,
             results_rb,
             so,
-            max_blocks: capacity / cfg.indexer_compress_ratio.max(1) + 1,
             fail_next_readback: Cell::new(false),
             fail_next_staging: Cell::new(false),
         };
-        runner.write_rope_positions(0);
+        runner.write_rope_table();
         runner.reset_state_gpu()?;
         Ok(runner)
     }
@@ -3662,6 +3740,45 @@ impl Qwen4ExpGpuRunner {
         self.write_rope_positions(0);
     }
 
+    /// Make room for `capacity` positions, keeping the current sequence. More
+    /// positions than reserved at load time live in host memory.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity == self.capacity || capacity < self.pos {
+            return Ok(());
+        }
+        let shared = Arc::clone(&self.shared);
+        let cfg = &shared.cfg;
+        let state = StateWords::new(cfg, capacity, self.can_draft())?;
+        let placement = if capacity <= shared.layout_info.configured_capacity {
+            Placement::Vram
+        } else {
+            Placement::Host
+        };
+        let old = self.capacity;
+        let rows = self.written.min(old).min(capacity);
+        // While shrinking, some buffers may already be small.
+        self.capacity = old.min(capacity);
+        self.queued.clear();
+        // Bind groups are found by the address of their buffers and keep the
+        // replaced ones alive.
+        shared.forget_bind_groups(self.gpu_id);
+        let resize = Resize::begin(&shared.device, &shared.queue);
+        self.cache.resize(&resize, cfg, &state, rows, placement)?;
+        resize.release_replaced();
+        self.capacity = capacity;
+        self.write_rope_table();
+        Ok(())
+    }
+
+    fn write_rope_table(&self) {
+        let cfg = &self.shared.cfg;
+        let inv_freq = rope_inv_freq(cfg.rope_theta, cfg.rope_dim);
+        self.shared
+            .queue
+            .write_buffer(&self.cache.rope, 0, bytemuck::cast_slice(&inv_freq));
+        self.write_rope_positions(0);
+    }
+
     /// Update the rotary table for the tokens from position `from` on.
     fn write_rope_positions(&self, from: usize) {
         let table: Vec<[u32; 3]> = (from..self.capacity)
@@ -3670,7 +3787,7 @@ impl Qwen4ExpGpuRunner {
         let at = (self.shared.cfg.rope_dim / 2 + from * 3) * 4;
         self.shared
             .queue
-            .write_buffer(&self.rope, at as u64, bytemuck::cast_slice(&table));
+            .write_buffer(&self.cache.rope, at as u64, bytemuck::cast_slice(&table));
     }
 
     fn reset_state_gpu(&mut self) -> Result<(), EngineError> {
@@ -3714,7 +3831,7 @@ impl Qwen4ExpGpuRunner {
     }
 
     pub fn kv_type_label(&self) -> &'static str {
-        "f32"
+        "f16"
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -4602,6 +4719,8 @@ impl Qwen4ExpGpuRunner {
             self.read_results(&mut batch, first_row, read_rows)?
         } else {
             batch.submit()?;
+            let submitted = batch.submitted.take();
+            self.limit_queued_passes(submitted);
             DraftRings([0u32; DRAFT_RING_WORDS])
         };
         if self.can_draft() && matches!(want, LogitRows::Speculate { .. }) && end < self.capacity {
@@ -4616,6 +4735,20 @@ impl Qwen4ExpGpuRunner {
         self.committed = settled;
         self.tokens.extend_from_slice(tokens);
         Ok(rings)
+    }
+
+    /// Wait until at most [`MAX_QUEUED_PASSES`] passes are queued, `submitted`
+    /// being the last submission of the newest one.
+    fn limit_queued_passes(&mut self, submitted: Option<wgpu::SubmissionIndex>) {
+        self.queued.extend(submitted);
+        if self.queued.len() > MAX_QUEUED_PASSES {
+            if let Some(oldest) = self.queued.pop_front() {
+                let _ = self
+                    .shared
+                    .device
+                    .poll(wgpu::Maintain::WaitForSubmissionIndex(oldest));
+            }
+        }
     }
 
     /// Look up the n-gram table rows of `tokens` in the background: the table is
@@ -4900,14 +5033,13 @@ impl Qwen4ExpGpuRunner {
         let cfg = &shared.cfg;
         let so = &self.so;
         let (scratch, aux, d) = (&self.scratch, &shared.aux, &shared.dummy);
-        let rope = &self.rope;
+        let cache = &self.cache.layers[index];
+        let rope = &self.cache.rope;
         let stride = so.total_words;
         let m = pass.m as u32;
         let hd = cfg.head_dim;
         let idim = cfg.indexer_head_dim;
         let ratio = cfg.indexer_compress_ratio.max(1);
-        let kv_off = (index * self.capacity * cfg.kv_dim()) as u32;
-        let pooled_off = (index * self.max_blocks * idim) as u32;
 
         for (projection, out) in [(w.attn_qkv, so.q_gate_raw), (w.indexer_qk, so.iq_raw)] {
             let weight = shared.weights.matrix(projection);
@@ -4922,14 +5054,12 @@ impl Qwen4ExpGpuRunner {
             .off(0, so.k_raw)
             .off(1, so.v_raw)
             .off(2, w.k_norm_off)
-            .off(4, kv_off)
-            .off(5, kv_off)
             .f0(cfg.rms_eps)
             .h(stride);
         batch.ops(
             "qsa_k_norm_rope_store",
             p,
-            [scratch, scratch, aux, rope, &self.kv_k, &self.kv_v, d, d],
+            [scratch, scratch, aux, rope, &cache.k, &cache.v, d, d],
             (cfg.n_head_kv as u32, m),
         );
         let p = OpParams::new()
@@ -4941,13 +5071,12 @@ impl Qwen4ExpGpuRunner {
             .off(0, so.ik_raw)
             .off(1, (index * index_ring_positions(cfg) * idim) as u32)
             .off(2, w.ik_norm_off)
-            .off(4, pooled_off)
             .f0(cfg.rms_eps)
             .h(stride);
         batch.ops(
             "indexer_pool",
             p,
-            [scratch, &self.index_ring, aux, rope, &self.pooled, d, d, d],
+            [scratch, &self.index_ring, aux, rope, &cache.pooled, d, d, d],
             (1, m),
         );
 
@@ -4978,6 +5107,8 @@ impl Qwen4ExpGpuRunner {
         let blocks = (pos + tokens) / ratio;
         let budget_blocks = cfg.indexer_budget / ratio;
         let sparse = blocks > budget_blocks;
+        let scores = &self.cache.scores;
+        let score_stride = index_blocks(cfg, self.capacity) as u32;
         if sparse {
             let p = OpParams::new()
                 .n(cfg.indexer_heads)
@@ -4999,29 +5130,32 @@ impl Qwen4ExpGpuRunner {
                 .k(idim)
                 .a(cfg.indexer_heads as u32)
                 .b(pos as u32)
+                .c(score_stride)
                 .d(ratio as u32)
+                .g(m)
                 .off(0, so.iq)
-                .off(1, pooled_off)
-                .off(2, so.scores)
                 .f0(1.0 / (idim as f32).sqrt())
                 .h(stride);
             batch.ops(
                 "indexer_scores",
                 p,
-                [scratch, &self.pooled, scratch, d, d, d, d, d],
-                (blocks as u32, m),
+                [scratch, &cache.pooled, scores, d, d, d, d, d],
+                (
+                    (blocks as u32).min(SCORE_ROW),
+                    m * (blocks as u32).div_ceil(SCORE_ROW),
+                ),
             );
             let p = OpParams::new()
                 .k(budget_blocks)
                 .a(ratio as u32)
                 .b(pos as u32)
-                .off(0, so.scores)
+                .c(score_stride)
                 .off(1, so.positions)
                 .h(stride);
             batch.ops(
                 "indexer_select_attended",
                 p,
-                [scratch, scratch, d, d, d, d, d, d],
+                [scores, scratch, d, d, d, d, d, d],
                 (1, m),
             );
         }
@@ -5035,8 +5169,6 @@ impl Qwen4ExpGpuRunner {
             .e(pos as u32)
             .off(0, so.q_normed)
             .off(1, so.gate_sig)
-            .off(2, kv_off)
-            .off(3, kv_off)
             .off(4, so.positions)
             .off(5, so.attn_out)
             .f0(1.0 / (hd as f32).sqrt())
@@ -5044,9 +5176,7 @@ impl Qwen4ExpGpuRunner {
         batch.ops(
             "qsa_attention",
             p,
-            [
-                scratch, scratch, &self.kv_k, &self.kv_v, scratch, scratch, d, d,
-            ],
+            [scratch, scratch, &cache.k, &cache.v, scratch, scratch, d, d],
             (cfg.n_head as u32, m),
         );
         let out = shared.weights.matrix(w.attn_out);
@@ -6194,7 +6324,11 @@ mod tests {
         assert!(ok.scratch_bytes > 0);
         assert_eq!(
             ok.state_bytes,
-            ok.state.buffers().iter().map(|b| b.1 * 4).sum::<u64>()
+            ok.state
+                .buffers()
+                .iter()
+                .map(|b| b.1 * b.2 * 4)
+                .sum::<u64>()
         );
         let draft = validate_gpu_capacity(&cfg, 8, true, generous, generous).unwrap();
         assert!(draft.state_bytes > ok.state_bytes);

@@ -53,8 +53,7 @@ use crate::mimo2::config::{Mimo2Config, ARCH as MIMO2_ARCH, TEXT_LAYERS as MIMO2
 #[cfg(feature = "gpu")]
 use crate::mimo2::gpu::{
     mimo2_gpu_create_shared, mimo2_gpu_plan_layers, mimo2_gpu_shared_create_runner,
-    mimo2_gpu_shared_label, mimo2_gpu_storage_limit, mimo2_kv_layers_bytes, Mimo2GpuRunner,
-    Mimo2HybridRunner,
+    mimo2_gpu_shared_label, mimo2_gpu_storage_limit, Mimo2GpuRunner, Mimo2HybridRunner,
 };
 use crate::mimo2::runner::Mimo2Runner;
 use crate::mimo2::{Mimo2GpuSummary, MAX_HOST_EXPERT_CACHE_MIB, MAX_MIMO2_PREFILL_CHUNK};
@@ -94,6 +93,15 @@ use crate::EngineError;
 
 /// Default KV-cache capacity when `context_size` is not given explicitly.
 pub const DEFAULT_CONTEXT_CAP: usize = 8192;
+/// Requested contexts up to this size are reserved at load time. Longer ones are
+/// limits: their memory is taken when a conversation needs it.
+const MAX_RESERVED_CONTEXT: usize = 65_536;
+/// What the Qwen4 runners reserve; their half-float cache takes little memory.
+const QWEN4EXP_RESERVED_CONTEXT: usize = 2 * DEFAULT_CONTEXT_CAP;
+/// Largest cache of all slots together that a standard model gets by default.
+const MAX_SHARED_CACHE_BYTES: u64 = 2 << 30;
+/// Positions the decode loop keeps free ahead of the sequence.
+const DECODE_ROOM: usize = 64;
 
 /// Cap for the automatic Engram hot-row cache budget (MiB) for DeepSeek-V4.1.
 /// The effective default is RAM-aware (`min(2048, RAM/16)`, low-memory cap
@@ -821,6 +829,92 @@ impl RunnerBackend {
         }
     }
 
+    /// Positions that fit into the buffers at hand.
+    fn capacity(&self) -> usize {
+        match self {
+            RunnerBackend::Cpu(r) => r.capacity(),
+            RunnerBackend::Qwen4Exp(r) => r.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => r.capacity(),
+            RunnerBackend::MinimaxM3(r) => r.capacity(),
+            RunnerBackend::Mimo2(r) => r.capacity(),
+            RunnerBackend::DeepSeekV41(r) => r.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => r.capacity(),
+            RunnerBackend::Glm5Next(r) => r.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextGpu(r) => r.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextHybrid(r) => r.capacity(),
+            RunnerBackend::MuseGlimmer(r) => r.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => r.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Gpu(r) => r.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Hybrid(r) => r.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.cpu.capacity().min(h.gpu.capacity()),
+        }
+    }
+
+    /// Whether [`Self::resize`] works.
+    fn can_resize(&self) -> bool {
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_)
+            | RunnerBackend::DeepSeekV41Gpu(_)
+            | RunnerBackend::Mimo2Gpu(_)
+            | RunnerBackend::Mimo2Hybrid(_)
+            | RunnerBackend::Glm5NextGpu(_)
+            | RunnerBackend::Glm5NextHybrid(_)
+            | RunnerBackend::MuseGlimmerGpu(_)
+            | RunnerBackend::MuseGlimmerHybrid(_) => true,
+            RunnerBackend::Qwen4Exp(_)
+            | RunnerBackend::DeepSeekV41(_)
+            | RunnerBackend::Mimo2(_)
+            | RunnerBackend::MinimaxM3(_)
+            | RunnerBackend::Glm5Next(_)
+            | RunnerBackend::MuseGlimmer(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Change the number of positions that fit, keeping the current sequence.
+    fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => r.resize(capacity),
+            RunnerBackend::Qwen4Exp(r) => r.resize(capacity),
+            RunnerBackend::MinimaxM3(r) => r.resize(capacity),
+            RunnerBackend::DeepSeekV41(r) => r.resize(capacity),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => r.resize(capacity),
+            RunnerBackend::Mimo2(r) => r.resize(capacity),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Gpu(r) => r.resize(capacity),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Hybrid(r) => r.resize(capacity),
+            RunnerBackend::Glm5Next(r) => r.resize(capacity),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextGpu(r) => r.resize(capacity),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextHybrid(r) => r.resize(capacity),
+            RunnerBackend::MuseGlimmer(r) => r.resize(capacity),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => r.resize(capacity),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.resize(capacity),
+            _ => Err(EngineError::UnsupportedFeature(
+                "this backend cannot change its context capacity".into(),
+            )),
+        }
+    }
+
     /// Per-slot state split as `(host_bytes, vram_bytes)` so `MemoryPlan` does
     /// not count GPU-resident KV as anonymous host RAM.
     fn kv_split_bytes(&self) -> (usize, usize) {
@@ -858,6 +952,21 @@ impl RunnerBackend {
             RunnerBackend::Gpu(g) => (0, g.kv_bytes()),
             #[cfg(feature = "gpu")]
             RunnerBackend::Hybrid(h) => (h.cpu.kv_bytes(), h.gpu.kv_bytes()),
+        }
+    }
+
+    /// How the attention cache stores its numbers, for people.
+    fn kv_label(&self) -> String {
+        match self {
+            RunnerBackend::MuseGlimmer(r) => r.kv_type_label().to_string(),
+            RunnerBackend::Qwen4Exp(r) => r.kv_type_label().to_string(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.kv_type_label().to_string(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Hybrid(r) => r.kv_type_label().to_string(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextHybrid(r) => r.kv_type_label().to_string(),
+            _ => self.kv_type().to_string(),
         }
     }
 
@@ -1800,6 +1909,10 @@ pub struct ModelInfo {
     pub is_moe: bool,
     pub context_length: usize,
     pub context_capacity: usize,
+    /// Positions per slot whose memory is reserved from the start. A longer
+    /// conversation takes more memory when it gets there.
+    #[serde(default)]
+    pub context_reserved: usize,
     pub rope_freq_base: f32,
     pub rope_dim: usize,
     pub rope_scaling: String,
@@ -2495,7 +2608,10 @@ struct Inner {
     pool: Arc<Mutex<SlotPool>>,
     pool_cv: Arc<Condvar>,
     prompt_cache: bool,
+    /// Longest possible context.
     capacity: usize,
+    /// Positions per slot whose memory is reserved from the start.
+    reserved: usize,
     fingerprint: u64,
     prompt_cache_dir: Option<PathBuf>,
     warnings: Arc<Mutex<Vec<String>>>,
@@ -3437,13 +3553,7 @@ fn mimo2_backends(
         }
         let _ = moe_expert_format;
         let cpu_kv_bytes = if resolved < cfg.text_layers {
-            usize::try_from(mimo2_kv_layers_bytes(
-                &cfg,
-                capacity,
-                resolved,
-                cfg.text_layers,
-            ))
-            .unwrap_or(usize::MAX)
+            crate::mimo2::state::state_bytes_from_layer(&cfg, capacity, resolved)
         } else {
             0
         };
@@ -5273,6 +5383,40 @@ impl<'a> SlotGuard<'a> {
             .expect("slot runner is only taken when the guard is dropped")
     }
 
+    /// Make room for `positions` tokens (at most the context limit), giving up
+    /// the cached conversations of idle slots if memory is short.
+    fn make_room(&mut self, positions: usize) -> Result<(), EngineError> {
+        let inner = self.inner;
+        let runner = self.runner_mut();
+        let needed = positions.min(inner.capacity);
+        if needed <= runner.capacity() || !runner.can_resize() {
+            return Ok(());
+        }
+        // Some more, so that copying the cache stays rare.
+        let roomy = (needed + needed / 8 + 4096)
+            .next_multiple_of(1024)
+            .min(inner.capacity);
+        let Err(first) = runner.resize(roomy) else {
+            return Ok(());
+        };
+        if !matches!(first, EngineError::ContextMemory(_)) {
+            return Err(first);
+        }
+        shrink_idle_slots(inner);
+        let runner = self.runner_mut();
+        runner.resize(roomy).or_else(|_| runner.resize(needed))
+    }
+
+    /// Return the memory of an earlier, longer conversation. The runner is empty.
+    fn give_back_room(&mut self, positions: usize) -> Result<(), EngineError> {
+        let reserved = self.inner.reserved;
+        let runner = self.runner_mut();
+        if runner.can_resize() && runner.capacity() > reserved && positions <= reserved {
+            runner.resize(reserved)?;
+        }
+        Ok(())
+    }
+
     fn runner_ref(&self) -> &RunnerBackend {
         self.runner
             .as_ref()
@@ -5879,6 +6023,76 @@ fn precheck_slot_idle(inner: &Inner, slot: usize) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Drop the cached conversations of idle slots that hold more memory than was
+/// reserved for them.
+fn shrink_idle_slots(inner: &Inner) {
+    let mut pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+    for index in pool.free.clone() {
+        let Ok(mut runner) = inner.slots[index].try_lock() else {
+            continue;
+        };
+        if runner.can_resize() && runner.capacity() > inner.reserved {
+            pool.cache_tokens[index].clear();
+            runner.reset();
+            // The slot keeps its larger buffers if the smaller ones do not fit.
+            let _ = runner.resize(inner.reserved);
+        }
+    }
+}
+
+/// `LOKI_RESERVED_CONTEXT`: positions to reserve at load time for a context that
+/// grows, instead of the default for the model.
+fn reserve_from_env() -> Option<usize> {
+    let size = std::env::var("LOKI_RESERVED_CONTEXT").ok()?;
+    size.trim().parse().ok().filter(|&size| size > 0)
+}
+
+/// The default context of a standard model, whose cache cannot grow: as many of
+/// the positions it was trained for as fit into spare memory. The weights stay
+/// where a short context would put them.
+fn affordable_context(
+    gguf: &GgufFile,
+    config: &ModelConfig,
+    options: &EngineOptions,
+    memory: &HostMemory,
+    low_memory: bool,
+) -> usize {
+    let slots = options.max_slots.max(1);
+    let shortest = config.context_length.min(DEFAULT_CONTEXT_CAP);
+    let Some(position) = config.kv_cache_bytes(1, config.n_layer, options.kv_type) else {
+        return shortest;
+    };
+    let mut spare = memory.available_bytes().unwrap_or(0) / 8;
+    if options.device != Device::Cpu && options.gpu_layers != GpuLayers::Fixed(0) {
+        if config.is_moe() {
+            // Its expert cache makes better use of the memory.
+            return shortest;
+        }
+        let budget = options.vram_budget_mib.unwrap_or_else(|| {
+            default_vram_budget_mib_for(memory, DEFAULT_VRAM_BUDGET_MIB, low_memory)
+        });
+        let plan = crate::planner::plan_gpu_layers(
+            gguf,
+            config,
+            shortest,
+            slots,
+            options.gpu_weights,
+            options.kv_type,
+            budget,
+        );
+        match plan {
+            Ok(plan) if plan.gpu_layers == config.n_layer => {
+                spare = spare.min(plan.budget_bytes.saturating_sub(plan.total_bytes) / 2);
+            }
+            _ => return shortest,
+        }
+    }
+    // The slots share one buffer, and GPUs limit the size of those.
+    let positions = spare.min(MAX_SHARED_CACHE_BYTES) / (position.max(1) * slots) as u64;
+    let positions = usize::try_from(positions).unwrap_or(usize::MAX) / 1024 * 1024;
+    positions.clamp(shortest, config.context_length)
+}
+
 fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
     let mut pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -6328,9 +6542,27 @@ impl Engine {
                 embedding: config.n_vocab,
             });
         }
-        let capacity = options
-            .context_size
-            .unwrap_or_else(|| config.context_length.min(DEFAULT_CONTEXT_CAP));
+        // The longest context, and the positions to reserve memory for right away.
+        let grows = (qwen4exp || muse_glimmer || minimaxm3 || mimo2 || glm5_next || deepseek_v41)
+            && options.draft_model.is_none();
+        let reserved = if let Some(size) = reserve_from_env().filter(|_| grows) {
+            size
+        } else if qwen4exp {
+            QWEN4EXP_RESERVED_CONTEXT
+        } else if grows || options.draft_model.is_some() || options.kv_page_dir.is_some() {
+            DEFAULT_CONTEXT_CAP
+        } else {
+            affordable_context(&gguf, &config, &options, &memory, low_memory)
+        };
+        let context_limit = match options.context_size {
+            Some(size) => size,
+            None if grows => config.context_length,
+            None => config.context_length.min(reserved),
+        };
+        let capacity = match options.context_size {
+            Some(size) if !grows || size <= MAX_RESERVED_CONTEXT => size,
+            _ => context_limit.min(reserved),
+        };
         if options.draft_max == 0 || options.draft_max > SPEC_MAX_DRAFTS {
             return Err(EngineError::InvalidSpeculative(format!(
                 "draft_max must be between 1 and {SPEC_MAX_DRAFTS}, got {}",
@@ -6948,11 +7180,19 @@ impl Engine {
             None
         };
         let slot_count = runners.len();
+        // From here on the capacity is the limit of the context.
+        let reserved = capacity;
+        let capacity = if runners.iter().all(RunnerBackend::can_resize) {
+            context_limit
+        } else {
+            reserved
+        };
         let kv_cache_bytes = runners[0].kv_bytes();
         let (host_state_bytes_per_slot, vram_state_bytes_per_slot) = runners[0].kv_split_bytes();
         let snapshot_backend = runners[0].snapshot_backend();
         let snapshot_cpu_layers = runners[0].snapshot_cpu_layers();
         let kv_type = runners[0].kv_type();
+        let kv_label = runners[0].kv_label();
         #[cfg(feature = "gpu")]
         let mimo2_gpu = runners.iter().find_map(|r| r.mimo2_gpu_summary());
         #[cfg(not(feature = "gpu"))]
@@ -7063,6 +7303,7 @@ impl Engine {
             is_moe: config.is_moe(),
             context_length: config.context_length,
             context_capacity: capacity,
+            context_reserved: reserved,
             rope_freq_base: config.rope_freq_base,
             rope_dim: config.rope_dim,
             rope_scaling: config.rope_scaling.kind().to_string(),
@@ -7077,13 +7318,7 @@ impl Engine {
             chat_template: chat_template.is_some(),
             backend: backend_label,
             max_slots: slot_count,
-            kv_type: if qwen4exp || muse_glimmer || mimo2 || glm5_next || deepseek_v41 {
-                "f32".to_string()
-            } else if minimaxm3 {
-                "f16".to_string()
-            } else {
-                options.kv_type.to_string()
-            },
+            kv_type: kv_label,
             speculative: mode.as_str().to_string(),
             draft_model: draft.as_ref().map(|d| d.path.clone()),
             draft_max: options.draft_max,
@@ -7185,6 +7420,7 @@ impl Engine {
             pool_cv,
             prompt_cache: options.prompt_cache,
             capacity,
+            reserved,
             fingerprint,
             prompt_cache_dir: options.prompt_cache_dir.clone(),
             warnings,
@@ -7759,6 +7995,27 @@ impl Engine {
         &self.inner.config
     }
 
+    /// The longest context that this model gets by default, and the positions of
+    /// it whose memory is reserved from the start.
+    pub fn default_context(&self) -> (usize, usize) {
+        let trained = self.inner.config.context_length;
+        let slot = self.inner.slots[0]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let reserved = match &*slot {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_) => QWEN4EXP_RESERVED_CONTEXT,
+            RunnerBackend::Qwen4Exp(_) => QWEN4EXP_RESERVED_CONTEXT,
+            _ => DEFAULT_CONTEXT_CAP,
+        };
+        let reserved = reserved.min(trained);
+        if slot.can_resize() {
+            (trained, reserved)
+        } else {
+            (reserved, reserved)
+        }
+    }
+
     /// KV-cache size estimate for `capacity` positions. For `qwen4exp` this
     /// includes the recurrent gated-delta and indexer state; for `mimo2` it
     /// includes the full-attention rows and sliding-window rings; for
@@ -8055,6 +8312,9 @@ impl Engine {
             slot.runner_mut().reset();
             slot.kv_tokens.clear();
         }
+        if reused == 0 {
+            slot.give_back_room(prompt_ids.len() + limit.min(DECODE_ROOM))?;
+        }
 
         let seed = req.params.seed.unwrap_or_else(random_seed);
         let mut rng = Rng::new(seed);
@@ -8094,6 +8354,7 @@ impl Engine {
                 }
                 rope_positions = batch.rope_positions(prompt_ids.len(), positions);
             }
+            slot.make_room(prompt_ids.len() + limit.min(DECODE_ROOM))?;
             let last = slot.runner_mut().prefill_unless(
                 is_cancelled,
                 tail,
@@ -8250,6 +8511,7 @@ impl Engine {
                     finish_reason = FinishReason::Cancelled;
                     break;
                 }
+                slot.make_room(pos + DECODE_ROOM)?;
                 if let Some(look) = look.as_mut() {
                     slot.kv_tokens.push(next);
                     let history = std::mem::take(&mut slot.kv_tokens);
@@ -8295,6 +8557,7 @@ impl Engine {
                     finish_reason = FinishReason::Cancelled;
                     break 'decode;
                 }
+                slot.make_room(pos + DECODE_ROOM)?;
                 let remaining = limit - sink.completion_tokens;
                 let mut drafts: Vec<u32> = Vec::new();
                 let mut drafter_start: Option<Instant> = None;

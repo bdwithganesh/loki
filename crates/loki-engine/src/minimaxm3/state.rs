@@ -63,6 +63,35 @@ impl MsaLayerState {
         })
     }
 
+    /// Resize to `capacity` positions, keeping the first `kept`.
+    fn resize(
+        &mut self,
+        cfg: &MinimaxM3Config,
+        capacity: usize,
+        kept: usize,
+    ) -> Result<(), EngineError> {
+        fn resized<T: Copy>(
+            values: &mut Vec<T>,
+            zero: T,
+            capacity: usize,
+            kept: usize,
+            row: usize,
+        ) -> Result<(), EngineError> {
+            let mut new = alloc_filled(capacity * row, zero, "a longer context")?;
+            new[..kept * row].copy_from_slice(&values[..kept * row]);
+            *values = new;
+            Ok(())
+        }
+        let row = cfg.n_head_kv * cfg.head_dim;
+        // Until all of them have the new size, the smaller one counts.
+        self.capacity = self.capacity.min(capacity);
+        resized(&mut self.k, f16::ZERO, capacity, kept, row)?;
+        resized(&mut self.v, f16::ZERO, capacity, kept, row)?;
+        resized(&mut self.idx_k, 0.0, capacity, kept, cfg.indexer_head_dim)?;
+        self.capacity = capacity;
+        Ok(())
+    }
+
     pub fn k_at(&self, pos: usize, kv_head: usize, cfg: &MinimaxM3Config) -> &[f16] {
         let hd = cfg.head_dim;
         let off = (pos * cfg.n_head_kv + kv_head) * hd;
@@ -124,6 +153,15 @@ impl SlotState {
         Ok(Self { layers, pos: 0 })
     }
 
+    /// Resize to `capacity` positions, keeping the current sequence.
+    pub fn resize(&mut self, cfg: &MinimaxM3Config, capacity: usize) -> Result<(), EngineError> {
+        cfg.validate_capacity(capacity)?;
+        for layer in &mut self.layers {
+            layer.resize(cfg, capacity, self.pos)?;
+        }
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
         self.pos = 0;
     }
@@ -181,9 +219,8 @@ mod tests {
     fn capacity_guards_reject_zero_and_oversized_contexts() {
         let cfg = synthetic_config();
         assert!(SlotState::new(&cfg, 0).is_err());
-        assert!(SlotState::new(&cfg, super::super::config::MAX_CONTEXT_CAP + 1).is_err());
-        // Even a small per-token state must reject capacities above the cap.
-        assert!(state_bytes(&cfg, 32769).is_err());
+        assert!(SlotState::new(&cfg, usize::MAX / 2).is_err());
+        assert_eq!(state_bytes(&cfg, 1 << 20).unwrap(), 384 << 20);
     }
 
     #[test]

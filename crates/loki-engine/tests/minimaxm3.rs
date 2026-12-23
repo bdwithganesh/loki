@@ -117,6 +117,39 @@ fn tiny_fixture_config_and_inventory() {
     assert_eq!(cfg.validate_capacity(256).unwrap(), 256 * 384);
 }
 
+/// A context that grows with the sequence gives the logits of a roomy one and
+/// gives its memory back.
+#[test]
+fn context_grows_with_the_sequence() {
+    const LENGTH: usize = 40;
+    let (gguf, cfg) = tiny_gguf();
+    let text: Vec<u32> = (0..LENGTH)
+        .map(|i| ((i * 23 + 5) % cfg.n_vocab) as u32)
+        .collect();
+    let model = Arc::new(MinimaxM3Model::new(Arc::new(gguf), cfg, 16).unwrap());
+    let mut reference = MinimaxM3Runner::new(Arc::clone(&model), 64).unwrap();
+    let mut runner = MinimaxM3Runner::new(model, 4).unwrap();
+    let small = runner.kv_bytes();
+    // The second round starts over in the buffers of the first.
+    for round in 0..2 {
+        reference.reset();
+        for (start, end, capacity) in [(0, 3, 4), (3, 4, 7), (4, 19, 19), (19, 40, 45)] {
+            runner.resize(capacity).unwrap();
+            assert_eq!((runner.capacity(), runner.position()), (capacity, start));
+            let want = reference.prefill_batch(&text[start..end], start, true);
+            let got = runner.prefill_batch(&text[start..end], start, true);
+            assert_eq!(got.unwrap(), want.unwrap(), "round {round} to {end}");
+            // Smaller than the sequence is not possible.
+            runner.resize(end - 1).unwrap();
+            assert_eq!(runner.capacity(), capacity);
+        }
+        assert!(runner.kv_bytes() > small);
+        runner.reset();
+        runner.resize(4).unwrap();
+        assert_eq!(runner.kv_bytes(), small);
+    }
+}
+
 fn tiny_tensor_specs(gguf: &GgufFile) -> Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> {
     gguf.tensors()
         .iter()
@@ -529,9 +562,10 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
     let mut o = engine_options(128);
     o.moe_expert_cache_mib = Some(loki_engine::minimaxm3::config::MAX_EXPERT_CACHE_MIB + 1);
     assert!(bad(o).contains("expert cache budget"));
-    // Context capacity guard.
-    let err = Engine::load(&path, engine_options(32769)).err().unwrap();
-    assert!(err.to_string().contains("exceeds the supported CPU limit"));
+    // The memory of a long context is not taken at once.
+    let long = Engine::load(&path, engine_options(100_000)).unwrap();
+    assert_eq!(long.info().context_capacity, 100_000);
+    assert_eq!(long.info().context_reserved, 8192);
     // Snapshot save is unsupported on the CPU backend (slot 0 still holds the
     // cached prompt tokens from the generation above).
     let snap = data_path("minimaxm3_tiny_snapshot_should_not_exist.lokikv");

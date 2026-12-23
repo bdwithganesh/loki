@@ -1016,7 +1016,7 @@ fn mimo2_gpu_batched_prefill_microbench() {
 
 #[cfg(feature = "gpu")]
 #[test]
-fn mimo2_gpu_kv_accounting_matches_cpu_for_capacities() {
+fn mimo2_gpu_kv_accounting_is_half_of_the_cpu_for_capacities() {
     use loki_engine::mimo2::{Mimo2GpuRunner, Mimo2HybridRunner};
     let cfg = quant_config(256);
     let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
@@ -1031,26 +1031,27 @@ fn mimo2_gpu_kv_accounting_matches_cpu_for_capacities() {
             None,
             None,
         ),
-        "mimo2_gpu_kv_accounting_matches_cpu_for_capacities",
+        "mimo2_gpu_kv_accounting_is_half_of_the_cpu_for_capacities",
     ) else {
         return;
     };
     let Some(hybrid) = skip_gpu_error(
         Mimo2HybridRunner::new(Arc::clone(&gguf), cfg.clone(), 8192, 1, None, None),
-        "mimo2_gpu_kv_accounting_matches_cpu_for_capacities",
+        "mimo2_gpu_kv_accounting_is_half_of_the_cpu_for_capacities",
     ) else {
         return;
     };
     // ctx 3/4 are below the 5-row sliding ring; 16/64/128/8192 are above it.
     for capacity in [3usize, 4, 5, 16, 64, 128, 8192] {
+        // The GPU keeps half floats, the CPU f32.
         let cpu_bytes = cpu.state_bytes_at(capacity);
         assert_eq!(
             gpu.kv_bytes_at(capacity),
-            cpu_bytes,
+            cpu_bytes / 2,
             "GPU full KV mismatch at capacity {capacity}"
         );
         assert_eq!(
-            hybrid.kv_bytes_at(capacity),
+            hybrid.gpu_kv_bytes_at(capacity) * 2 + hybrid.cpu_kv_bytes_at(capacity),
             cpu_bytes,
             "hybrid KV mismatch at capacity {capacity}"
         );
@@ -1068,6 +1069,77 @@ fn mimo2_gpu_kv_accounting_matches_cpu_for_capacities() {
     assert_eq!(gs.kv_bytes_cpu, 0);
     let hs = hybrid.summary();
     assert_eq!(hs.kv_bytes_gpu + hs.kv_bytes_cpu, hybrid.kv_bytes());
+}
+
+/// A context that grows with the sequence gives the logits of a roomy one, on
+/// the GPU, the CPU and both, and gives its memory back.
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_context_grows_with_the_sequence() {
+    use loki_engine::mimo2::{Mimo2GpuOptions, Mimo2GpuRunner, Mimo2HybridRunner};
+    const LENGTH: usize = 40;
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    let text: Vec<u32> = (0..LENGTH)
+        .map(|i| ((i * 23 + 5) % cfg.n_vocab) as u32)
+        .collect();
+    // Experts always run on the GPU, so not a bit may change.
+    let options = || Mimo2GpuOptions {
+        host_expert_cache_mib: Some(0),
+        prefill_chunk: Some(4),
+        ..Mimo2GpuOptions::default()
+    };
+    let (gguf, cfg) = (&gguf, &cfg);
+    let cpu = |capacity| Mimo2Runner::new(Arc::clone(gguf), cfg.clone(), capacity).unwrap();
+    let gpu = |capacity| {
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            options(),
+        )
+    };
+    let hybrid = |capacity| {
+        Mimo2HybridRunner::new_with_options(Arc::clone(gguf), cfg.clone(), capacity, 1, options())
+            .unwrap()
+    };
+    // The sliding ring has 5 rows, so it grows in the first step only.
+    let steps = [(0, 3, 4), (3, 4, 7), (4, 19, 19), (19, 40, 45)];
+    macro_rules! check {
+        ($name:literal, $roomy:expr, $small:expr) => {
+            let mut reference = $roomy;
+            let mut runner = $small;
+            let small = runner.kv_bytes();
+            // The second round starts over in the buffers of the first.
+            for round in 0..2 {
+                reference.reset();
+                for (start, end, capacity) in steps {
+                    runner.resize(capacity).unwrap();
+                    assert_eq!((runner.capacity(), runner.position()), (capacity, start));
+                    let want = reference.prefill_batch(&text[start..end - 1], start, true);
+                    let got = runner.prefill_batch(&text[start..end - 1], start, true);
+                    assert_eq!(got.ok(), want.ok(), "{} round {round} to {end}", $name);
+                    let want = reference.forward_token(text[end - 1], end - 1).unwrap();
+                    let got = runner.forward_token(text[end - 1], end - 1).unwrap();
+                    assert_eq!(got, want, "{} round {round} pos {}", $name, end - 1);
+                    // Smaller than the sequence is not possible.
+                    runner.resize(end - 1).unwrap();
+                    assert_eq!(runner.capacity(), capacity);
+                }
+                assert!(runner.kv_bytes() > small);
+                runner.reset();
+                runner.resize(4).unwrap();
+                assert_eq!(runner.kv_bytes(), small);
+            }
+        };
+    }
+    check!("cpu", cpu(64), cpu(4));
+    let Some(small) = skip_gpu_error(gpu(4), "mimo2_context_grows_with_the_sequence") else {
+        return;
+    };
+    check!("gpu", gpu(64).unwrap(), small);
+    check!("hybrid", hybrid(64), hybrid(4));
 }
 
 #[cfg(feature = "gpu")]

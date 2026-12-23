@@ -35,6 +35,7 @@ use crate::deepseek_v41::ops::{
 use crate::forward::mat_view;
 use crate::gpu::{fits_gemv4, gemv4_width, quant_gemv4_source};
 use crate::gpu_awake::GpuKeepAwake;
+use crate::gpu_context::{Placement, Resize};
 use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertMatrix, ExpertView, HostExperts, RoutedExpert, VramExperts,
@@ -387,6 +388,97 @@ struct ScratchLayout {
     total_words: u32,
 }
 
+/// Room for the index scores of `capacity` positions. It is small enough to
+/// reserve for the longest context at once.
+fn score_rows(cfg: &DeepSeekV41Config, capacity: usize) -> usize {
+    capacity.max(cfg.context_length).saturating_add(2)
+}
+
+/// Words the CPU reads back at most after a batch.
+fn readback_words(cfg: &DeepSeekV41Config, capacity: usize) -> usize {
+    cfg.n_vocab
+        .max(cfg.n_expert.saturating_add(cfg.n_embd))
+        .max(score_rows(cfg, capacity))
+}
+
+/// Bytes of the compressed key-value cache and of the index key cache of a layer
+/// for `capacity` positions; 0 if it has none. Both have a row per `ratio`
+/// positions.
+fn cache_bytes(cfg: &DeepSeekV41Config, layer: usize, capacity: usize) -> [u64; 2] {
+    let ratio = cfg.compress_ratios[layer] as usize;
+    let bytes = |present: bool, row: usize| {
+        if !present || ratio == 0 {
+            return 0;
+        }
+        let rows = (capacity / ratio) as u64 + 1;
+        buffer_size(rows.saturating_mul(row as u64 * 4))
+    };
+    [
+        bytes(cfg.is_kv_source(layer), cfg.head_dim),
+        bytes(cfg.owns_index_key(layer), cfg.index_head_dim),
+    ]
+}
+
+/// Bytes of the caches of all layers for `capacity` positions.
+fn caches_bytes(cfg: &DeepSeekV41Config, capacity: usize) -> u64 {
+    (0..cfg.n_layer)
+        .flat_map(|layer| cache_bytes(cfg, layer, capacity))
+        .fold(0, u64::saturating_add)
+}
+
+/// The caches of a runner that grow with its context, per layer.
+struct RowCaches {
+    compress: Vec<Option<wgpu::Buffer>>,
+    index: Vec<Option<wgpu::Buffer>>,
+}
+
+const COMPRESS_LABEL: &str = "loki-ds41-compressed-kv";
+const INDEX_LABEL: &str = "loki-ds41-index-keys";
+
+impl RowCaches {
+    fn in_vram(device: &wgpu::Device, cfg: &DeepSeekV41Config, capacity: usize) -> Self {
+        let buffer = |bytes: u64, label| (bytes > 0).then(|| storage_buffer(device, label, bytes));
+        let (compress, index) = (0..cfg.n_layer)
+            .map(|layer| {
+                let [compress, index] = cache_bytes(cfg, layer, capacity);
+                (buffer(compress, COMPRESS_LABEL), buffer(index, INDEX_LABEL))
+            })
+            .unzip();
+        Self { compress, index }
+    }
+
+    /// Resize to `capacity` positions, keeping the first `kept`.
+    fn resize(
+        &mut self,
+        resize: &Resize<'_>,
+        cfg: &DeepSeekV41Config,
+        capacity: usize,
+        kept: usize,
+        placement: Placement,
+    ) -> Result<(), EngineError> {
+        for layer in 0..cfg.n_layer {
+            let [compress, index] = cache_bytes(cfg, layer, capacity);
+            let [kept_compress, kept_index] = cache_bytes(cfg, layer, kept);
+            if let Some(rows) = &mut self.compress[layer] {
+                resize.replace(rows, COMPRESS_LABEL, compress, kept_compress, placement)?;
+                resize.release_replaced();
+            }
+            if let Some(rows) = &mut self.index[layer] {
+                // Every token reads the index keys of all rows: worth some VRAM.
+                let near = Placement::Vram;
+                if resize
+                    .replace(rows, INDEX_LABEL, index, kept_index, near)
+                    .is_err()
+                {
+                    resize.replace(rows, INDEX_LABEL, index, kept_index, placement)?;
+                }
+                resize.release_replaced();
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ScratchLayout {
     fn new(cfg: &DeepSeekV41Config, capacity: usize) -> Result<Self, EngineError> {
         let mut cur = 0usize;
@@ -424,7 +516,7 @@ impl ScratchLayout {
         let idx_q = alloc(cfg.index_heads * cfg.index_head_dim)?;
         let idx_k = alloc(cfg.index_head_dim)?;
         let idx_weights = alloc(cfg.index_heads)?;
-        let idx_scores = alloc(capacity.saturating_add(2))?;
+        let idx_scores = alloc(score_rows(cfg, capacity))?;
         let engram_emb = alloc(
             cfg.engram_hash_cols()
                 .saturating_mul(cfg.engram_head_dim)
@@ -478,16 +570,13 @@ impl ScratchLayout {
 
 struct StateLayout {
     window_base: u32,
-    compress: Vec<Option<u32>>,
-    compress_rows: Vec<usize>,
-    index: Vec<Option<u32>>,
     partial_kv: Vec<Option<u32>>,
     partial_score: Vec<Option<u32>>,
     total_words: u32,
 }
 
 impl StateLayout {
-    fn new(cfg: &DeepSeekV41Config, capacity: usize) -> Result<Self, EngineError> {
+    fn new(cfg: &DeepSeekV41Config) -> Result<Self, EngineError> {
         let mut cur = 0usize;
         let mut alloc = |n: usize| -> Result<u32, EngineError> {
             let off = cur;
@@ -505,41 +594,20 @@ impl StateLayout {
             .and_then(|v| v.checked_mul(cfg.head_dim))
             .ok_or_else(|| gpu_err("window state size overflow"))?;
         let window_base = alloc(window_words)?;
-        let mut compress = vec![None; cfg.n_layer];
-        let mut compress_rows = vec![0usize; cfg.n_layer];
-        let mut index = vec![None; cfg.n_layer];
         let mut partial_kv = vec![None; cfg.n_layer];
         let mut partial_score = vec![None; cfg.n_layer];
         for layer in 0..cfg.n_layer {
             let ratio = cfg.compress_ratios[layer] as usize;
-            if cfg.is_kv_source(layer) && ratio > 0 {
-                let rows = capacity / ratio + 1;
-                let words = rows
+            if cfg.is_kv_source(layer) && ratio > 1 {
+                let part = ratio
                     .checked_mul(cfg.head_dim)
-                    .ok_or_else(|| gpu_err("compress cache size overflow"))?;
-                compress[layer] = Some(alloc(words)?);
-                compress_rows[layer] = rows;
-                if ratio > 1 {
-                    let part = ratio
-                        .checked_mul(cfg.head_dim)
-                        .ok_or_else(|| gpu_err("compressor partial size overflow"))?;
-                    partial_kv[layer] = Some(alloc(part)?);
-                    partial_score[layer] = Some(alloc(part)?);
-                }
-            }
-            if cfg.owns_index_key(layer) && ratio > 0 {
-                let rows = capacity / ratio + 1;
-                let words = rows
-                    .checked_mul(cfg.index_head_dim)
-                    .ok_or_else(|| gpu_err("index cache size overflow"))?;
-                index[layer] = Some(alloc(words)?);
+                    .ok_or_else(|| gpu_err("compressor partial size overflow"))?;
+                partial_kv[layer] = Some(alloc(part)?);
+                partial_score[layer] = Some(alloc(part)?);
             }
         }
         Ok(Self {
             window_base,
-            compress,
-            compress_rows,
-            index,
             partial_kv,
             partial_score,
             total_words: cur as u32,
@@ -1549,7 +1617,7 @@ impl DeepSeekV41GpuShared {
             return Err(gpu_err("GPU runner needs at least one slot"));
         }
         let scratch_layout = ScratchLayout::new(&cfg, capacity)?;
-        let state_layout = StateLayout::new(&cfg, capacity)?;
+        let state_layout = StateLayout::new(&cfg)?;
         let (expert_layers, slot_words, slot_bytes, total_keys) = build_expert_meta(&gguf, &cfg)?;
         let max_expert_slice_bytes = expert_layers
             .iter()
@@ -1575,14 +1643,11 @@ impl DeepSeekV41GpuShared {
             .checked_mul(cfg.moe_inter.saturating_add(cfg.n_embd))
             .ok_or_else(|| gpu_err("expert intermediate size overflow"))?;
         let scratch_bytes_per_slot = buffer_size((scratch_layout.total_words as u64) * 4);
-        let state_bytes_per_slot = buffer_size((state_layout.total_words as u64) * 4);
+        let fixed_state_bytes = buffer_size((state_layout.total_words as u64) * 4);
+        let state_bytes_per_slot = fixed_state_bytes.saturating_add(caches_bytes(&cfg, capacity));
         let ids_bytes = buffer_size((IDS_WORDS as u64) * 4);
         let exp_act_bytes = buffer_size((exp_act_words as u64) * 4);
-        let readback_words = cfg
-            .n_vocab
-            .max(cfg.n_expert.saturating_add(cfg.n_embd))
-            .max(capacity.saturating_add(2))
-            .max(4);
+        let readback_words = readback_words(&cfg, capacity);
         let readback_bytes = readback_size(readback_words);
         let per_slot_vram = state_bytes_per_slot
             .saturating_add(scratch_bytes_per_slot)
@@ -1684,7 +1749,10 @@ impl DeepSeekV41GpuShared {
         .map_err(|e| gpu_err(e))?;
         let limits = device.limits();
         check_storage_limit("uniform arena", UNIFORM_ARENA_BYTES, &limits)?;
-        check_storage_limit("state buffer", state_bytes_per_slot, &limits)?;
+        check_storage_limit("state buffer", fixed_state_bytes, &limits)?;
+        for bytes in (0..cfg.n_layer).flat_map(|layer| cache_bytes(&cfg, layer, capacity)) {
+            check_storage_limit("attention cache buffer", bytes, &limits)?;
+        }
         check_storage_limit("scratch buffer", scratch_bytes_per_slot, &limits)?;
         check_storage_limit("active expert buffer", active_expert_bytes, &limits)?;
         check_storage_limit("expert intermediate buffer", exp_act_bytes, &limits)?;
@@ -2087,6 +2155,11 @@ impl DeepSeekV41GpuShared {
         Ok(bg)
     }
 
+    fn purge_bind_groups(&self, runner_id: u64) {
+        let mut cache = self.bg_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|key, _| key[0] != runner_id as usize);
+    }
+
     fn make_raw_bind_group(
         &self,
         scratch: &wgpu::Buffer,
@@ -2147,6 +2220,7 @@ impl DeepSeekV41GpuShared {
 struct RunnerGpuBufs {
     scratch: Arc<wgpu::Buffer>,
     state: Arc<wgpu::Buffer>,
+    caches: Arc<RowCaches>,
     ids: Arc<wgpu::Buffer>,
     exp_pool: Arc<wgpu::Buffer>,
     exp_act: Arc<wgpu::Buffer>,
@@ -2456,6 +2530,22 @@ impl<'a> Batch<'a> {
         self.ops("copy_f32", &p, grid_div(len as usize, 256))
     }
 
+    /// Store `len` values of the scratch buffer as row `row` of a cache.
+    fn store_row(
+        &mut self,
+        src_off: u32,
+        cache: &wgpu::Buffer,
+        row: usize,
+        len: usize,
+    ) -> Result<(), EngineError> {
+        let mut p = [0u32; PARAM_WORDS];
+        p[1] = src_off;
+        p[2] = 4;
+        p[3] = (row * len) as u32;
+        p[4] = len as u32;
+        self.std("copy_f32", &p, cache, grid_div(len, 256))
+    }
+
     fn embed_expand(
         &mut self,
         hidden: usize,
@@ -2646,7 +2736,7 @@ impl<'a> Batch<'a> {
         ih: usize,
         id: usize,
         q_off: u32,
-        k_off: u32,
+        keys: &wgpu::Buffer,
         w_off: u32,
         out_off: u32,
     ) -> Result<(), EngineError> {
@@ -2655,11 +2745,10 @@ impl<'a> Batch<'a> {
         p[1] = ih as u32;
         p[2] = id as u32;
         p[3] = q_off;
-        p[4] = k_off;
-        p[5] = w_off;
-        p[6] = out_off;
+        p[4] = w_off;
+        p[5] = out_off;
         let grid = row_grid(n_idx.div_ceil(8).max(1));
-        self.ops("indexer_scores", &p, (grid.0, grid.1, 1))
+        self.std("indexer_scores", &p, keys, (grid.0, grid.1, 1))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2671,7 +2760,7 @@ impl<'a> Batch<'a> {
         q_off: u32,
         out_off: u32,
         window_base: u32,
-        comp_base: u32,
+        compressed: &wgpu::Buffer,
         sinks_off: u32,
         scale: f32,
     ) -> Result<(), EngineError> {
@@ -2682,11 +2771,10 @@ impl<'a> Batch<'a> {
         p[3] = q_off;
         p[4] = out_off;
         p[5] = window_base;
-        p[6] = comp_base;
-        p[7] = sinks_off;
-        p[8] = scale.to_bits();
-        p[9] = REFS_WORD_OFF;
-        self.ops("sparse_attn", &p, (n_heads as u32, 1, 1))
+        p[6] = sinks_off;
+        p[7] = scale.to_bits();
+        p[8] = REFS_WORD_OFF;
+        self.std("sparse_attn", &p, compressed, (n_heads as u32, 1, 1))
     }
 
     fn silu_clamp_mul(
@@ -3163,22 +3251,17 @@ fn gpu_state_bytes_at(
     shared: &DeepSeekV41GpuShared,
     capacity: usize,
 ) -> Result<usize, EngineError> {
-    let st = StateLayout::new(&shared.cfg, capacity)?;
+    let st = StateLayout::new(&shared.cfg)?;
     let sc = ScratchLayout::new(&shared.cfg, capacity)?;
     let exp_act_words = shared
         .max_topk
         .saturating_mul(shared.cfg.moe_inter.saturating_add(shared.cfg.n_embd));
-    let readback_words = shared
-        .cfg
-        .n_vocab
-        .max(shared.cfg.n_expert.saturating_add(shared.cfg.n_embd))
-        .max(capacity.saturating_add(2))
-        .max(4);
     let bytes = buffer_size((st.total_words as u64) * 4)
+        .saturating_add(caches_bytes(&shared.cfg, capacity))
         .saturating_add(buffer_size((sc.total_words as u64) * 4))
         .saturating_add(buffer_size((IDS_WORDS as u64) * 4))
         .saturating_add(buffer_size((exp_act_words as u64) * 4))
-        .saturating_add(readback_size(readback_words));
+        .saturating_add(readback_size(readback_words(&shared.cfg, capacity)));
     usize::try_from(bytes).map_err(|_| gpu_err("per-slot state bytes overflow usize"))
 }
 
@@ -3213,6 +3296,7 @@ pub struct DeepSeekV41GpuRunner {
     shared_candidates: Vec<bool>,
     scratch: Arc<wgpu::Buffer>,
     state: Arc<wgpu::Buffer>,
+    caches: Arc<RowCaches>,
     ids: Arc<wgpu::Buffer>,
     exp_pool: Arc<wgpu::Buffer>,
     exp_act: Arc<wgpu::Buffer>,
@@ -3235,13 +3319,7 @@ pub struct DeepSeekV41GpuRunner {
 
 impl Drop for DeepSeekV41GpuRunner {
     fn drop(&mut self) {
-        let mut cache = self
-            .shared
-            .bg_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let id = self.runner_id as usize;
-        cache.retain(|k, _| k[0] != id);
+        self.shared.purge_bind_groups(self.runner_id);
     }
 }
 
@@ -3317,6 +3395,7 @@ impl DeepSeekV41GpuRunner {
             "loki-ds41-state",
             shared.state_layout.total_words as u64 * 4,
         ));
+        let caches = Arc::new(RowCaches::in_vram(device, cfg, shared.capacity));
         let ids = Arc::new(storage_buffer(
             device,
             "loki-ds41-ids",
@@ -3402,6 +3481,7 @@ impl DeepSeekV41GpuRunner {
             shared_candidates: Vec::new(),
             scratch,
             state,
+            caches,
             ids,
             exp_pool,
             exp_act,
@@ -3479,6 +3559,32 @@ impl DeepSeekV41GpuRunner {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Make room for `capacity` positions, keeping the current sequence. More
+    /// positions than reserved at load time live in host memory.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity == self.capacity || capacity < self.pos {
+            return Ok(());
+        }
+        let shared = Arc::clone(&self.shared);
+        let placement = if capacity <= shared.capacity {
+            Placement::Vram
+        } else {
+            Placement::Host
+        };
+        let caches = Arc::get_mut(&mut self.caches)
+            .ok_or_else(|| gpu_err("the attention cache is in use"))?;
+        let old = self.capacity;
+        // While shrinking, some buffers may already be small.
+        self.capacity = old.min(capacity);
+        // Bind groups are found by the address of their buffers and keep the
+        // replaced ones alive.
+        shared.purge_bind_groups(self.runner_id);
+        let resize = Resize::begin(&shared.device, &shared.queue);
+        caches.resize(&resize, &shared.cfg, capacity, self.pos, placement)?;
+        self.capacity = capacity;
+        Ok(())
     }
 
     pub fn state_bytes_at(&self, capacity: usize) -> usize {
@@ -3844,6 +3950,7 @@ impl DeepSeekV41GpuRunner {
         let bufs = RunnerGpuBufs {
             scratch: Arc::clone(&self.scratch),
             state: Arc::clone(&self.state),
+            caches: Arc::clone(&self.caches),
             ids: Arc::clone(&self.ids),
             exp_pool: Arc::clone(&self.exp_pool),
             exp_act: Arc::clone(&self.exp_act),
@@ -4061,10 +4168,10 @@ impl DeepSeekV41GpuRunner {
                     let group_pos = pos + 1 - ratio;
                     batch.rope(sc.idx_k, 1, id, rd, group_pos, lw.inv_freq, false)?;
                     batch.qd_fp4_32_e8m0(sc.idx_k, id)?;
-                    let off =
-                        st.index[layer].ok_or_else(|| gpu_err("missing index key cache state"))?;
-                    let row_j = (pos + 1) / ratio - 1;
-                    batch.copy_f32(0, sc.idx_k, 1, off + (row_j * id) as u32, id as u32)?;
+                    let keys = bufs.caches.index[layer]
+                        .as_ref()
+                        .ok_or_else(|| gpu_err("missing index key cache state"))?;
+                    batch.store_row(sc.idx_k, keys, (pos + 1) / ratio - 1, id)?;
                 }
                 if is_idx_src {
                     self.shared_topk.clear();
@@ -4090,14 +4197,15 @@ impl DeepSeekV41GpuRunner {
                         batch.gemv(ipr, ih, hidden, 0, sc.xin, sc.idx_weights)?;
                         let w_scale = (id as f32).sqrt().recip() * (ih as f32).sqrt().recip();
                         batch.scale_f32(sc.idx_weights, ih, w_scale)?;
-                        let koff = st.index[owner]
+                        let keys = bufs.caches.index[owner]
+                            .as_ref()
                             .ok_or_else(|| gpu_err("missing index key cache state"))?;
                         batch.indexer_scores(
                             n_idx,
                             ih,
                             id,
                             sc.idx_q,
-                            koff,
+                            keys,
                             sc.idx_weights,
                             sc.idx_scores,
                         )?;
@@ -4139,10 +4247,10 @@ impl DeepSeekV41GpuRunner {
                     let group_pos = pos + 1 - ratio;
                     batch.rope(sc.latent, 1, hd, rd, group_pos, lw.inv_freq, false)?;
                     batch.qd_fp4_16_e4m3(sc.latent, hd)?;
-                    let coff = st.compress[layer]
+                    let rows = bufs.caches.compress[layer]
+                        .as_ref()
                         .ok_or_else(|| gpu_err("missing compressed kv cache state"))?;
-                    let row_j = (pos + 1) / ratio - 1;
-                    batch.copy_f32(0, sc.latent, 1, coff + (row_j * hd) as u32, hd as u32)?;
+                    batch.store_row(sc.latent, rows, (pos + 1) / ratio - 1, hd)?;
                 }
             }
             let src_for_layer = cfg.kv_source_for(layer);
@@ -4155,7 +4263,6 @@ impl DeepSeekV41GpuRunner {
                 } else {
                     0
                 };
-                let max_rows = st.compress_rows[src];
                 for &idx in &self.shared_topk {
                     if idx < 0 {
                         continue;
@@ -4165,7 +4272,7 @@ impl DeepSeekV41GpuRunner {
                         continue;
                     }
                     let t = iu - window;
-                    if t < count && t < max_rows {
+                    if t < count {
                         refs.push(0x8000_0000u32 | (t as u32));
                     }
                 }
@@ -4183,11 +4290,10 @@ impl DeepSeekV41GpuRunner {
                     bytemuck::cast_slice(&refs),
                 );
             }
-            let comp_base = if ratio > 0 {
-                src_for_layer.and_then(|s| st.compress[s]).unwrap_or(0)
-            } else {
-                0
-            };
+            let compressed = src_for_layer
+                .filter(|_| ratio > 0)
+                .and_then(|src| bufs.caches.compress[src].as_ref())
+                .unwrap_or(&shared.dummy);
             let window_base = st.window_base + ((layer * window * hd) as u32);
             batch.sparse_attn(
                 cfg.n_head,
@@ -4196,7 +4302,7 @@ impl DeepSeekV41GpuRunner {
                 sc.q,
                 sc.attn_out,
                 window_base,
-                comp_base,
+                compressed,
                 lw.sinks,
                 (hd as f32).sqrt().recip(),
             )?;
@@ -4406,6 +4512,7 @@ mod tests {
         RunnerGpuBufs {
             scratch: Arc::clone(&r.scratch),
             state: Arc::clone(&r.state),
+            caches: Arc::clone(&r.caches),
             ids: Arc::clone(&r.ids),
             exp_pool: Arc::clone(&r.exp_pool),
             exp_act: Arc::clone(&r.exp_act),
@@ -4719,10 +4826,10 @@ mod tests {
         let q_off = n_idx;
         let w_off = n_idx + ih * id;
         let scratch_words = w_off + ih;
-        let state_words = n_idx * id;
+        let key_words = n_idx * id;
         let scratch_buf =
             storage_buffer(device, "test-indexer-scratch", (scratch_words * 4) as u64);
-        let state_buf = storage_buffer(device, "test-indexer-state", (state_words * 4) as u64);
+        let key_buf = storage_buffer(device, "test-indexer-keys", (key_words * 4) as u64);
         let dummy_buf = storage_buffer(device, "test-indexer-dummy", 16);
         let mut scratch_init = vec![0.0f32; scratch_words];
         for v in &mut scratch_init[q_off..q_off + ih * id] {
@@ -4732,8 +4839,8 @@ mod tests {
             *v = 2.0;
         }
         write_f32(&shared, &scratch_buf, 0, &scratch_init);
-        let state_init = vec![1.0f32; state_words];
-        write_f32(&shared, &state_buf, 0, &state_init);
+        let key_init = vec![1.0f32; key_words];
+        write_f32(&shared, &key_buf, 0, &key_init);
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("test-indexer-uniform"),
             size: shared.uniform_stride,
@@ -4745,9 +4852,8 @@ mod tests {
         p[1] = ih as u32;
         p[2] = id as u32;
         p[3] = q_off as u32;
-        p[4] = 0;
-        p[5] = w_off as u32;
-        p[6] = out_off as u32;
+        p[4] = w_off as u32;
+        p[5] = out_off as u32;
         let mut uniform_bytes = vec![0u8; shared.uniform_stride as usize];
         uniform_bytes[..PARAM_WORDS * 4].copy_from_slice(bytemuck::cast_slice(&p));
         queue.write_buffer(&uniform_buf, 0, &uniform_bytes);
@@ -4765,7 +4871,7 @@ mod tests {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: dummy_buf.as_entire_binding(),
+                    resource: key_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -4773,7 +4879,7 @@ mod tests {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: state_buf.as_entire_binding(),
+                    resource: dummy_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
@@ -4996,6 +5102,70 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(diff < 1e-4, "quant rewind diff {diff}");
+    }
+
+    /// A context that grows with the sequence gives the logits of a roomy one and
+    /// gives its memory back.
+    #[test]
+    fn context_grows_with_the_sequence() {
+        const LENGTH: usize = 40;
+        let gguf = Arc::new(tiny_gguf());
+        let cfg = small_config();
+        let table = Arc::new(EngramTable::new(Arc::clone(&gguf), &cfg, 0, None).unwrap());
+        let text: Vec<u32> = (0..LENGTH)
+            .map(|i| ((i * 23 + 5) % cfg.n_vocab) as u32)
+            .collect();
+        macro_rules! check {
+            ($name:literal, $new:expr) => {
+                let mut reference = $new(48);
+                let mut runner = $new(4);
+                let small = runner.kv_bytes();
+                // The second round starts over in the buffers of the first.
+                for round in 0..2 {
+                    reference.reset();
+                    for (start, end, capacity) in [(0, 3, 4), (3, 4, 7), (4, 19, 19), (19, 40, 45)]
+                    {
+                        runner.resize(capacity).unwrap();
+                        assert_eq!((runner.capacity(), runner.position()), (capacity, start));
+                        for pos in start..end {
+                            let want = reference.forward_token(text[pos], pos).unwrap();
+                            let got = runner.forward_token(text[pos], pos).unwrap();
+                            assert_eq!(got, want, "{} round {round} pos {pos}", $name);
+                        }
+                        // Smaller than the sequence is not possible.
+                        runner.resize(end - 1).unwrap();
+                        assert_eq!(runner.capacity(), capacity);
+                    }
+                    assert!(runner.kv_bytes() > small);
+                    runner.reset();
+                    runner.resize(4).unwrap();
+                    assert_eq!(runner.kv_bytes(), small);
+                }
+            };
+        }
+        check!("cpu", |capacity| DeepSeekV41Runner::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            Some(Arc::clone(&table)),
+            4
+        )
+        .unwrap());
+        if !gpu_available() {
+            eprintln!("skipping the GPU part of context_grows_with_the_sequence: no GPU adapter");
+            return;
+        }
+        check!("gpu", |capacity| {
+            // Experts always run on the GPU, so not a bit may change.
+            let options = DeepSeekV41GpuOptions {
+                host_expert_cache_mib: Some(0),
+                ..DeepSeekV41GpuOptions::default()
+            };
+            DeepSeekV41GpuShared::new(Arc::clone(&gguf), cfg.clone(), capacity, 1, options)
+                .unwrap()
+                .create_runner(Some(Arc::clone(&table)), 4)
+                .unwrap()
+        });
     }
 
     #[test]
@@ -5338,21 +5508,17 @@ mod tests {
         )
         .unwrap();
         let mut gpu = shared.create_runner(Some(Arc::clone(&table)), 4).unwrap();
-        // Per-slot state accounting must recompute scratch for the queried
-        // capacity (idx_scores is capacity-dependent), not reuse the
-        // configured capacity layout.
-        let st16 = StateLayout::new(&cfg, 16).unwrap();
+        // Per-slot state accounting is for the queried capacity, not for the
+        // configured one.
+        let st16 = StateLayout::new(&cfg).unwrap();
         let sc16 = ScratchLayout::new(&cfg, 16).unwrap();
         let exp_act_words = cfg
             .n_expert_used
             .min(cfg.n_expert)
             .saturating_mul(cfg.moe_inter.saturating_add(cfg.n_embd));
-        let rb16 = cfg
-            .n_vocab
-            .max(cfg.n_expert + cfg.n_embd)
-            .max(16usize.saturating_add(2))
-            .max(4);
+        let rb16 = readback_words(&cfg, 16);
         let expected16 = buffer_size((st16.total_words as u64) * 4)
+            + caches_bytes(&cfg, 16)
             + buffer_size((sc16.total_words as u64) * 4)
             + buffer_size((IDS_WORDS as u64) * 4)
             + buffer_size((exp_act_words as u64) * 4)

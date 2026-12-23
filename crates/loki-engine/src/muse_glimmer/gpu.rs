@@ -4,8 +4,8 @@
 //! The host reads one embedding row per token (dequantize + weightless RMSNorm,
 //! the CPU runner's own code) so the table does not occupy VRAM. The wgpu/WGSL
 //! runner executes the dense IQ4_XS/Q5_K/Q6_K/F32 GEMVs, centered RMSNorm / per-head QK norm, interleaved RoPE (sliding
-//! layers only; full-attention layers are NoPE), GQA attention over f32 full
-//! tables and bounded sliding rings, the sigmoid attention gate, SwiGLU MLP,
+//! layers only; full-attention layers are NoPE), GQA attention over half-float
+//! full tables and bounded sliding rings, the sigmoid attention gate, SwiGLU MLP,
 //! post-norm residuals and (for full-GPU runs) the final norm + untied output
 //! head + logit scale/softcap on the GPU.
 //!
@@ -15,6 +15,7 @@
 //! pure CPU runner is untouched.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -23,11 +24,13 @@ use loki_gguf::{GgmlType, GgufFile, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{join_rotary_pairs, KvCacheType};
+use crate::gpu_context::{Placement, Resize};
 use crate::muse_glimmer::config::{
     source_rotary_split_half, MuseGlimmerConfig, MuseGlimmerGpuSummary, RING_MARGIN,
 };
 use crate::muse_glimmer::ops::{rms_norm_none, rope_inv_freq, window_start};
 use crate::muse_glimmer::runner::MuseGlimmerRunner;
+use crate::muse_glimmer::state::SlotState;
 use crate::planner::{budget_bytes_from_mib, MIB};
 use crate::prompt_images::PromptImages;
 use crate::EngineError;
@@ -57,6 +60,10 @@ fn align_up_u64(n: u64, align: u64) -> u64 {
 /// Layers recorded per queue submission. Recording a whole token takes about
 /// 2 ms of CPU time; submitting in parts lets the GPU run meanwhile.
 const MUSE_SUBMIT_LAYERS: usize = 4;
+
+/// Prompt tokens queued on the GPU at a time. Two already keep it busy; an
+/// unbounded queue makes the driver give up on long prompts.
+const MUSE_QUEUED_TOKENS: usize = 3;
 
 /// Maximum accepted device `min_uniform_buffer_offset_alignment`. The uniform
 /// arena reserves 2 MiB for 2048 slots; alignments above 1024 bytes would
@@ -230,7 +237,7 @@ pub(crate) fn muse_glimmer_gpu_kv_rows(
     }
 }
 
-/// Exact f32 K+V KV bytes for one layer of one slot at `capacity`.
+/// Exact half-float K+V KV bytes for one layer of one slot at `capacity`.
 pub(crate) fn muse_glimmer_gpu_kv_layer_bytes(
     cfg: &MuseGlimmerConfig,
     layer: usize,
@@ -239,10 +246,10 @@ pub(crate) fn muse_glimmer_gpu_kv_layer_bytes(
     let rows = muse_glimmer_gpu_kv_rows(cfg, layer, capacity) as u64;
     rows.saturating_mul(cfg.kv_dim() as u64)
         .saturating_mul(2)
-        .saturating_mul(4)
+        .saturating_mul(2)
 }
 
-/// Exact f32 K+V KV bytes for layers `start..end` of one slot at `capacity`.
+/// Exact half-float K+V KV bytes for layers `start..end` of one slot at `capacity`.
 pub(crate) fn muse_glimmer_gpu_kv_bytes(
     cfg: &MuseGlimmerConfig,
     capacity: usize,
@@ -378,7 +385,6 @@ struct GpuLayer {
     ffn_norm: u32,
     post_ffw: u32,
     sliding: bool,
-    ring_len: usize,
 }
 
 impl GpuLayer {
@@ -410,6 +416,7 @@ struct LayerAux {
     post_ffw: u32,
 }
 
+#[derive(Clone, Copy)]
 struct ActLayout {
     x: u32,
     h: u32,
@@ -537,12 +544,13 @@ fn act_layout(
     let proj = take(hidden, 4)?;
     let ffn_gate = take(n_ff, 4)?;
     let ffn_up = take(n_ff, 1)?;
-    let scores = take(scores_len, 4)?;
     let logits = if full_gpu {
         Some(take(cfg.n_vocab, 4)?)
     } else {
         None
     };
+    // Last, because its size depends on the context capacity.
+    let scores = take(scores_len, 4)?;
     let total_floats = align_up_u64(off, 4);
     let bytes = total_floats
         .checked_mul(4)
@@ -1533,7 +1541,6 @@ impl MuseGlimmerGpuShared {
                     hidden,
                 )?;
                 let sliding = cfg.sliding[layer];
-                let ring_len = muse_glimmer_gpu_kv_rows(&cfg, layer, capacity);
                 let layer = GpuLayer {
                     attn_in,
                     attn_output,
@@ -1546,7 +1553,6 @@ impl MuseGlimmerGpuShared {
                     ffn_norm: la.ffn_norm,
                     post_ffw: la.post_ffw,
                     sliding,
-                    ring_len,
                 };
                 for m in layer.matrices() {
                     weight_bytes = weight_bytes.saturating_add(m.buffer_len);
@@ -1609,20 +1615,15 @@ impl MuseGlimmerGpuShared {
         let cpu_layers = self.cfg.n_layer - self.gpu_layers;
         let kv_gpu = self.kv_bytes_gpu_per_slot;
         let kv_gpu_total = kv_gpu.saturating_mul(self.slots);
-        let kv_cpu = usize::try_from(muse_glimmer_gpu_kv_bytes(
-            &self.cfg,
-            self.capacity,
-            self.gpu_layers,
-            self.cfg.n_layer,
-        ))
-        .unwrap_or(usize::MAX);
+        let kv_cpu =
+            SlotState::byte_size_range(&self.cfg, self.capacity, self.gpu_layers, self.cfg.n_layer);
         let kv_total = kv_gpu.saturating_add(kv_cpu);
         let mut gpu_ops = vec![
             "dense_gemv_iq4_xs_q5_k_q6_k_f32".to_string(),
             "rmsnorm_centered_and_weightless".to_string(),
             "per_head_qk_norm".to_string(),
             "interleaved_rope_sliding_layers_only".to_string(),
-            "gqa_attention_f32_full_and_sliding_ring".to_string(),
+            "gqa_attention_f16_full_and_sliding_ring".to_string(),
             "sigmoid_attention_gate".to_string(),
             "swiglu_mlp".to_string(),
             "post_norm_residuals".to_string(),
@@ -1676,7 +1677,7 @@ impl MuseGlimmerGpuShared {
     fn label(&self) -> String {
         let kind = if self.full_gpu { "gpu" } else { "hybrid" };
         format!(
-            "{kind} (muse-glimmer, {}, {}/{} layers, kv f32, weights {:.2} GiB in VRAM, KV {:.1} MiB/slot, vram budget {} MiB)",
+            "{kind} (muse-glimmer, {}, {}/{} layers, kv f16, weights {:.2} GiB in VRAM, KV {:.1} MiB/slot, vram budget {} MiB)",
             self.adapter_label,
             self.gpu_layers,
             self.cfg.n_layer,
@@ -1684,6 +1685,47 @@ impl MuseGlimmerGpuShared {
             self.kv_bytes_gpu_per_slot as f64 / MIB as f64,
             self.budget_mib
         )
+    }
+
+    fn bind_groups(
+        &self,
+        uniform: &wgpu::Buffer,
+        act: &wgpu::Buffer,
+        kv_layers: &[wgpu::Buffer],
+    ) -> BindGroups {
+        let bg = |label: &str, weight: &wgpu::Buffer, kv: &wgpu::Buffer| {
+            make_bind_group(
+                &self.device,
+                &self.layout,
+                label,
+                uniform,
+                act,
+                &self.aux,
+                weight,
+                kv,
+            )
+        };
+        BindGroups {
+            plain: bg("muse-plain-bg", &self.dummy_weight, &self.dummy_kv),
+            gemv: self
+                .layers
+                .iter()
+                .map(|layer| {
+                    layer
+                        .matrices()
+                        .map(|m| bg("muse-gemv-bg", &m.buffer, &self.dummy_kv))
+                        .collect()
+                })
+                .collect(),
+            kv: kv_layers
+                .iter()
+                .map(|kv| bg("muse-kv-bg", &self.dummy_weight, kv))
+                .collect(),
+            head: self
+                .head
+                .as_ref()
+                .map(|h| bg("muse-head-bg", &h.buffer, &self.dummy_kv)),
+        }
     }
 
     fn create_runner(self: &Arc<Self>) -> Result<MuseGlimmerGpuRunner, EngineError> {
@@ -1737,45 +1779,15 @@ impl MuseGlimmerGpuShared {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let bg = |label: &str, weight: &wgpu::Buffer, kv: &wgpu::Buffer| {
-                make_bind_group(
-                    &self.device,
-                    &self.layout,
-                    label,
-                    &uniform,
-                    &act,
-                    &self.aux,
-                    weight,
-                    kv,
-                )
-            };
-            let rms_bg = bg("muse-rms-bg", &self.dummy_weight, &self.dummy_kv);
-            let qk_bg = bg("muse-qk-bg", &self.dummy_weight, &self.dummy_kv);
-            let rope_bg = bg("muse-rope-bg", &self.dummy_weight, &self.dummy_kv);
-            let elem_bg = bg("muse-elem-bg", &self.dummy_weight, &self.dummy_kv);
-            let mut layer_gemv = Vec::with_capacity(self.layers.len());
-            let mut layer_kv = Vec::with_capacity(self.layers.len());
-            for lw in &self.layers {
-                layer_gemv.push(
-                    lw.matrices()
-                        .map(|m| bg("muse-gemv-bg", &m.buffer, &self.dummy_kv))
-                        .collect::<Vec<_>>(),
-                );
-                let kv = &kv_layers[layer_kv.len()];
-                let store = bg("muse-kv-store-bg", &self.dummy_weight, kv);
-                let attn = bg("muse-attn-bg", &self.dummy_weight, kv);
-                layer_kv.push((store, attn));
-            }
-            let head_bg = self
-                .head
-                .as_ref()
-                .map(|h| bg("muse-head-bg", &h.buffer, &self.dummy_kv));
+            let groups = self.bind_groups(&uniform, &act, &kv_layers);
             Ok(MuseGlimmerGpuRunner {
                 shared: Arc::clone(self),
                 capacity: self.capacity,
                 pos: 0,
                 high_water: 0,
-                _kv_layers: kv_layers,
+                kv_layers,
+                act_layout: self.act_layout,
+                queued: VecDeque::new(),
                 act,
                 uniform,
                 uniform_stride: self.uniform_stride,
@@ -1784,13 +1796,7 @@ impl MuseGlimmerGpuShared {
                 readback,
                 logits: vec![0.0f32; self.cfg.n_vocab],
                 images: PromptImages::default(),
-                rms_bg,
-                qk_bg,
-                rope_bg,
-                elem_bg,
-                layer_gemv,
-                layer_kv,
-                head_bg,
+                groups,
             })
         })();
         let scope_result = scopes.finish();
@@ -2052,13 +2058,26 @@ fn map_readback_f32(
     Ok(out)
 }
 
+/// Bind groups of one runner, which differ in the weights and the KV layer.
+struct BindGroups {
+    plain: wgpu::BindGroup,
+    /// Matrices of each layer in [`GpuLayer::matrices`] order.
+    gemv: Vec<Vec<wgpu::BindGroup>>,
+    kv: Vec<wgpu::BindGroup>,
+    head: Option<wgpu::BindGroup>,
+}
+
 /// Full-GPU Muse-Glimmer runner (all layers + output head on the GPU).
 pub struct MuseGlimmerGpuRunner {
     shared: Arc<MuseGlimmerGpuShared>,
     capacity: usize,
     pos: usize,
     high_water: usize,
-    _kv_layers: Vec<wgpu::Buffer>,
+    /// Rows of a key and a value per position of each GPU layer.
+    kv_layers: Vec<wgpu::Buffer>,
+    act_layout: ActLayout,
+    /// Tokens the GPU has not finished yet.
+    queued: VecDeque<wgpu::SubmissionIndex>,
     act: wgpu::Buffer,
     uniform: wgpu::Buffer,
     uniform_stride: u64,
@@ -2066,13 +2085,7 @@ pub struct MuseGlimmerGpuRunner {
     uniform_data: Vec<u8>,
     readback: wgpu::Buffer,
     logits: Vec<f32>,
-    rms_bg: wgpu::BindGroup,
-    qk_bg: wgpu::BindGroup,
-    rope_bg: wgpu::BindGroup,
-    elem_bg: wgpu::BindGroup,
-    layer_gemv: Vec<Vec<wgpu::BindGroup>>,
-    layer_kv: Vec<(wgpu::BindGroup, wgpu::BindGroup)>,
-    head_bg: Option<wgpu::BindGroup>,
+    groups: BindGroups,
     /// Image rows of the current prompt.
     images: PromptImages,
 }
@@ -2117,11 +2130,12 @@ impl MuseGlimmerGpuRunner {
         if pos == current || pos == 0 {
             return Ok(());
         }
-        for lw in &self.shared.layers {
+        for (layer, lw) in self.shared.layers.iter().enumerate() {
             if !lw.sliding {
                 continue;
             }
-            let avail_start = self.high_water.saturating_sub(lw.ring_len);
+            let ring_len = muse_glimmer_gpu_kv_rows(&self.shared.cfg, layer, self.capacity);
+            let avail_start = self.high_water.saturating_sub(ring_len);
             let need_start = pos.saturating_sub(self.shared.cfg.sliding_window.saturating_sub(1));
             if avail_start > need_start {
                 return Err(EngineError::UnsupportedFeature(
@@ -2154,16 +2168,76 @@ impl MuseGlimmerGpuRunner {
         self.capacity
     }
 
+    /// Make room for `capacity` positions, keeping the current sequence. More
+    /// positions than reserved at load time live in host memory.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity == self.capacity || capacity < self.pos {
+            return Ok(());
+        }
+        let shared = Arc::clone(&self.shared);
+        let cfg = &shared.cfg;
+        let old = self.capacity;
+        let act_layout = act_layout(cfg, capacity, shared.full_gpu)?;
+        let placement = if capacity <= shared.capacity {
+            Placement::Vram
+        } else {
+            Placement::Host
+        };
+        let resize = Resize::begin(&shared.device, &shared.queue);
+        let act = resize.allocate("muse-act", act_layout.bytes, Placement::Vram)?;
+        // While shrinking, some layers may already be small.
+        self.capacity = old.min(capacity);
+        let row_bytes = (cfg.kv_dim() * 4) as u64;
+        let mut result = Ok(());
+        for (layer, kv) in self.kv_layers.iter_mut().enumerate() {
+            let rows = muse_glimmer_gpu_kv_rows(cfg, layer, capacity);
+            if rows == muse_glimmer_gpu_kv_rows(cfg, layer, old) {
+                continue;
+            }
+            // A ring of another length has not wrapped around yet.
+            let placement = if cfg.sliding[layer] {
+                Placement::Vram
+            } else {
+                placement
+            };
+            let bytes = rows as u64 * row_bytes;
+            let keep = self.pos as u64 * row_bytes;
+            result = resize.replace(kv, "muse-kv-layer", bytes, keep, placement);
+            if result.is_err() {
+                break;
+            }
+            // The bind groups keep the replaced buffer alive.
+            self.groups.kv[layer] = make_bind_group(
+                &shared.device,
+                &shared.layout,
+                "muse-kv-bg",
+                &self.uniform,
+                &self.act,
+                &shared.aux,
+                &shared.dummy_weight,
+                kv,
+            );
+            resize.release_replaced();
+        }
+        if result.is_ok() {
+            self.capacity = capacity;
+            self.act = act;
+            self.act_layout = act_layout;
+            self.groups = shared.bind_groups(&self.uniform, &self.act, &self.kv_layers);
+        }
+        result
+    }
+
     pub fn config(&self) -> &MuseGlimmerConfig {
         &self.shared.cfg
     }
 
     pub fn kv_type(&self) -> KvCacheType {
-        KvCacheType::F32
+        KvCacheType::F16
     }
 
     pub fn kv_type_label(&self) -> &'static str {
-        "f32"
+        "f16"
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -2331,13 +2405,14 @@ impl MuseGlimmerGpuRunner {
         let inv_off = shared.aux_layout.inv_freq;
         let half = cfg.rope_dim / 2;
         let scale = 1.0 / (hd as f32).sqrt();
-        let act = &shared.act_layout;
+        let act = self.act_layout;
+        let groups = &self.groups;
         let full = shared.full_gpu;
         let need_hidden_readback = !full;
         // Capture validation/OOM errors from encoding, uniform upload and queue
         // submission as clean EngineErrors (state only advances after success).
         let scopes = DeviceErrorScopes::new(&shared.device);
-        let mut submitted = false;
+        let mut submitted = None;
         let mut encode_result = Ok(());
         let mut uniforms_sent = 0usize;
         shared
@@ -2360,12 +2435,13 @@ impl MuseGlimmerGpuRunner {
                     });
                     for layer in first..end {
                         let lw = &shared.layers[layer];
-                        let (kv_store_bg, attn_bg) = &self.layer_kv[layer];
+                        let kv_bg = &groups.kv[layer];
+                        let ring_len = muse_glimmer_gpu_kv_rows(cfg, layer, self.capacity);
                         encode_rmsnorm(
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.rms_bg,
+                            &groups.plain,
                             hidden,
                             act.x,
                             act.h,
@@ -2374,7 +2450,7 @@ impl MuseGlimmerGpuRunner {
                             cfg.rms_eps,
                         )?;
                         let attn_regions = [act.v, act.q, act.k, act.gate];
-                        let mut gems = self.layer_gemv[layer].iter();
+                        let mut gems = groups.gemv[layer].iter();
                         let mut next_bg = || {
                             gems.next()
                                 .ok_or_else(|| gpu_err("missing layer matrix bind group"))
@@ -2394,7 +2470,7 @@ impl MuseGlimmerGpuRunner {
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.qk_bg,
+                            &groups.plain,
                             n_head,
                             hd,
                             act.q,
@@ -2406,7 +2482,7 @@ impl MuseGlimmerGpuRunner {
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.qk_bg,
+                            &groups.plain,
                             n_head_kv,
                             hd,
                             act.k,
@@ -2419,7 +2495,7 @@ impl MuseGlimmerGpuRunner {
                                 &mut pass,
                                 &shared,
                                 &mut writer,
-                                &self.rope_bg,
+                                &groups.plain,
                                 pos,
                                 n_head,
                                 hd,
@@ -2431,7 +2507,7 @@ impl MuseGlimmerGpuRunner {
                                 &mut pass,
                                 &shared,
                                 &mut writer,
-                                &self.rope_bg,
+                                &groups.plain,
                                 pos,
                                 n_head_kv,
                                 hd,
@@ -2440,17 +2516,19 @@ impl MuseGlimmerGpuRunner {
                                 inv_off,
                             )?;
                         }
-                        let slot = if lw.sliding { pos % lw.ring_len } else { pos };
+                        let slot = if lw.sliding { pos % ring_len } else { pos };
+                        // A row holds the key and the value of a position.
+                        let row = 2 * kv_dim;
                         encode_kv_store(
                             &mut pass,
                             &shared,
                             &mut writer,
-                            kv_store_bg,
+                            kv_bg,
                             kv_dim,
                             act.k,
                             act.v,
-                            (slot * kv_dim) as u32,
-                            (lw.ring_len * kv_dim + slot * kv_dim) as u32,
+                            (slot * row) as u32,
+                            (slot * row + kv_dim) as u32,
                         )?;
                         let start = if lw.sliding {
                             window_start(pos, cfg.sliding_window)
@@ -2469,11 +2547,11 @@ impl MuseGlimmerGpuRunner {
                             scores_off: act.scores,
                             score_stride: act.score_stride as u32,
                             k_cache_off: 0,
-                            v_cache_off: (lw.ring_len * kv_dim) as u32,
-                            row_stride: kv_dim as u32,
+                            v_cache_off: kv_dim as u32,
+                            row_stride: row as u32,
                             scale,
                             is_ring: u32::from(lw.sliding),
-                            span: lw.ring_len as u32,
+                            span: ring_len as u32,
                             _p0: 0,
                             _p1: 0,
                             _p2: 0,
@@ -2481,13 +2559,13 @@ impl MuseGlimmerGpuRunner {
                         };
                         let off = writer.push(&attn_params)?;
                         pass.set_pipeline(&shared.pipelines.attn);
-                        pass.set_bind_group(0, attn_bg, &[off]);
+                        pass.set_bind_group(0, kv_bg, &[off]);
                         pass.dispatch_workgroups(n_head as u32, 1, 1);
                         encode_elem(
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.elem_bg,
+                            &groups.plain,
                             q_dim,
                             act.attn_out,
                             act.gate,
@@ -2509,7 +2587,7 @@ impl MuseGlimmerGpuRunner {
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.rms_bg,
+                            &groups.plain,
                             hidden,
                             act.proj,
                             act.h,
@@ -2521,7 +2599,7 @@ impl MuseGlimmerGpuRunner {
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.elem_bg,
+                            &groups.plain,
                             hidden,
                             act.x,
                             act.h,
@@ -2534,7 +2612,7 @@ impl MuseGlimmerGpuRunner {
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.rms_bg,
+                            &groups.plain,
                             hidden,
                             act.x,
                             act.h,
@@ -2557,7 +2635,7 @@ impl MuseGlimmerGpuRunner {
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.elem_bg,
+                            &groups.plain,
                             n_ff,
                             act.ffn_gate,
                             act.ffn_up,
@@ -2579,7 +2657,7 @@ impl MuseGlimmerGpuRunner {
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.rms_bg,
+                            &groups.plain,
                             hidden,
                             act.proj,
                             act.h,
@@ -2591,7 +2669,7 @@ impl MuseGlimmerGpuRunner {
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.elem_bg,
+                            &groups.plain,
                             hidden,
                             act.x,
                             act.h,
@@ -2610,7 +2688,7 @@ impl MuseGlimmerGpuRunner {
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.rms_bg,
+                            &groups.plain,
                             hidden,
                             act.x,
                             act.h,
@@ -2622,8 +2700,8 @@ impl MuseGlimmerGpuRunner {
                             .head
                             .as_ref()
                             .ok_or_else(|| gpu_err("missing output head matrix"))?;
-                        let head_bg = self
-                            .head_bg
+                        let head_bg = groups
+                            .head
                             .as_ref()
                             .ok_or_else(|| gpu_err("missing output head bind group"))?;
                         let logits_off = act
@@ -2642,7 +2720,7 @@ impl MuseGlimmerGpuRunner {
                             &mut pass,
                             &shared,
                             &mut writer,
-                            &self.elem_bg,
+                            &groups.plain,
                             cfg.n_vocab,
                             logits_off,
                             logits_off,
@@ -2685,8 +2763,7 @@ impl MuseGlimmerGpuRunner {
                         &writer.data[uniforms_sent..],
                     );
                     uniforms_sent = writer.data.len();
-                    shared.queue.submit(Some(commands));
-                    submitted = true;
+                    submitted = Some(shared.queue.submit(Some(commands)));
                 }
                 Err(error) => {
                     encode_result = Err(error);
@@ -2695,7 +2772,7 @@ impl MuseGlimmerGpuRunner {
             }
         }
         let scope_result = scopes.finish();
-        if submitted {
+        if submitted.is_some() {
             // Some layers may already have overwritten their ring slot for
             // `pos`, so a failed token still limits later rewinds.
             self.high_water = self.high_water.max(pos + 1);
@@ -2727,6 +2804,13 @@ impl MuseGlimmerGpuRunner {
         } else if need_hidden_readback {
             Some(map_readback_f32(&shared.device, &self.readback, hidden)?)
         } else {
+            self.queued.extend(submitted);
+            if self.queued.len() > MUSE_QUEUED_TOKENS {
+                if let Some(oldest) = self.queued.pop_front() {
+                    let wait = wgpu::Maintain::WaitForSubmissionIndex(oldest);
+                    let _ = shared.device.poll(wait);
+                }
+            }
             None
         };
         self.pos = pos + 1;
@@ -2815,6 +2899,18 @@ impl MuseGlimmerHybridRunner {
         self.capacity
     }
 
+    /// Make room for `capacity` positions, keeping the current sequence.
+    pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
+        if capacity == self.capacity || capacity < self.position() {
+            return Ok(());
+        }
+        self.capacity = self.capacity.min(capacity);
+        self.cpu.resize(capacity)?;
+        self.gpu.resize(capacity)?;
+        self.capacity = capacity;
+        Ok(())
+    }
+
     pub fn config(&self) -> &MuseGlimmerConfig {
         self.gpu.config()
     }
@@ -2824,7 +2920,7 @@ impl MuseGlimmerHybridRunner {
     }
 
     pub fn kv_type_label(&self) -> &'static str {
-        "f32"
+        "f16 on the GPU, f32 on the CPU"
     }
 
     pub fn kv_bytes(&self) -> usize {
