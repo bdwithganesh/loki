@@ -10,9 +10,8 @@ kernels in `Glm5NextCpuTailRunner`.
 
 This is an explicit **hybrid** runner, not a full-GPU-resident claim: all dense
 projections, attention/recurrent/MoE compute and GPU state live on the GPU, the
-147.5 GB routed-expert pool stays in the host mmap/OS page cache with an
-optional host-RAM LRU tier and an optional bounded VRAM LRU cache, and the CPU
-host orchestrates expert-cache staging, the compact router-index readback,
+routed experts are kept in a host-RAM tier and evaluated there by the CPU, the most
+used ones in a bounded VRAM cache, and the CPU host orchestrates loading, the compact router-index readback,
 sampling and readbacks. Block 45 (MTP) is validated but skipped. MTP drafting,
 paged KV, snapshots, int8 KV, speculative decoding, packed GPU weight formats,
 GPU+disk expert packs and multimodal input remain deferred and are rejected
@@ -55,7 +54,7 @@ CPU layers`).
 | VRAM - scratch per slot | activation arena (`stack`, KDA/MLA/indexer buffers, logits) | ≈ 1.6 MiB at the reference geometry |
 | VRAM - active experts per slot | rank-8 staging buffer (`top_k * slot_bytes`) | ~83 MiB (uniform slot sized to the largest MoE layer) |
 | VRAM - routed-expert cache | sharded LRU of complete gate+up+down expert slots (256 MiB target chunks, exact-size final chunk) | default 12,288 MiB budget → **195 slots / 2.87 GiB** on the RTX 4080; configurable with `--moe-expert-cache-mib` (`0` streams every expert) |
-| Host RAM cache | packed expert slots in a fallible byte-budgeted LRU (`mimo2::host_cache::HostSlotCache`), copy hit / pack miss, optional threaded read-ahead from the previous token's routes | default `min(32 GiB, physical RAM / 8)` = 12 GiB on a 96 GiB machine (~778 slots at this checkpoint's ~15.8 MiB slot size); the release test explicitly passes `--host-expert-cache-mib 2048` = 135 slots / 1.99 GiB. `--host-expert-cache-mib`/`--moe-host-cache-mib` override, `0` disables |
+| Host RAM tier | routed experts in checkpoint row layout, evaluated by the CPU (`host_experts.rs`) | default: available RAM minus one sixth of the installed RAM (at least 8 GiB); 6,804 experts / 70.49 GiB on the idle 96 GB machine. `--host-expert-cache-mib`/`--moe-host-cache-mib` override, `0` streams every expert to the GPU |
 | Host mmap / NVMe | full routed-expert pool (147.5 GB checkpoint; ~3.6–4 GB touched per token) | OS page cache / Gen5 NVMe streaming on cache misses |
 | Uniform arena | dynamic-offset uniform parameters (32 MiB, 256-byte-aligned slots, 2048 dispatch slots per batch) | 32 MiB |
 
@@ -74,7 +73,13 @@ slot, or on a dense-only GPU prefix, are rejected. Slot snapshot save/restore
 returns `UnsupportedFeature("glm5-next slot snapshots are not implemented on
 the GPU/hybrid backend")` and leaves no file behind.
 
-**Honest roofline.** Per token the GPU reads ~9.5 GB of dense weights from VRAM
+**Current roofline.** With the RAM tier the experts no longer cross PCIe: about 8.2 GB
+of dense weights from VRAM (~11 ms) plus ~3.7 GB of experts from RAM at ~52 GB/s
+(~70 ms) bound decode to about 12 tok/s; 4.5–8.3 tok/s are measured. See
+[`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md).
+
+**Roofline of the streaming path** (`--host-expert-cache-mib 0`, and every version
+before the tier). Per token the GPU reads ~9.5 GB of dense weights from VRAM
 (≈13 ms at 700 GB/s theoretical, more with raw-quant decoding/instruction
 overhead) plus ~3.6–4 GB of routed-expert weights. The VRAM expert cache holds
 only ~1–2% of the 12,096 routed experts at the default budget, so most expert
@@ -246,6 +251,11 @@ VRAM and 96 GB RAM.
 
 ## Measured performance (RTX 4080 16 GB Vulkan, Ryzen 9 7950X, 96 GiB RAM)
 
+**Current (2026-12-23): 4.5–8.3 tok/s decode** with default settings, against 0.81
+tok/s for commit `e4030b1` on the same prompt; see
+[`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md). The rest of this section records
+older versions, in which the GPU path was slower than the CPU path.
+
 Release test, one slot, context capacity 64, default 12,288 MiB VRAM budget,
 `--host-expert-cache-mib 2048` in the test (135 host-cache slots), sequential
 prefill (no batched prefill), greedy. The local 147.5 GB split checkpoint was
@@ -282,11 +292,8 @@ controlled benchmark.
 
 - **Sequential prefill**: prompt tokens are processed one at a time (no chunked
   dense GEMM / grouped expert batching); prefill throughput is decode-like.
-- **Expert streaming**: the host pack reads three mmap slices per expert and
-  uploads through `queue.write_buffer`; there is no overlapped I/O ring or
-  GPU-resident full expert pool. The host RAM LRU defaults to
-  `min(32 GiB, RAM/8)`; a larger explicit budget raises hit rate. The VRAM LRU
-  holds only ~195 slots at the default 12 GiB budget on 16 GB cards.
+- **Expert loading**: experts that are neither in RAM nor in VRAM are read from the
+  drive while the layer waits; routes are not predicted ahead of time.
 - **Router readback**: one 8-word router-index readback (plus a separate
   readback submit) per MoE layer per token; weights never leave the GPU.
 - **Dense decode throughput**: `glm5_gemv.wgsl` is a straightforward raw-block

@@ -70,10 +70,10 @@ minimal Win32 kernel32 bindings.
 |---|---|---|---|
 | `qwen4exp` | Qwen4-35B-A3B | CPU + wgpu hybrid GPU | GGUF and canonical legacy v3 `.ninfer`; 35B total / ~3.3B active; 40 layers, PLE n-gram table, 256-expert top-8 + shared MoE; GPU path runs up to 8-token batched prefill and a VRAM expert LRU |
 | `mimo2` | MiMo-V2.6-Flash | CPU + wgpu GPU/hybrid | Single GGUF (151.6 GB Q3_K_M); 48 text layers + 3 validated NextN blocks (execution deferred); full/SWA attention with sinks; 256-expert top-8; 16-token batched GPU prefill + host-RAM expert cache |
-| `muse-glimmer` | Muse-Glimmer 1.5 30B | CPU + wgpu GPU/hybrid | Dense 52-layer IQ4_XS/Q5_K/Q6_K/F32 GGUF; 39 sliding + 13 full NoPE layers; untied head + logit softcap; prefix-hybrid GPU/CPU split (50/52 layers on 16 GB) |
+| `muse-glimmer` | Muse-Glimmer 1.5 30B | CPU + wgpu GPU/hybrid | Dense 52-layer IQ4_XS/Q5_K/Q6_K/F32 GGUF; 39 sliding + 13 full NoPE layers; untied head + logit softcap; all 52 layers on a 16 GB GPU, prefix-hybrid split for smaller budgets |
 | `deepseek_v41` | DeepSeek-V4.1-Flash-1214 | CPU + wgpu hybrid GPU | Legacy v3 `.ninfer` pair: main text model (137.9 GiB) + Engram table companion (103.3 GiB); sparse compressed attention + indexer, mHC, 384-expert top-6, Engram lookups; full 40-layer GPU forward with host expert/Engram tiers |
-| `glm5-next` | GLM-5.3-Flash | CPU + wgpu GPU/hybrid | Split GGUF (4 shards, 147.5 GB Q3_K_XL); 45 text layers: 34 KDA + 11 MLA/DSA indexer, mHC Sinkhorn, 288-expert top-8 MoE; MTP block 45 validated/skipped; sparse-prefix GPU/hybrid with VRAM + host-RAM expert caches; real-weight PyTorch parity probes |
-| `minimaxm31_sakura` | MiniMax-M3.1-Flash | CPU (GPU/hybrid deferred) | Split GGUF (5 shards, 203.5 GB Q3_K_M); 60-layer MSA sparse indexed attention, 3 dense + 57 MoE layers (128 experts top-4 + shared), f16 K/V + f32 indexer state; NFC tokenizer, XML tool parser |
+| `glm5-next` | GLM-5.3-Flash | CPU + wgpu GPU/hybrid | Split GGUF (4 shards, 147.5 GB Q3_K_XL); 45 text layers: 34 KDA + 11 MLA/DSA indexer, mHC Sinkhorn, 288-expert top-8 MoE; MTP block 45 validated/skipped; GPU/hybrid with a VRAM expert cache and a CPU-evaluated RAM tier; real-weight PyTorch parity probes |
+| `minimaxm31_sakura` | MiniMax-M3.1-Flash | CPU + wgpu hybrid GPU | Split GGUF (5 shards, 203.5 GB Q3_K_M); 60-layer MSA sparse indexed attention, 3 dense + 57 MoE layers (128 experts top-4 + shared), f16 K/V + f32 indexer state; NFC tokenizer, XML tool parser |
 | `llama`, `mistral`, `qwen2`, `qwen3` | Dense transformer families | CPU + wgpu GPU/hybrid | GGUF; SafeTensors / PyTorch `.bin` / HF directories load directly via virtual GGUF; 34 quant types; paged KV; speculative decoding; offload tiers |
 | `qwen3moe`, `mixtral` | MoE families | CPU + wgpu GPU/hybrid | GGUF and SafeTensors/PyTorch/HF direct load; raw GPU expert cache (28 GGML types), pinned partial fast path, multi-row batch kernels, offload tiers |
 
@@ -191,9 +191,11 @@ measured runs are in each model's document under [`docs/`](docs/).
   pinned fast prefix of `moe_batch_mixed` contribute 0; mixed-call legacy suffix layers count
   normally, and the CPU-hybrid GPU-suffix runner is unchanged; fast-path grouping remains
   deferred as 2C-2b).
-- **Speculative decoding** (opt-in, greedy): prompt-lookup n-grams plus an optional draft GGUF
-  model (tokenizer-compatible), adaptive cost gate, batched verification on CPU/GPU/hybrid.
-  Disabled automatically for constrained/logprobs/bias requests.
+- **Speculative decoding:** Qwen4-35B-A3B on the GPU predicts the token after next with the model's
+  own draft block, by default and for every kind of request, with unchanged output. For greedy
+  requests to other models (opt-in): prompt-lookup n-grams plus an optional draft GGUF
+  model (tokenizer-compatible), adaptive cost gate, batched verification on CPU/GPU/hybrid,
+  disabled automatically for constrained/logprobs/bias requests.
 - **Qwen4-35B-A3B (`qwen4exp`) CPU and wgpu hybrid GPU backends:** validation of the required geometry/schedule/
   tokenizer metadata and the 912-tensor inventory (including full byte-range bounds; optional
   auxiliary/split keys are ignored and unknown `qwen4exp.*` keys rejected);
@@ -207,20 +209,20 @@ measured runs are in each model's document under [`docs/`](docs/).
   on machines with an adapter) executes embedding, hyper-connections, GDN recurrence, QSA
   attention/indexer (including GPU top-k indexer block selection and attended-position
   construction), PLE projections, shared expert and rank-batched raw Q4_K/Q5_K/Q6_K/Q8_0
-  routed experts on the GPU through VRAM-resident dense weights, f32 state and an
-  LRU routed-expert VRAM cache (`--moe-expert-cache-mib` / `--vram-budget-mib`).
+  routed experts on the GPU through VRAM-resident dense weights, f32 state and a
+  GPU-managed routed-expert VRAM cache (`--moe-expert-cache-mib` / `--vram-budget-mib`).
   Router softmax/top-k/renormalization also runs on the GPU with only a compact top-k index
   readback per layer; batched prompt prefill processes up to 8-token chunks with batched dense
   GEMMs, hyper-connection/GDN/QSA/attention/combine dispatches and batched routed-expert ranks
   (dense indexer budget only; sparse positions fall back sequentially). The 14.08 GB PLE n-gram
-  table stays in host RAM/mmap and is gathered on the CPU together with the expert-cache staging
-  decisions. Measured on the RTX 4080 (same-session before/after, release):
+  table stays in host RAM/mmap and is gathered on the CPU. Current decode
+  is **159–226 tok/s** depending on the text ([`docs/DECODE_PERFORMANCE.md`](docs/DECODE_PERFORMANCE.md)). Earlier versions on the RTX 4080:
   warm France decode **~37 tok/s** (26.6-27.0 ms; baseline 33-35 tok/s) vs ~9.4 CPU, warm France
   prefill **~58 tok/s** (597-600 ms; baseline 874-890 ms, ~32% faster), Eiffel prefill ~23-25 tok/s
   (~22% faster), 15-token Eiffel decode ~20.6 tok/s uncontended (one contended 14.3 tok/s; overlapping/unchanged, miss/upload-bound), with identical
   greedy tokens (run range; shared-GPU caveat); full coverage, layout, caveats and limits are in
   [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md). `--device cpu` keeps this CPU backend
-  unchanged. MTP drafting, partial per-layer offload (`N < 40`), paged KV, snapshots, int8
+  unchanged. Partial per-layer offload (`N < 40`), paged KV, snapshots, int8
   KV and vision remain deferred and rejected with clear errors; see
   [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) and
   [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md).
@@ -237,9 +239,9 @@ measured runs are in each model's document under [`docs/`](docs/).
   match), centered/weightless RMSNorm, per-head QK norm, interleaved RoPE on sliding layers
   only, f32 full/sliding-ring GQA attention, sigmoid gate, SwiGLU, post-norm residuals and
   final norm + untied Q6_K head + softcap in WGSL, with an automatic VRAM planner (default
-  14,336 MiB for 16 GB cards, 10% headroom, weights/KV for all slots/scratch plus per-buffer
+  15,360 MiB for 16 GB cards, 10% headroom, weights/KV for all slots/scratch plus per-buffer
   adapter-limit checks for embedding, per-layer/fused matrices and the full-GPU head; real
-  IQ4_XS artifact selects 50/52 GPU layers ~12.65 GiB weights) and a **prefix-hybrid** CPU tail
+  IQ4_XS artifact selects 52/52 GPU layers, 13.49 GiB weights) and a **prefix-hybrid** CPU tail
   that finishes remaining layers + final norm/head with the unchanged CPU kernels. Loads use
   bounded 256 MiB upload flushes (no multi-GiB write staging); shared, per-slot and forward GPU
   work runs in validation/OOM error scopes returning clean `EngineError`s, `ModelInfo.offload`
@@ -248,8 +250,8 @@ measured runs are in each model's document under [`docs/`](docs/).
   parity tests assert `< 1e-4` (measured ~5.9e-7 F32 / ~2.2e-6 quantized, including odd-row and
   multi-block embed/head fixtures), plus hybrid split/ring-rewind/multi-slot/budget/planner
   tests, serve `/props` `muse_glimmer.gpu` layout and an env-gated real-checkpoint GPU/CPU
-  greedy + speed test. Measured on the RTX 4080 release runs (single runs, shared machine,
-  ctx 512):
+  greedy + speed test. Current decode is **34.8 tok/s** ([`docs/DECODE_PERFORMANCE.md`](docs/DECODE_PERFORMANCE.md)).
+  Earlier RTX 4080 release runs (single runs, shared machine, ctx 512):
   hybrid 50/52 layers load 8.8-18.1 s (latest 12.85 s); raw France greedy first run prompt
   1.14-3.78 s (2.7-13.1 tok/s) / decode 0.568-0.595 s (11.8-12.3 tok/s decode; warm cached
   rerun 7.8-12.7 tok/s) vs CPU ~1.5-3.7 tok/s decode (latest 2.85); 166-token chat prompt
@@ -264,7 +266,7 @@ measured runs are in each model's document under [`docs/`](docs/).
   ATEM output parser are deferred and rejected/deferred explicitly; see
   [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) and
   [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md).
-- **`minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend:** split Q3_K_M GGUF support (1188
+- **`minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend + GPU hybrid:** split Q3_K_M GGUF support (1188
   tensors across 5 shards; F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1), strict
   `minimax-m3.*` metadata and tensor-inventory validation, 60 layers of MSA sparse indexed
   attention (64 Q / 4 KV heads x 128, partial RoPE 64, per-layer 4-head indexer with 128-token
@@ -272,12 +274,13 @@ measured runs are in each model's document under [`docs/`](docs/).
   layers + 57 layers of
   128-expert top-4 sigmoid-routed MoE (selection bias, unbiased normalized weights scaled 2.0,
   one shared expert), untied Q6_K 200064-token head, f16 K/V + f32 indexer state
-  (153,600 B/token; 8192-token default = 1,258,291,200 B per slot), a shared raw routed-expert
-  LRU cache (`--moe-expert-cache-mib`, default 32 GiB, bit-exact), `minimax-m2` two-stage
+  (153,600 B/token; 8192-token default = 1,258,291,200 B per slot), a shared routed-expert
+  RAM tier (`--moe-expert-cache-mib`, automatic by default), dense weights on the GPU with
+  `--device auto|gpu`, `minimax-m2` two-stage
   pre-tokenizer with NFC normalization, MiniMax chat-template compatibility
   (tojson/Python string methods/OpenAI tool-call argument normalization),
   `<mm:think>`/`</mm:think>` thinking parser and MiniMax XML tool-call parsing (streaming).
-  DSpark drafting, vision `mmproj`, GPU/hybrid, paged KV, slot snapshots, int8 KV, speculative
+  DSpark drafting, vision `mmproj`, partial GPU layer offload, paged KV, slot snapshots, int8 KV, speculative
   decoding and contexts above 32768 tokens per slot are deferred and rejected with clear errors;
   see [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md).
 - **`mimo2` (hybrid sliding-window/full-attention MoE) CPU + GPU/hybrid backend:** strict validation of 22
@@ -295,9 +298,8 @@ measured runs are in each model's document under [`docs/`](docs/).
   `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format auto|raw`,
   `--moe-fast-path auto|off`) runs embeddings, fused QKV, partial RoPE, full/SWA GQA attention
   with sinks, dense SwiGLU FFN, router matvec + GPU top-8 selection, output head and routed raw
-  Q3_K/Q4_K/Q5_K experts in wgpu/WGSL, with a sharded VRAM LRU expert cache + explicit host-RAM
-  packed-expert LRU cache (default min(32 GiB, physical RAM / 8), threaded read-ahead; misses fall back to parallel host
-  mmap staging), batched chunked prompt prefill (16-token default chunks, batched projections/
+  Q3_K/Q4_K/Q5_K experts in wgpu/WGSL, with a sharded VRAM expert cache + a host-RAM
+  expert tier that the CPU evaluates (default: available RAM minus a reserve), batched chunked prompt prefill (16-token default chunks, batched projections/
   attention/dense FFN and grouped raw-expert waves), fused RoPE+KV store, and a prefix-hybrid
   mode where the first N layers run on the GPU and the CPU tail finishes the model;
   `ModelInfo.mimo2_gpu` reports the layout, host-cache and effective `prefill_chunk` honestly
@@ -321,14 +323,12 @@ measured runs are in each model's document under [`docs/`](docs/).
   compressors, indexer scoring, sparse attention with sinks, raw `IQ1_M`/`IQ2_XXS`/`IQ2_XS`
   routed expert kernels, shared expert, Engram projection/gate and output head; router/indexer
   candidate-topk selection run on the host from compact readbacks, the Engram table is gathered
-  on the host and expert weights are staged through a host-RAM LRU cache (RAM-aware default
-  min(57,344 MiB, physical RAM/2), 8,192 MiB fallback; explicit opt-in override above that
-  fraction; positioned container reads on misses); measured warm host-cache ~3.5-4.8 tok/s
-  reported decode / ~2.7-3.7 tok/s prefill vs ~0.63 tok/s CPU decode on the real pair (cold
-  ~0.55-0.80 / 1.68-1.75 tok/s reported). The CPU path is unchanged.
+  on the host and routed experts are evaluated by the CPU from a host-RAM tier or on the GPU from a
+  VRAM cache; measured decode 7.5–9.1 tok/s ([`docs/DECODE_PERFORMANCE.md`](docs/DECODE_PERFORMANCE.md))
+  vs ~0.63 tok/s on the CPU path, which is unchanged.
   The Engram companion requirement, DSpark execution, vision, speculative decoding, paged KV,
   snapshots, int8 KV, persistent caches, partial layer offload, batched dense prefill/expert
-  grouping, VRAM-resident expert LRU and `loki convert` remain deferred and rejected/recorded
+  grouping and `loki convert` remain deferred and rejected/recorded
   cleanly; see [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md) and
   [`docs/DEEPSEEK_V41_GPU.md`](docs/DEEPSEEK_V41_GPU.md).
 - **GLM-5.3-Flash (`glm5-next`) CPU + wgpu hybrid GPU backend:** loads split (or single-file) GGUF shard sets with
@@ -352,8 +352,8 @@ measured runs are in each model's document under [`docs/`](docs/).
   (max abs delta 8.6e-6; top-20 identical). The wgpu/WGSL GPU backend runs all dense
   projections, mHC/KDA/MLA/indexer/MoE compute and per-slot state on the GPU (raw
   `Q8_0`/`F32`/`Q3_K`/`Q4_K`/`Q6_K`/`IQ3_XXS`/`IQ4_XS` kernels; full GPU `--gpu-layers all` or
-  prefix-hybrid `--gpu-layers N` with the CPU tail), keeps the routed-expert pool in the host
-  mmap with bounded VRAM LRU + host-RAM LRU caches and threaded prefetch
+  prefix-hybrid `--gpu-layers N` with the CPU tail), keeps routed experts in a
+  host-RAM tier evaluated by the CPU and the most used ones in VRAM
   (`--vram-budget-mib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib` /
   `--moe-host-cache-mib`), reports layout in `ModelInfo.glm5_next.gpu`, and matches CPU greedy
   tokens top-3/logprob on the real checkpoint; it is bandwidth/expert-streaming-bound rather
@@ -419,7 +419,7 @@ normally and are never replaced. See [`docs/NATIVE_IO.md`](docs/NATIVE_IO.md) an
 | Dense **≤2B**, fully VRAM-resident | **300+ tok/s** | **Achieved on RTX 4080:** SmolLM2-135M **~690–850**, Qwen2.5-0.5B **~385–450**, Qwen3-0.6B **~325–370 tok/s** (64-token decode, `f16`; `q8_0` up to ~715) |
 | Dense **7–14B** | 300+ tok/s | Raw single-stream memory-bandwidth ceiling is below 300 tok/s on a 16 GB RTX 4080 at 4-bit; needs speculative/MTP drafting, lower-bit weights, or multi-token weight reuse |
 | Dense **30–70B** (e.g. `muse-glimmer` 30B) | 300+ tok/s | Not physically plausible on this card (~10–60 tok/s memory-bandwidth ceiling). `muse-glimmer` hybrid measured **~11.8–14.7 tok/s** decode across 50/52 GPU layers (15.2 GB weights/token) |
-| MoE **≤70B**, tiny active set (~1–3B) | 300+ tok/s stretch | `qwen4exp` hybrid measured **~37 tok/s** decode, **~58 tok/s** warm prefill; approaching ~300 tok/s needs a VRAM-resident active set, speculation, and further dispatch fusion |
+| MoE **≤70B**, tiny active set (~1–3B) | 300+ tok/s stretch | `qwen4exp` hybrid with next-token prediction: **159–226 tok/s** decode depending on the text, 128–136 without it. 3.2 GB of weights per token bound decode without speculation at ~225 tok/s on this card |
 | MoE **>70B** local | **150-200 tok/s** stretch | Aspirational: requires active-parameter reduction/adaptive compute + speculative batching + full-stack cache/prefetch tiers. Current: `deepseek_v41` GPU warm **~3.5-4.8 tok/s** decode; `mimo2` GPU ~1-1.8 tok/s warm loop; `glm5-next` CPU ~0.7-1.4 s/forward (GPU ~0.74-1.18 tok/s warm decode); `minimaxm31_sakura` CPU ~1.2 tok/s warm decode |
 | Trillion-scale / 1.5 TB+ MoE (100B+ active) | 150–200 tok/s | Not local on this workstation: total weights exceed free disk, and active bytes/token cap a single Gen5 NVMe stream below 0.3 tok/s — multi-drive/multi-GPU cluster or API is the practical route |
 
@@ -436,6 +436,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 
 | Workload | Result | Notes |
 |---|---:|---|
+| Current single-stream decode, default settings (2026-12-23) | SmolLM2 **661** · Qwen3-0.6B **330** · Qwen2.5-0.5B **364–411** · Qwen4-35B-A3B **159–226** (next-token prediction; 128–136 without) · Muse-Glimmer 30B **34.8** · DeepSeek-V4.1-Flash **7.5–9.1** · GLM-5.3-Flash **4.5–8.3** · MiMo-V2.6-Flash **7.2–8.1** · MiniMax-M3.1-Flash **5.0–5.8** tok/s | before/after comparison, method and bandwidth bounds in [`docs/DECODE_PERFORMANCE.md`](docs/DECODE_PERFORMANCE.md); the model rows below are older recorded runs |
 | SmolLM2-135M Q4_K_M, GPU `f16`, 64-token decode | **~690–850 tok/s** | paired median 692 (was ~216); `q8_0` ~715; details in [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) |
 | Qwen2.5-0.5B Q4_K_M, GPU `f16`, 64-token decode | **~385–450 tok/s** | paired median 385.5 (was ~189); `q8_0` ~478–514; 128-token ~420; details in [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) |
 | Qwen3-0.6B Q4_K_M, GPU `f16`, 64-token decode | **~325–352 tok/s** | paired median 325 (was ~146); `q8_0` ~437; 128-token ~342; details in [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) |
@@ -545,7 +546,7 @@ Also supported: SSE streaming (`"stream": true`), OpenAI `/v1/completions`, Anth
 ```text
 --device auto|cpu|gpu       --gpu-weights f16|f32|q8_0     --gpu-layers N|auto
 --kv-type f16|int8          --vram-budget-mib MIB
---speculative off|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
+--speculative default|off|mtp|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 --prompt-cache-dir DIR      --slot-save-path DIR
 --kv-page-dir DIR           --kv-pool-mib MIB              --kv-page-kib KIB
 --moe-expert-cache-mib MIB  --host-expert-cache-mib MIB
@@ -654,6 +655,7 @@ flowchart LR
 | [`docs/MOE_PHASE2C_DESIGN.md`](docs/MOE_PHASE2C_DESIGN.md) | Phase 2C-1 layer-pinned partial fast path design and implementation record |
 | [`docs/MOE_CPU.md`](docs/MOE_CPU.md) | CPU MoE grouped batching/fused decode, parity, benchmarks |
 | [`docs/CPU_AVX512.md`](docs/CPU_AVX512.md) | AVX-512 kernels for all 34 types, auto fallback policy, microbenchmarks |
+| [`docs/DECODE_PERFORMANCE.md`](docs/DECODE_PERFORMANCE.md) | Current decode speed of every local model, bandwidth bounds, expert RAM tier, reproducibility |
 | [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) | Small-model dense GPU decode speed: single-pass + prefetch encoding, warp-per-row kernels, measured before/after numbers, roofline speed target matrix and limits |
 | [`docs/PAGED_KV.md`](docs/PAGED_KV.md) | Paged/streamed GPU KV with disk tier, snapshots, metrics, limits |
 | [`docs/NATIVE_IO.md`](docs/NATIVE_IO.md) | Windows IOCP/overlapped I/O, multi-block pages, affinity, benchmarks |
@@ -679,7 +681,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 1078 unit/integration + 2 doctests = 1080 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL, the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL, the deepseek_v41 wgpu hybrid smoke/speed test via LOKI_DEEPSEEK_V41_MODEL/LOKI_DEEPSEEK_V41_ENGRAM, and LOKI_GLM5_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (174 skip lines with real-model env vars unset and --nocapture)
+cargo test --workspace          # 1102 unit/integration tests and doctests passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL, the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL, the deepseek_v41 wgpu hybrid smoke/speed test via LOKI_DEEPSEEK_V41_MODEL/LOKI_DEEPSEEK_V41_ENGRAM, and LOKI_GLM5_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (174 skip lines with real-model env vars unset and --nocapture)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1080 pass, 174 skip lines)
 cargo build --release -p loki-cli
 ```
@@ -733,7 +735,7 @@ GPU tests run on the real adapter when available and print skip messages when no
   f32 state, batched dense GEMMs and batched routed-expert ranks with an LRU routed-expert
   VRAM cache on the GPU; GPU-side router/indexer selection with compact index readback, PLE
   n-gram table gather and cache staging on the CPU - see
-  [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md)); MTP/next-token drafting, partial per-layer
+  [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md)); partial per-layer
   offload (`--gpu-layers N` with `1 <= N < 40`), paged KV, snapshots, int8 KV and vision
   remain deferred and rejected cleanly at load. For `mimo2` (GGUF-only, no
   Hugging Face conversion), GPU/hybrid execution is implemented (see

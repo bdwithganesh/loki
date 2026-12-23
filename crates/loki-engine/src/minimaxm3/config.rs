@@ -13,8 +13,6 @@ pub const ARCH: &str = "minimaxm31_sakura";
 pub const METADATA_PREFIX: &str = "minimax-m3.";
 /// Default context capacity when the caller does not request one.
 pub const DEFAULT_CONTEXT_CAP: usize = 8192;
-/// Default CPU raw-expert cache budget in MiB (32 GiB).
-pub const DEFAULT_EXPERT_CACHE_MIB: u64 = 32 * 1024;
 /// Upper bound accepted for `--moe-expert-cache-mib` (256 GiB).
 pub const MAX_EXPERT_CACHE_MIB: u64 = 256 * 1024;
 /// Maximum state bytes per sequence slot (64 GiB).
@@ -1025,7 +1023,7 @@ pub(crate) mod tests {
         assert_eq!(cfg.state_bytes(1), Some(384));
         assert_eq!(cfg.kv_state_bytes_per_token(), 384);
         assert_eq!(cfg.state_bytes(256), Some(256 * 384));
-        let summary = cfg.summary(DEFAULT_EXPERT_CACHE_MIB);
+        let summary = cfg.summary(1024);
         assert_eq!(summary.dense_layers, 1);
         assert_eq!(summary.sparse_layers, 1);
         assert!(!summary.sharded);

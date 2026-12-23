@@ -3,8 +3,6 @@
 pub mod config;
 #[cfg(feature = "gpu")]
 pub mod gpu;
-#[cfg(feature = "gpu")]
-pub(crate) mod host_cache;
 pub mod ops;
 pub mod runner;
 pub mod state;
@@ -33,10 +31,10 @@ pub struct Mimo2GpuSummary {
     pub expert_cache_slot_bytes: u64,
     pub expert_cache_bytes: u64,
     pub expert_cache_shards: u32,
-    /// Host-RAM LRU cache capacity in slots (`0` disables the host tier).
+    /// Routed experts the host tier can hold (`0`: no host tier).
     #[serde(default)]
     pub host_expert_cache_slots: u32,
-    /// Host-RAM LRU cache budget bytes (`host_expert_cache_slots * slot_bytes`).
+    /// Host-RAM budget of the routed experts in bytes.
     #[serde(default)]
     pub host_expert_cache_bytes: u64,
     pub host_expert_cache_slot_bytes: u64,
@@ -50,12 +48,7 @@ pub struct Mimo2GpuSummary {
 
 pub use config::{LayerKind, Mimo2Config, Mimo2Summary};
 
-/// Automatic host-cache cap (32 GiB); the effective default is
-/// `min(this, physical RAM / 8)`.
-pub const DEFAULT_HOST_EXPERT_CACHE_MIB: u64 = 32_768;
-/// Automatic host-cache default used when physical host RAM cannot be queried.
-pub const FALLBACK_HOST_EXPERT_CACHE_MIB: u64 = 8_192;
-/// Maximum accepted host-RAM routed-expert LRU budget (1 TiB).
+/// Maximum accepted host-RAM budget for routed experts (1 TiB).
 pub const MAX_HOST_EXPERT_CACHE_MIB: u64 = 1_048_576;
 /// Default prompt prefill chunk size (tokens) for batched GPU prefill.
 pub const DEFAULT_MIMO2_PREFILL_CHUNK: usize = 16;

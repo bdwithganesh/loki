@@ -2,12 +2,13 @@
 //!
 //! Non-expert weights (embeddings, attention, dense FFN, routers, output head)
 //! are uploaded once into VRAM in their raw GGUF storage (Q8_0 raw blocks or
-//! F32). Routed MoE experts stay in host mmap / the OS page cache and are
-//! streamed into a bounded VRAM LRU cache in per-layer waves; gate/up SiLU and
-//! down projections are evaluated by the existing raw Q3_K/Q4_K/Q5_K WGSL
-//! kernels over a contiguous active-expert buffer. F32 expert tensors
-//! (synthetic/tiny fixtures only) are uploaded directly and evaluated with the
-//! generic F32 GEMV kernels.
+//! F32). Routed MoE experts live in a host-RAM tier (`host_experts`) and are
+//! evaluated on the CPU, except for the most used ones, which are kept in spare
+//! VRAM and run on the GPU. With the tier disabled, experts are streamed from the
+//! mapped file into a bounded VRAM LRU cache in per-layer waves instead and
+//! evaluated by raw Q3_K/Q4_K/Q5_K WGSL kernels over a contiguous active-expert
+//! buffer. F32 expert tensors (synthetic/tiny fixtures only) are uploaded
+//! directly and evaluated with the generic F32 GEMV kernels.
 //!
 //! A partial layer count executes the first `layers` blocks on the GPU and
 //! hands the residual stream to the CPU runner for the remaining blocks
@@ -22,9 +23,14 @@ use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
 
 use crate::config::{KvCacheType, MoeFastPath};
+use crate::gpu::QUANT_SEGMENTS_WGSL;
+use crate::gpu_awake::GpuKeepAwake;
+use crate::host_experts::{
+    default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
+    ExpertView, HostExperts, RoutedExpert, VramExperts,
+};
 use crate::mimo2::config::Mimo2Config;
-use crate::mimo2::host_cache::{default_host_expert_cache_mib, HostSlotCache};
-use crate::mimo2::ops::rope_inv_freq;
+use crate::mimo2::ops::{moe_route, rope_inv_freq};
 use crate::mimo2::runner::{validate_runner_config, Mimo2Runner};
 use crate::mimo2::{
     Mimo2GpuSummary, DEFAULT_MIMO2_PREFILL_CHUNK, MAX_HOST_EXPERT_CACHE_MIB,
@@ -50,10 +56,11 @@ fn align_up_u64(n: u64, align: u64) -> u64 {
 pub struct Mimo2GpuOptions {
     pub vram_budget_mib: Option<u64>,
     pub expert_cache_mib: Option<u64>,
-    /// Explicit host-RAM expert LRU budget in MiB (`None` uses
-    /// `min(32 GiB, physical RAM / 8)` with an 8 GiB fallback; `Some(0)`
-    /// disables the host cache; explicit positive values must fit at least one
-    /// packed expert slot; GPU/hybrid only).
+    /// Host-RAM expert tier budget in MiB. Experts outside the VRAM cache are
+    /// evaluated on the CPU from this tier (`None` uses the RAM that is
+    /// available now minus a reserve; `Some(0)` disables the tier and stages
+    /// every VRAM miss across the bus instead; explicit positive values must
+    /// fit at least one expert; GPU/hybrid only).
     pub host_expert_cache_mib: Option<u64>,
     /// Batched prompt prefill chunk size in tokens (`None` uses 16; `1`
     /// disables batched prefill, values above 32 are rejected).
@@ -172,25 +179,24 @@ pub struct Mimo2ExpertCacheStats {
     /// including streaming runs without a VRAM cache).
     pub uploads: u64,
     pub uploaded_bytes: u64,
-    /// Host-RAM packed-expert LRU cache capacity in slots (`0` = disabled).
+    /// Host-RAM expert tier capacity in experts (`0` = disabled).
     #[serde(default)]
     pub host_slots: u32,
-    /// Host cache entries currently resident (unique packed expert keys).
+    /// Experts currently resident in the host tier.
     #[serde(default)]
     pub host_resident: u32,
     /// Bytes of lazy host slot buffers allocated so far.
     #[serde(default)]
     pub host_allocated_bytes: u64,
-    /// Foreground host-cache copy hits (unique keys; prefetch completions are
-    /// counted separately in `host_prefetches`).
+    /// Host-tier lookups that found the expert resident or already loading.
     #[serde(default)]
     pub host_hits: u64,
-    /// Foreground host-cache misses after waiting for any pending prefetch
-    /// (unique keys per phase; each is packed from mmap and inserted).
+    /// Host-tier lookups that had to read the expert from storage.
     #[serde(default)]
     pub host_misses: u64,
     #[serde(default)]
     pub host_evictions: u64,
+    /// Experts loaded by the background fill of unused host slots.
     #[serde(default)]
     pub host_prefetches: u64,
 }
@@ -443,23 +449,19 @@ struct CombineBatchParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct RawDevParams {
+struct ExpertParams {
     rows: u32,
     cols: u32,
     in_off: u32,
-    out_off: u32,
-    experts_off: u32,
+    slots_off: u32,
+    outputs_off: u32,
     slot_words: u32,
-    layer_base_word: u32,
     mat_off_words: u32,
     row_words: u32,
     topk: u32,
     _p0: u32,
     _p1: u32,
     _p2: u32,
-    _p3: u32,
-    _p4: u32,
-    _p5: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -494,7 +496,7 @@ impl ActLayout {
         let mut alloc = |n: usize| -> Result<u32, EngineError> {
             let off = cur;
             cur = cur
-                .checked_add(n)
+                .checked_add(n.next_multiple_of(4))
                 .ok_or_else(|| gpu_err("activation layout overflow"))?;
             if cur > u32::MAX as usize {
                 return Err(gpu_err("activation layout exceeds 2^32 floats"));
@@ -553,6 +555,7 @@ impl BatchActLayout {
         let mut cur = 0usize;
         let mut alloc = |n: usize| -> Result<u32, EngineError> {
             let size = n
+                .next_multiple_of(4)
                 .checked_mul(b)
                 .ok_or_else(|| gpu_err("batch activation layout overflow"))?;
             let off = cur;
@@ -785,10 +788,7 @@ struct BatchLayerOps {
 }
 
 struct BatchRawOps {
-    gate_up: RawBindOp,
-    down_q3k: Option<RawBindOp>,
-    down_q4k: Option<RawBindOp>,
-    down_q5k: Option<RawBindOp>,
+    experts: ExpertBinds,
     combine: RawBindOp,
 }
 
@@ -971,6 +971,8 @@ fn bind_buf<'a>(binding: u32, buffer: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<
 struct Mimo2Pipelines {
     gemv_f32: wgpu::ComputePipeline,
     gemv_q8: wgpu::ComputePipeline,
+    /// One pipeline per entry of [`GEMV4_LANES`].
+    gemv4_q8: [wgpu::ComputePipeline; 3],
     embed_f32: wgpu::ComputePipeline,
     embed_q8: wgpu::ComputePipeline,
     rmsnorm: wgpu::ComputePipeline,
@@ -988,9 +990,8 @@ struct Mimo2Pipelines {
     silu_batch: wgpu::ComputePipeline,
     combine_batch: wgpu::ComputePipeline,
     raw_gate_up_q3k: wgpu::ComputePipeline,
-    raw_down_q3k: wgpu::ComputePipeline,
-    raw_down_q4k: wgpu::ComputePipeline,
-    raw_down_q5k: wgpu::ComputePipeline,
+    /// Indexed by [`RawDownKind`].
+    raw_down: [wgpu::ComputePipeline; RawDownKind::ALL.len()],
 }
 
 struct Mimo2Layouts {
@@ -1170,6 +1171,11 @@ impl Mimo2Layouts {
     }
 }
 
+fn expert_shader_source(kind: &str) -> String {
+    let kernels = include_str!("../shaders/mimo2_experts4.wgsl").replace("KIND", kind);
+    format!("{QUANT_SEGMENTS_WGSL}{kernels}")
+}
+
 fn build_pipelines(device: &wgpu::Device, layouts: &Mimo2Layouts) -> Mimo2Pipelines {
     Mimo2Pipelines {
         gemv_f32: make_pipeline(
@@ -1186,6 +1192,19 @@ fn build_pipelines(device: &wgpu::Device, layouts: &Mimo2Layouts) -> Mimo2Pipeli
             include_str!("../shaders/mimo2_gemv_q8.wgsl"),
             "main",
         ),
+        gemv4_q8: GEMV4_LANES.map(|lanes| {
+            make_pipeline(
+                device,
+                &layouts.gemv_layout,
+                "mimo2-gemv4-q8",
+                &format!(
+                    "{QUANT_SEGMENTS_WGSL}{}",
+                    include_str!("../shaders/mimo2_gemv4_q8.wgsl")
+                        .replace("LANES", &lanes.to_string())
+                ),
+                "main",
+            )
+        }),
         embed_f32: make_pipeline(
             device,
             &layouts.gemv_layout,
@@ -1302,30 +1321,18 @@ fn build_pipelines(device: &wgpu::Device, layouts: &Mimo2Layouts) -> Mimo2Pipeli
             device,
             &layouts.raw_layout,
             "mimo2-raw-gate-up-q3k",
-            include_str!("../shaders/moe_raw_q3k.wgsl"),
-            "gate_up_dev",
+            &expert_shader_source("q3k"),
+            "gate_up",
         ),
-        raw_down_q3k: make_pipeline(
-            device,
-            &layouts.raw_layout,
-            "mimo2-raw-down-q3k",
-            include_str!("../shaders/moe_raw_q3k.wgsl"),
-            "down_dev",
-        ),
-        raw_down_q4k: make_pipeline(
-            device,
-            &layouts.raw_layout,
-            "mimo2-raw-down-q4k",
-            include_str!("../shaders/moe_raw_q4k.wgsl"),
-            "down_dev",
-        ),
-        raw_down_q5k: make_pipeline(
-            device,
-            &layouts.raw_layout,
-            "mimo2-raw-down-q5k",
-            include_str!("../shaders/moe_raw_q5k.wgsl"),
-            "down_dev",
-        ),
+        raw_down: ["q3k", "q4k", "q5k"].map(|kind| {
+            make_pipeline(
+                device,
+                &layouts.raw_layout,
+                &format!("mimo2-raw-down-{kind}"),
+                &expert_shader_source(kind),
+                "down",
+            )
+        }),
     }
 }
 
@@ -1336,7 +1343,23 @@ fn build_pipelines(device: &wgpu::Device, layouts: &Mimo2Layouts) -> Mimo2Pipeli
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GemvKind {
     F32,
+    /// Q8_0 matrices of any shape, one row per workgroup.
     Q8,
+    /// Q8_0 matrices whose rows and columns suit the four-row kernel.
+    Q8Rows4,
+}
+
+/// Workgroup widths of the four-row Q8_0 kernel.
+const GEMV4_LANES: [u32; 3] = [32, 64, 128];
+/// Invocations needed to keep the GPU busy: projections with few rows use wider
+/// workgroups so their rows finish sooner.
+const GEMV4_FILL: u32 = 65_536;
+
+fn gemv4_width(rows: u32) -> usize {
+    GEMV4_LANES
+        .iter()
+        .position(|lanes| rows / 4 * lanes >= GEMV4_FILL)
+        .unwrap_or(GEMV4_LANES.len() - 1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1347,6 +1370,8 @@ enum RawDownKind {
 }
 
 impl RawDownKind {
+    const ALL: [Self; 3] = [Self::Q3K, Self::Q4K, Self::Q5K];
+
     fn from_ggml(ty: GgmlType) -> Option<Self> {
         match ty {
             GgmlType::Q3_K => Some(Self::Q3K),
@@ -1379,6 +1404,7 @@ impl GpuMatrix {
     fn gemv_kind(&self) -> Result<GemvKind, EngineError> {
         match self.ty {
             GgmlType::F32 => Ok(GemvKind::F32),
+            GgmlType::Q8_0 if self.rows % 4 == 0 && self.cols % 64 == 0 => Ok(GemvKind::Q8Rows4),
             GgmlType::Q8_0 => Ok(GemvKind::Q8),
             other => Err(gpu_err(format!(
                 "matrix type {:?} is not supported by the mimo2 GPU backend (supported: F32, Q8_0)",
@@ -1631,12 +1657,98 @@ struct RawBindOp {
     bg: wgpu::BindGroup,
 }
 
-struct RawOps {
+/// Gate/up and down projections of a set of experts in one weight buffer.
+struct ExpertBinds {
     gate_up: RawBindOp,
-    down_q3k: Option<RawBindOp>,
-    down_q4k: Option<RawBindOp>,
-    down_q5k: Option<RawBindOp>,
+    /// One entry per [`RawDownKind`] the model uses.
+    down: [Option<RawBindOp>; RawDownKind::ALL.len()],
+}
+
+/// Buffers an [`ExpertBinds`] works on.
+struct ExpertBuffers<'a> {
+    act: &'a wgpu::Buffer,
+    /// Slot of each (token, expert) pair, see `mimo2_experts4.wgsl`.
+    route: &'a wgpu::Buffer,
+    weights: &'a wgpu::Buffer,
+    moe_act: &'a wgpu::Buffer,
+    moe_tmp: &'a wgpu::Buffer,
+}
+
+impl ExpertBinds {
+    fn new(
+        device: &wgpu::Device,
+        layouts: &Mimo2Layouts,
+        label: &str,
+        buffers: ExpertBuffers<'_>,
+        gate_up: ExpertParams,
+        cfg: &Mimo2Config,
+        down_kinds: &[RawDownKind],
+    ) -> Self {
+        let make = |params: ExpertParams| {
+            let param = make_uniform(device, label, bytemuck::bytes_of(&params));
+            let bg = bind_group(
+                device,
+                &layouts.raw,
+                label,
+                &[
+                    bind_buf(0, buffers.act),
+                    bind_buf(1, buffers.route),
+                    bind_buf(2, &param),
+                    bind_buf(3, buffers.weights),
+                    bind_buf(4, buffers.moe_act),
+                    bind_buf(5, buffers.moe_tmp),
+                ],
+            );
+            RawBindOp { param, bg }
+        };
+        let down = RawDownKind::ALL.map(|kind| {
+            down_kinds.contains(&kind).then(|| {
+                make(ExpertParams {
+                    rows: cfg.n_embd as u32,
+                    cols: cfg.n_ff_expert as u32,
+                    in_off: 0,
+                    mat_off_words: 2 * gate_up.rows * gate_up.row_words,
+                    row_words: kind.row_words(cfg.n_ff_expert),
+                    ..gate_up
+                })
+            })
+        });
+        Self {
+            gate_up: make(gate_up),
+            down,
+        }
+    }
+
+    /// Encode both projections for `pairs` (token, expert) pairs.
+    fn encode<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+        pipelines: &'a Mimo2Pipelines,
+        cfg: &Mimo2Config,
+        down_kind: RawDownKind,
+        pairs: u32,
+    ) -> Result<(), EngineError> {
+        let down = self.down[down_kind as usize]
+            .as_ref()
+            .ok_or_else(|| gpu_err("raw down op missing for expert type"))?;
+        pass.set_pipeline(&pipelines.raw_gate_up_q3k);
+        pass.set_bind_group(0, &self.gate_up.bg, &[]);
+        pass.dispatch_workgroups((cfg.n_ff_expert / 4) as u32, 1, pairs);
+        pass.set_pipeline(&pipelines.raw_down[down_kind as usize]);
+        pass.set_bind_group(0, &down.bg, &[]);
+        pass.dispatch_workgroups((cfg.n_embd / 4) as u32, 1, pairs);
+        Ok(())
+    }
+}
+
+struct RawOps {
+    /// Experts copied to `active` for this layer.
+    experts: ExpertBinds,
     combine: RawBindOp,
+    /// Cached experts, evaluated in place: one set of bindings per shard.
+    shard_experts: Vec<ExpertBinds>,
+    /// Per shard `n_expert_used` slots followed by as many output indices.
+    shard_routes: wgpu::Buffer,
     shards: Vec<wgpu::Buffer>,
     shard_slots: Vec<u32>,
     active: wgpu::Buffer,
@@ -1655,7 +1767,6 @@ struct RawSlotLayout {
     slot_words: u32,
     slot_bytes: u64,
     gate_row_words: u32,
-    gate_mat_words: u32,
     raw_layer_count: usize,
     moe_layer_count: usize,
     total_keys: u32,
@@ -1721,7 +1832,6 @@ fn raw_slot_layout(
         slot_words,
         slot_bytes,
         gate_row_words,
-        gate_mat_words,
         raw_layer_count: raw_layers,
         moe_layer_count: moe_layers,
         total_keys: (raw_layers as u32).saturating_mul(cfg.n_expert as u32),
@@ -1840,6 +1950,17 @@ impl ExpertCache {
         Some(slot)
     }
 
+    fn free_slots(&self) -> usize {
+        self.slots.len() - self.key_map.len()
+    }
+
+    fn evict(&mut self, key: u32) {
+        if let Some(slot) = self.key_map.remove(&key) {
+            self.slots[slot as usize] = None;
+            self.evictions += 1;
+        }
+    }
+
     fn stats(&self) -> Mimo2ExpertCacheStats {
         Mimo2ExpertCacheStats {
             slots: self.total_slots(),
@@ -1861,163 +1982,20 @@ struct GpuExecState {
     staging: Vec<u8>,
     readback: wgpu::Buffer,
     readback_elems: usize,
+    /// Experts this pass evaluated on the CPU: `(layer, expert)`.
+    cpu_experts: Vec<(usize, u32)>,
+    /// Weighted CPU expert outputs, `[tokens, n_embd]`.
+    cpu_out: Vec<f32>,
+    eval_scratch: EvalScratch,
 }
 
-enum PrefetchMsg {
-    Keys(Vec<u32>),
-    Stop,
+/// Selected experts and expert input of one MoE layer.
+struct RoutedInputs {
+    ids: Vec<u32>,
+    weights: Vec<f32>,
+    /// Normalized FFN input, `[tokens, n_embd]`.
+    x: Vec<f32>,
 }
-
-/// Background read-ahead worker for the host-RAM expert cache. It packs
-/// requested expert keys into host slots while the main thread/GPU continues
-/// executing. Correctness never depends on it: foreground staging waits for an
-/// in-flight key or materializes it itself.
-struct Prefetcher {
-    tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<PrefetchMsg>>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-/// RAII claim for one background prefetch key: if the worker panics or exits
-/// before publishing/failing the key, dropping the claim releases the pending
-/// marker and wakes foreground waiters instead of deadlocking them.
-struct PrefetchClaim {
-    cache: Arc<HostSlotCache>,
-    key: u32,
-    finished: bool,
-}
-
-impl PrefetchClaim {
-    fn begin(cache: Arc<HostSlotCache>, key: u32) -> Option<Self> {
-        if !cache.begin_prefetch(key) {
-            return None;
-        }
-        Some(Self {
-            cache,
-            key,
-            finished: false,
-        })
-    }
-
-    fn finish(mut self, data: Option<&[u8]>) {
-        self.finished = true;
-        self.cache.finish_prefetch(self.key, data);
-    }
-}
-
-impl Drop for PrefetchClaim {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.cache.abort_prefetch(self.key);
-        }
-    }
-}
-
-impl Prefetcher {
-    fn spawn(
-        gguf: Arc<GgufFile>,
-        metas: Vec<Option<ExpertLayerMeta>>,
-        n_expert: usize,
-        cache: Arc<HostSlotCache>,
-        slot_bytes: u64,
-    ) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<PrefetchMsg>();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let handle = std::thread::Builder::new()
-            .name("mimo2-host-prefetch".into())
-            .spawn(move || {
-                let stride = slot_bytes as usize;
-                let mut temp = Vec::new();
-                let temp_ok = stride > 0 && temp.try_reserve_exact(stride).is_ok();
-                if temp_ok {
-                    temp.resize(stride, 0);
-                }
-                'worker: while let Ok(msg) = rx.recv() {
-                    if worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    match msg {
-                        PrefetchMsg::Stop => break,
-                        PrefetchMsg::Keys(keys) => {
-                            for key in keys {
-                                if worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                                    break 'worker;
-                                }
-                                let Some(claim) = PrefetchClaim::begin(Arc::clone(&cache), key)
-                                else {
-                                    continue;
-                                };
-                                if !temp_ok || n_expert == 0 {
-                                    claim.finish(None);
-                                    continue;
-                                }
-                                let layer = (key as usize) / n_expert;
-                                let expert = (key as usize) % n_expert;
-                                let Some(meta) = metas.get(layer).and_then(|m| m.as_ref()) else {
-                                    claim.finish(None);
-                                    continue;
-                                };
-                                let packed = std::panic::catch_unwind(
-                                    std::panic::AssertUnwindSafe(|| -> Result<(), EngineError> {
-                                        let gate_bytes = gguf.tensor_bytes(&meta.gate_name)?;
-                                        let up_bytes = gguf.tensor_bytes(&meta.up_name)?;
-                                        let down_bytes = gguf.tensor_bytes(&meta.down_name)?;
-                                        pack_expert_slot(
-                                            &mut temp, meta, expert, gate_bytes, up_bytes,
-                                            down_bytes,
-                                        )
-                                    }),
-                                );
-                                match packed {
-                                    Ok(Ok(())) => claim.finish(Some(&temp)),
-                                    Ok(Err(_)) | Err(_) => claim.finish(None),
-                                }
-                            }
-                        }
-                    }
-                }
-            })
-            .ok();
-        Self {
-            tx: std::sync::Mutex::new(Some(tx)),
-            stop,
-            handle: std::sync::Mutex::new(handle),
-        }
-    }
-
-    fn request(&self, keys: Vec<u32>) {
-        if keys.is_empty() || self.stop.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(PrefetchMsg::Keys(keys));
-        }
-    }
-}
-
-impl Drop for Prefetcher {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        {
-            let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(PrefetchMsg::Stop);
-            }
-        }
-        let handle = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
-        }
-        let mut guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = None;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Shared context
-// ---------------------------------------------------------------------------
 
 pub(crate) struct Mimo2GpuShared {
     device: Arc<wgpu::Device>,
@@ -2051,8 +2029,10 @@ pub(crate) struct Mimo2GpuShared {
     scale_add_ops: Vec<ScaleAddOp>,
     f32_expert_silu: Option<SiluOp>,
     exec: std::sync::Mutex<GpuExecState>,
-    host_cache: Option<Arc<HostSlotCache>>,
-    prefetcher: Option<Prefetcher>,
+    /// Host tier evaluating VRAM misses on the CPU (`None`: stage them).
+    host: Option<HostExperts>,
+    /// Bridges the CPU phases of host-tier passes.
+    awake: Option<GpuKeepAwake>,
     prefill_chunk: usize,
     batch: Option<BatchOps>,
     kv_total_floats: u32,
@@ -2090,7 +2070,7 @@ impl Mimo2GpuShared {
             )));
         }
         let explicit_host_cache = host_expert_cache_mib.is_some();
-        let host_cache_mib = host_expert_cache_mib.unwrap_or_else(default_host_expert_cache_mib);
+        let host_cache_mib = host_expert_cache_mib.unwrap_or_else(default_host_expert_budget_mib);
         if host_cache_mib > MAX_HOST_EXPERT_CACHE_MIB {
             return Err(gpu_err(format!(
                 "host expert cache budget {host_cache_mib} MiB exceeds the supported maximum {MAX_HOST_EXPERT_CACHE_MIB} MiB"
@@ -2592,7 +2572,7 @@ impl Mimo2GpuShared {
                     n_tokens: prefill_chunk as u32,
                     hidden: cfg.n_embd as u32,
                     out_off: layout.h,
-                    is_q8: if embed_kind == GemvKind::Q8 { 1 } else { 0 },
+                    is_q8: u32::from(embed_kind != GemvKind::F32),
                 }),
             );
             let b_embed_bg = bind_group(
@@ -2628,8 +2608,8 @@ impl Mimo2GpuShared {
 
         let mut batch_layer_ops: Vec<BatchLayerOps> = Vec::with_capacity(layers);
         let mut layers_data: Vec<SharedLayer> = Vec::with_capacity(layers);
-        let mut prefetch_metas: Vec<Option<ExpertLayerMeta>> = Vec::with_capacity(layers);
-        let mut raw_needs = (false, false, false); // q3k, q4k, q5k down
+        let mut host_layers: Vec<Option<ExpertLayer>> = Vec::with_capacity(layers);
+        let mut down_kinds: Vec<RawDownKind> = Vec::new();
         let mut any_f32_expert = false;
         let mut any_dense = false;
         for layer in 0..layers {
@@ -2919,10 +2899,8 @@ impl Mimo2GpuShared {
                             down_ty
                         ))
                     })?;
-                    match down_kind {
-                        RawDownKind::Q3K => raw_needs.0 = true,
-                        RawDownKind::Q4K => raw_needs.1 = true,
-                        RawDownKind::Q5K => raw_needs.2 = true,
+                    if !down_kinds.contains(&down_kind) {
+                        down_kinds.push(down_kind);
                     }
                     expert_backend = Some(ExpertBackend::Raw { down_kind });
                 }
@@ -3294,7 +3272,16 @@ impl Mimo2GpuShared {
                     route: b_route,
                 });
             }
-            prefetch_metas.push(expert_meta.clone());
+            host_layers.push(match expert_backend {
+                Some(ExpertBackend::Raw { .. }) => Some(ExpertLayer::split_tensors(
+                    &gguf,
+                    layer,
+                    cfg.n_embd,
+                    cfg.n_ff_expert,
+                    ExpertActivation::Silu,
+                )?),
+                _ => None,
+            });
             layers_data.push(SharedLayer {
                 is_swa,
                 is_moe,
@@ -3413,85 +3400,38 @@ impl Mimo2GpuShared {
         let raw_ops = if raw_layout.is_some() {
             let layout = raw_layout.as_ref().unwrap();
             let topk_u = cfg.n_expert_used as u32;
-            let make_raw_bind = |label: &str, params: RawDevParams| -> RawBindOp {
-                let param = make_uniform(&device, label, bytemuck::bytes_of(&params));
-                let bg = bind_group(
+            let gate_params = ExpertParams {
+                rows: cfg.n_ff_expert as u32,
+                cols: cfg.n_embd as u32,
+                in_off: act_layout.normed,
+                slots_off: 0,
+                outputs_off: 0,
+                slot_words: layout.slot_words,
+                mat_off_words: 0,
+                row_words: layout.gate_row_words,
+                topk: topk_u,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            };
+            let expert_binds = |label: &str, route, weights, gate_up| {
+                ExpertBinds::new(
                     &device,
-                    &layouts.raw,
+                    &layouts,
                     label,
-                    &[
-                        bind_buf(0, &act),
-                        bind_buf(1, &route),
-                        bind_buf(2, &param),
-                        bind_buf(3, &active_buf),
-                        bind_buf(4, &moe_act),
-                        bind_buf(5, &moe_tmp),
-                    ],
-                );
-                RawBindOp { param, bg }
-            };
-            let gate_up = make_raw_bind(
-                "mimo2-raw-gate-up-bg",
-                RawDevParams {
-                    rows: cfg.n_ff_expert as u32,
-                    cols: cfg.n_embd as u32,
-                    in_off: act_layout.normed,
-                    out_off: 0,
-                    experts_off: 0,
-                    slot_words: layout.slot_words,
-                    layer_base_word: 0,
-                    mat_off_words: 0,
-                    row_words: layout.gate_row_words,
-                    topk: topk_u,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                    _p4: 0,
-                    _p5: 0,
-                },
-            );
-            let make_down = |label: &str, row_words: u32, need: bool| -> Option<RawBindOp> {
-                if !need {
-                    return None;
-                }
-                Some(make_raw_bind(
-                    label,
-                    RawDevParams {
-                        rows: cfg.n_embd as u32,
-                        cols: cfg.n_ff_expert as u32,
-                        in_off: 0,
-                        out_off: 0,
-                        experts_off: 0,
-                        slot_words: layout.slot_words,
-                        layer_base_word: 0,
-                        mat_off_words: layout.gate_mat_words.saturating_mul(2),
-                        row_words,
-                        topk: topk_u,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                        _p3: 0,
-                        _p4: 0,
-                        _p5: 0,
+                    ExpertBuffers {
+                        act: &act,
+                        route,
+                        weights,
+                        moe_act: &moe_act,
+                        moe_tmp: &moe_tmp,
                     },
-                ))
+                    gate_up,
+                    &cfg,
+                    &down_kinds,
+                )
             };
-            let down_q3k = make_down(
-                "mimo2-raw-down-q3k-bg",
-                RawDownKind::Q3K.row_words(cfg.n_ff_expert),
-                raw_needs.0,
-            );
-            let down_q4k = make_down(
-                "mimo2-raw-down-q4k-bg",
-                RawDownKind::Q4K.row_words(cfg.n_ff_expert),
-                raw_needs.1,
-            );
-            let down_q5k = make_down(
-                "mimo2-raw-down-q5k-bg",
-                RawDownKind::Q5K.row_words(cfg.n_ff_expert),
-                raw_needs.2,
-            );
+            let experts = expert_binds("mimo2-raw-experts", &route, &active_buf, gate_params);
             let combine_param = make_uniform(
                 &device,
                 "mimo2-combine-param",
@@ -3524,11 +3464,33 @@ impl Mimo2GpuShared {
                 )?;
                 shards.push(buf);
             }
+            let shard_routes = make_storage(
+                &device,
+                "mimo2-expert-shard-routes",
+                shards.len().max(1) as u64 * topk_u as u64 * 8,
+                wgpu::BufferUsages::empty(),
+            )?;
+            let shard_experts = shards
+                .iter()
+                .enumerate()
+                .map(|(i, shard)| {
+                    let slots_off = 2 * topk_u * i as u32;
+                    expert_binds(
+                        "mimo2-cached-experts",
+                        &shard_routes,
+                        shard,
+                        ExpertParams {
+                            slots_off,
+                            outputs_off: 1 + slots_off + topk_u,
+                            ..gate_params
+                        },
+                    )
+                })
+                .collect();
             Some(RawOps {
-                gate_up,
-                down_q3k,
-                down_q4k,
-                down_q5k,
+                experts,
+                shard_experts,
+                shard_routes,
                 combine: RawBindOp {
                     param: combine_param,
                     bg: combine_bg,
@@ -3544,131 +3506,76 @@ impl Mimo2GpuShared {
             None
         };
 
-        let batch_raw_ops: Option<BatchRawOps> = if let (Some(bb), Some(layout)) =
-            (batch_buffers.as_ref(), raw_layout.as_ref())
-        {
-            if let Some(raw) = raw_ops.as_ref() {
-                let topk_u = cfg.n_expert_used as u32;
-                let make_raw_bind = |label: &str, params: RawDevParams| -> RawBindOp {
-                    let param = make_uniform(&device, label, bytemuck::bytes_of(&params));
-                    let bg = bind_group(
+        let batch_raw_ops: Option<BatchRawOps> =
+            if let (Some(bb), Some(layout)) = (batch_buffers.as_ref(), raw_layout.as_ref()) {
+                if let Some(raw) = raw_ops.as_ref() {
+                    let topk_u = cfg.n_expert_used as u32;
+                    let experts = ExpertBinds::new(
                         &device,
-                        &layouts.raw,
-                        label,
-                        &[
-                            bind_buf(0, &bb.act),
-                            bind_buf(1, &bb.route_slots),
-                            bind_buf(2, &param),
-                            bind_buf(3, &raw.active),
-                            bind_buf(4, &bb.moe_act),
-                            bind_buf(5, &bb.moe_tmp),
-                        ],
-                    );
-                    RawBindOp { param, bg }
-                };
-                let gate_up = make_raw_bind(
-                    "mimo2-batch-raw-gate-up",
-                    RawDevParams {
-                        rows: cfg.n_ff_expert as u32,
-                        cols: cfg.n_embd as u32,
-                        in_off: bb.layout.normed,
-                        out_off: 0,
-                        experts_off: 0,
-                        slot_words: layout.slot_words,
-                        layer_base_word: 0,
-                        mat_off_words: 0,
-                        row_words: layout.gate_row_words,
-                        topk: topk_u,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                        _p3: 0,
-                        _p4: 0,
-                        _p5: 0,
-                    },
-                );
-                let make_down = |label: &str, row_words: u32, need: bool| -> Option<RawBindOp> {
-                    if !need {
-                        return None;
-                    }
-                    Some(make_raw_bind(
-                        label,
-                        RawDevParams {
-                            rows: cfg.n_embd as u32,
-                            cols: cfg.n_ff_expert as u32,
-                            in_off: 0,
-                            out_off: 0,
-                            experts_off: 0,
+                        &layouts,
+                        "mimo2-batch-raw-experts",
+                        ExpertBuffers {
+                            act: &bb.act,
+                            route: &bb.route_slots,
+                            weights: &raw.active,
+                            moe_act: &bb.moe_act,
+                            moe_tmp: &bb.moe_tmp,
+                        },
+                        ExpertParams {
+                            rows: cfg.n_ff_expert as u32,
+                            cols: cfg.n_embd as u32,
+                            in_off: bb.layout.normed,
+                            slots_off: 0,
+                            outputs_off: 0,
                             slot_words: layout.slot_words,
-                            layer_base_word: 0,
-                            mat_off_words: layout.gate_mat_words.saturating_mul(2),
-                            row_words,
+                            mat_off_words: 0,
+                            row_words: layout.gate_row_words,
                             topk: topk_u,
                             _p0: 0,
                             _p1: 0,
                             _p2: 0,
-                            _p3: 0,
-                            _p4: 0,
-                            _p5: 0,
                         },
-                    ))
-                };
-                let down_q3k = make_down(
-                    "mimo2-batch-raw-down-q3k",
-                    RawDownKind::Q3K.row_words(cfg.n_ff_expert),
-                    raw_needs.0,
-                );
-                let down_q4k = make_down(
-                    "mimo2-batch-raw-down-q4k",
-                    RawDownKind::Q4K.row_words(cfg.n_ff_expert),
-                    raw_needs.1,
-                );
-                let down_q5k = make_down(
-                    "mimo2-batch-raw-down-q5k",
-                    RawDownKind::Q5K.row_words(cfg.n_ff_expert),
-                    raw_needs.2,
-                );
-                let combine_param = make_uniform(
-                    &device,
-                    "mimo2-batch-combine-param",
-                    bytemuck::bytes_of(&CombineBatchParams {
-                        n: cfg.n_embd as u32,
-                        res_off: bb.layout.h,
-                        tmp_stride: cfg.n_embd as u32,
-                        topk: topk_u,
-                        token_start: 0,
-                        wave_tokens: 0,
-                        _p0: 0,
-                        _p1: 0,
-                    }),
-                );
-                let combine_bg = bind_group(
-                    &device,
-                    &layouts.combine,
-                    "mimo2-batch-combine-bg",
-                    &[
-                        bind_buf(0, &bb.act),
-                        bind_buf(1, &bb.moe_tmp),
-                        bind_buf(2, &bb.route_weights),
-                        bind_buf(3, &combine_param),
-                    ],
-                );
-                Some(BatchRawOps {
-                    gate_up,
-                    down_q3k,
-                    down_q4k,
-                    down_q5k,
-                    combine: RawBindOp {
-                        param: combine_param,
-                        bg: combine_bg,
-                    },
-                })
+                        &cfg,
+                        &down_kinds,
+                    );
+                    let combine_param = make_uniform(
+                        &device,
+                        "mimo2-batch-combine-param",
+                        bytemuck::bytes_of(&CombineBatchParams {
+                            n: cfg.n_embd as u32,
+                            res_off: bb.layout.h,
+                            tmp_stride: cfg.n_embd as u32,
+                            topk: topk_u,
+                            token_start: 0,
+                            wave_tokens: 0,
+                            _p0: 0,
+                            _p1: 0,
+                        }),
+                    );
+                    let combine_bg = bind_group(
+                        &device,
+                        &layouts.combine,
+                        "mimo2-batch-combine-bg",
+                        &[
+                            bind_buf(0, &bb.act),
+                            bind_buf(1, &bb.moe_tmp),
+                            bind_buf(2, &bb.route_weights),
+                            bind_buf(3, &combine_param),
+                        ],
+                    );
+                    Some(BatchRawOps {
+                        experts,
+                        combine: RawBindOp {
+                            param: combine_param,
+                            bg: combine_bg,
+                        },
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
         let batch = match (batch_buffers, batch_raw_ops) {
             (Some(bb), Some(raw)) => {
                 let rope_param = make_uniform(
@@ -3823,6 +3730,12 @@ impl Mimo2GpuShared {
         if batch_enabled {
             readback_elems = readback_elems.max(prefill_chunk.saturating_mul(cfg.n_embd));
         }
+        // One read returns a chunk's router logits and expert inputs.
+        readback_elems = readback_elems.max(
+            effective_prefill_chunk
+                .max(1)
+                .saturating_mul(cfg.n_embd + cfg.n_expert),
+        );
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mimo2-readback"),
             size: (readback_elems * 4) as u64,
@@ -3834,51 +3747,35 @@ impl Mimo2GpuShared {
         } else {
             Vec::new()
         };
-        let host_slots_planned =
-            host_cache_slots_for_budget(host_cache_mib, slot_bytes, explicit_host_cache)?;
-        let host_cache = if host_slots_planned > 0 {
-            let budget = host_cache_mib
-                .checked_mul(MIB)
-                .ok_or_else(|| gpu_err("host expert cache budget overflow"))?;
-            let cache = HostSlotCache::new(budget, slot_bytes, total_keys.max(1) as usize);
-            if explicit_host_cache && cache.is_none() {
-                return Err(gpu_err(format!(
-                    "--host-expert-cache-mib {host_cache_mib} MiB could not allocate host cache metadata"
-                )));
-            }
-            cache
+        let host_slot_bytes = HostExperts::min_budget_bytes(&gguf, &host_layers)?;
+        host_cache_slots_for_budget(host_cache_mib, host_slot_bytes, explicit_host_cache)?;
+        // The CPU tail and the streaming path keep reading from the mapping.
+        let host_budget = host_cache_mib.saturating_mul(MIB);
+        let gguf = if host_budget >= host_slot_bytes.max(1) && layers == cfg.text_layers {
+            release_mapping(&gguf, |_| false)?
         } else {
-            None
+            gguf
         };
-        let host_slots = host_cache
-            .as_ref()
-            .map(|c| c.capacity_slots() as u32)
-            .unwrap_or(0);
-        let host_bytes = host_slots as u64 * slot_bytes;
-        let prefetcher = if prefetch {
-            host_cache.as_ref().map(|cache| {
-                Prefetcher::spawn(
-                    Arc::clone(&gguf),
-                    prefetch_metas,
-                    cfg.n_expert,
-                    Arc::clone(cache),
-                    slot_bytes,
-                )
-            })
-        } else {
-            None
-        };
+        let host = HostExperts::new(
+            Arc::clone(&gguf),
+            host_layers,
+            cfg.n_expert,
+            host_budget,
+            prefetch,
+        )?;
+        let host_slots = host.as_ref().map_or(0, |host| host.capacity() as u32);
+        let host_bytes = host.as_ref().map_or(0, HostExperts::budget_bytes);
 
         let expert_format = match raw_layout.as_ref() {
             Some(_l) => {
                 let mut downs = Vec::new();
-                if raw_needs.0 {
+                if down_kinds.contains(&RawDownKind::Q3K) {
                     downs.push("Q3_K");
                 }
-                if raw_needs.1 {
+                if down_kinds.contains(&RawDownKind::Q4K) {
                     downs.push("Q4_K");
                 }
-                if raw_needs.2 {
+                if down_kinds.contains(&RawDownKind::Q5K) {
                     downs.push("Q5_K");
                 }
                 if !downs.is_empty() && (raw_layout.as_ref().unwrap().raw_layer_count > 0) {
@@ -3917,12 +3814,15 @@ impl Mimo2GpuShared {
             expert_cache_shards: shard_count,
             host_expert_cache_slots: host_slots,
             host_expert_cache_bytes: host_bytes,
-            host_expert_cache_slot_bytes: slot_bytes,
+            host_expert_cache_slot_bytes: host_slot_bytes,
             prefill_chunk: effective_prefill_chunk,
             vram_budget_mib: budget_mib,
             prefetch,
         };
 
+        let awake = host
+            .as_ref()
+            .and_then(|_| GpuKeepAwake::new(&device, &queue));
         let shared = Arc::new(Self {
             device,
             queue,
@@ -3954,9 +3854,12 @@ impl Mimo2GpuShared {
                 staging,
                 readback,
                 readback_elems,
+                cpu_experts: Vec::new(),
+                cpu_out: Vec::new(),
+                eval_scratch: EvalScratch::default(),
             }),
-            host_cache,
-            prefetcher,
+            awake,
+            host,
             prefill_chunk: effective_prefill_chunk,
             batch,
             kv_total_floats,
@@ -3994,12 +3897,12 @@ impl Mimo2GpuShared {
         }
         if s.host_expert_cache_slots > 0 {
             label.push_str(&format!(
-                ", host cache {} slots / {} MiB",
+                ", host tier {} experts / {} MiB (CPU-evaluated)",
                 s.host_expert_cache_slots,
                 s.host_expert_cache_bytes / MIB
             ));
         } else if s.expert_cache_slot_bytes > 0 {
-            label.push_str(", host cache disabled");
+            label.push_str(", host tier disabled");
         }
         if s.slots > 1 {
             label.push_str(&format!(", {} engine slots", s.slots));
@@ -4159,7 +4062,6 @@ impl Mimo2GpuShared {
             capacity: self.capacity,
             layers: self.layers,
             logits: vec![0.0f32; self.cfg.n_vocab],
-            last_routes: vec![Vec::new(); self.layers],
         })
     }
 }
@@ -4195,7 +4097,6 @@ pub struct Mimo2GpuRunner {
     capacity: usize,
     layers: usize,
     logits: Vec<f32>,
-    last_routes: Vec<Vec<u32>>,
 }
 
 impl Mimo2GpuRunner {
@@ -4256,9 +4157,6 @@ impl Mimo2GpuRunner {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.tokens.clear();
-        for ids in self.last_routes.iter_mut() {
-            ids.clear();
-        }
     }
 
     pub fn rewind(&mut self, pos: usize) -> Result<(), EngineError> {
@@ -4337,7 +4235,7 @@ impl Mimo2GpuRunner {
     pub fn expert_cache_stats(&self) -> Mimo2ExpertCacheStats {
         let exec = self.shared.exec.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = exec.cache.stats();
-        if let Some(host) = self.shared.host_cache.as_ref() {
+        if let Some(host) = self.shared.host.as_ref() {
             let hs = host.stats();
             st.host_slots = hs.slots;
             st.host_resident = hs.resident;
@@ -4345,7 +4243,7 @@ impl Mimo2GpuRunner {
             st.host_hits = hs.hits;
             st.host_misses = hs.misses;
             st.host_evictions = hs.evictions;
-            st.host_prefetches = hs.prefetches;
+            st.host_prefetches = hs.warmed;
         }
         st
     }
@@ -4529,6 +4427,11 @@ impl Mimo2GpuRunner {
             tok_bytes.extend_from_slice(&token.to_le_bytes());
         }
         write_bytes(queue, &batch.tokens, 0, &tok_bytes);
+        if let Some(host) = shared.host.as_ref() {
+            host.begin_pass();
+        }
+        let _awake = shared.awake.as_ref().map(GpuKeepAwake::hold);
+        exec.cpu_experts.clear();
 
         // Embedding pass.
         {
@@ -4658,7 +4561,7 @@ impl Mimo2GpuRunner {
                 }
                 if let Some(router) = bops.router.as_ref() {
                     encode_gemv_batch(&mut pass, &shared, router, len);
-                    if let Some(route) = bops.route.as_ref() {
+                    if let (Some(route), None) = (bops.route.as_ref(), shared.host.as_ref()) {
                         pass.set_pipeline(&shared.pipelines.route_select);
                         pass.set_bind_group(0, &route.bg, &[]);
                         pass.dispatch_workgroups(len as u32, 1, 1);
@@ -4679,6 +4582,22 @@ impl Mimo2GpuRunner {
                     encoder.copy_buffer_to_buffer(&batch.bk_tmp, src_k, &self._kv, dst_k, k_bytes);
                     encoder.copy_buffer_to_buffer(&batch.bv_tmp, src_v, &self._kv, dst_v, v_bytes);
                 }
+            }
+            if let (true, Some(host)) = (sl.is_moe, shared.host.as_ref()) {
+                let inputs = read_routed_inputs(
+                    &shared,
+                    &mut exec,
+                    encoder,
+                    RoutedSource {
+                        act: &batch.act,
+                        router: batch.layout.router,
+                        normed: batch.layout.normed,
+                    },
+                    layer,
+                    len,
+                )?;
+                host_batch_experts(&shared, &mut exec, host, layer, batch, &inputs, len)?;
+                continue;
             }
             queue.submit(Some(encoder.finish()));
             if sl.is_moe {
@@ -4804,25 +4723,7 @@ impl Mimo2GpuRunner {
         let stride = slot_bytes as usize;
         let plans = plan_batch_moe_waves(route_ids, len, topk, wave_cap)?;
 
-        let request_prefetch = |plan: &BatchWavePlan| {
-            if let Some(pf) = shared.prefetcher.as_ref() {
-                let keys: Vec<u32> = plan
-                    .experts
-                    .iter()
-                    .filter_map(|&e| {
-                        (layer as u32)
-                            .checked_mul(n_expert)
-                            .and_then(|base| base.checked_add(e))
-                    })
-                    .collect();
-                pf.request(keys);
-            }
-        };
-
-        for (wi, plan) in plans.iter().enumerate() {
-            if let Some(next) = plans.get(wi + 1) {
-                request_prefetch(next);
-            }
+        for plan in &plans {
             let wlen = plan.t1 - plan.t0;
             let uniq = plan.experts.len();
             let keys: Vec<u32> = plan
@@ -4842,7 +4743,6 @@ impl Mimo2GpuRunner {
                 &mut exec.staging,
                 slot_bytes,
                 shared.prefetch,
-                shared.host_cache.as_ref(),
             )?;
             let mut hit_now = vec![false; uniq];
             let mut slots_for_union = vec![0u32; uniq];
@@ -4881,50 +4781,21 @@ impl Mimo2GpuRunner {
             write_bytes(queue, &batch.route_slots, 0, &slot_bytes_host);
 
             let t0u = plan.t0 as u32;
-            let gate_params = RawDevParams {
+            let gate_params = ExpertParams {
                 rows: cfg.n_ff_expert as u32,
                 cols: cfg.n_embd as u32,
                 in_off: batch.layout.normed + t0u * cfg.n_embd as u32,
-                out_off: 0,
-                experts_off: 0,
+                slots_off: 0,
+                outputs_off: 0,
                 slot_words: raw.slot_words,
-                layer_base_word: 0,
                 mat_off_words: 0,
                 row_words: meta.gate_row_words,
                 topk: topk as u32,
                 _p0: 0,
                 _p1: 0,
                 _p2: 0,
-                _p3: 0,
-                _p4: 0,
-                _p5: 0,
             };
-            write_param(queue, &batch.raw.gate_up.param, &gate_params);
-            let down_bind = match down_kind {
-                RawDownKind::Q3K => batch.raw.down_q3k.as_ref(),
-                RawDownKind::Q4K => batch.raw.down_q4k.as_ref(),
-                RawDownKind::Q5K => batch.raw.down_q5k.as_ref(),
-            }
-            .ok_or_else(|| gpu_err("batch raw down op missing for expert type"))?;
-            let down_params = RawDevParams {
-                rows: cfg.n_embd as u32,
-                cols: cfg.n_ff_expert as u32,
-                in_off: 0,
-                out_off: 0,
-                experts_off: 0,
-                slot_words: raw.slot_words,
-                layer_base_word: 0,
-                mat_off_words: meta.gate_mat_words.saturating_mul(2),
-                row_words: meta.down_row_words,
-                topk: topk as u32,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
-                _p3: 0,
-                _p4: 0,
-                _p5: 0,
-            };
-            write_param(queue, &down_bind.param, &down_params);
+            write_param(queue, &batch.raw.experts.gate_up.param, &gate_params);
             let combine_params = CombineBatchParams {
                 n: cfg.n_embd as u32,
                 res_off: batch.layout.h,
@@ -4971,21 +4842,10 @@ impl Mimo2GpuRunner {
                     label: Some("mimo2-batch-raw-experts"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&shared.pipelines.raw_gate_up_q3k);
-                pass.set_bind_group(0, &batch.raw.gate_up.bg, &[]);
-                let gx = (meta.gate_rows as u32).div_ceil(8).min(65535);
-                let gy = (meta.gate_rows as u32).div_ceil(8).div_ceil(65535).max(1);
-                pass.dispatch_workgroups(gx, gy, pairs);
-                let pipeline = match down_kind {
-                    RawDownKind::Q3K => &shared.pipelines.raw_down_q3k,
-                    RawDownKind::Q4K => &shared.pipelines.raw_down_q4k,
-                    RawDownKind::Q5K => &shared.pipelines.raw_down_q5k,
-                };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &down_bind.bg, &[]);
-                let dx = (meta.down_rows as u32).div_ceil(8).min(65535);
-                let dy = (meta.down_rows as u32).div_ceil(8).div_ceil(65535).max(1);
-                pass.dispatch_workgroups(dx, dy, pairs);
+                batch
+                    .raw
+                    .experts
+                    .encode(&mut pass, &shared.pipelines, cfg, down_kind, pairs)?;
                 pass.set_pipeline(&shared.pipelines.combine_batch);
                 pass.set_bind_group(0, &batch.raw.combine.bg, &[]);
                 pass.dispatch_workgroups((cfg.n_embd as u32).div_ceil(256), wlen as u32, 1);
@@ -5048,28 +4908,12 @@ impl Mimo2GpuRunner {
         let queue = &shared.queue;
         let cfg = &shared.cfg;
         let act_layout = shared.act_layout;
-        let n_expert_u = cfg.n_expert as u32;
 
-        // Read-ahead hints: ask the background host-cache worker to
-        // materialize the previous token's routed experts while this token
-        // runs. Correctness never depends on the outcome.
-        if let Some(prefetcher) = shared.prefetcher.as_ref() {
-            for (layer, ids) in self.last_routes.iter().enumerate() {
-                if ids.is_empty() {
-                    continue;
-                }
-                let keys: Vec<u32> = ids
-                    .iter()
-                    .filter_map(|&e| {
-                        (layer as u32)
-                            .checked_mul(n_expert_u)
-                            .and_then(|base| base.checked_add(e))
-                    })
-                    .collect();
-                prefetcher.request(keys);
-            }
+        if let Some(host) = shared.host.as_ref() {
+            host.begin_pass();
         }
-        let mut current_routes: Vec<Vec<u32>> = vec![Vec::new(); self.layers];
+        let _awake = shared.awake.as_ref().map(GpuKeepAwake::hold);
+        exec.cpu_experts.clear();
 
         // Embedding.
         write_param(
@@ -5092,7 +4936,7 @@ impl Mimo2GpuRunner {
             });
             pass.set_pipeline(match shared.embed.kind {
                 GemvKind::F32 => &shared.pipelines.embed_f32,
-                GemvKind::Q8 => &shared.pipelines.embed_q8,
+                GemvKind::Q8 | GemvKind::Q8Rows4 => &shared.pipelines.embed_q8,
             });
             pass.set_bind_group(0, &shared.embed.bg, &[]);
             pass.dispatch_workgroups((cfg.n_embd as u32).div_ceil(256), 1, 1);
@@ -5197,7 +5041,8 @@ impl Mimo2GpuRunner {
                 }
                 if let Some(router) = sl.router.as_ref() {
                     encode_gemv(&mut pass, &shared, router);
-                    if let Some(route) = sl.route.as_ref() {
+                    // The host tier routes on the CPU.
+                    if let (Some(route), None) = (sl.route.as_ref(), shared.host.as_ref()) {
                         pass.set_pipeline(&shared.pipelines.route_select);
                         pass.set_bind_group(0, &route.bg, &[]);
                         pass.dispatch_workgroups(1, 1, 1);
@@ -5205,18 +5050,33 @@ impl Mimo2GpuRunner {
                 }
             }
 
-            if sl.is_moe {
+            let raw_down = match sl.expert_backend.as_ref() {
+                Some(ExpertBackend::Raw { down_kind }) => Some(*down_kind),
+                _ => None,
+            };
+            if let (Some(host), Some(down_kind)) = (shared.host.as_ref(), raw_down) {
+                let inputs = read_routed_inputs(
+                    &shared,
+                    &mut exec,
+                    encoder,
+                    RoutedSource {
+                        act: &shared.act,
+                        router: act_layout.router,
+                        normed: act_layout.normed,
+                    },
+                    layer,
+                    1,
+                )?;
+                encoder =
+                    self.hybrid_experts(&shared, &mut exec, host, layer, down_kind, &inputs)?;
+            } else if sl.is_moe {
                 // Router ids are read back to address the host-mmap / VRAM
                 // cache tiers; selection, tie-break and unbiased normalization
                 // already ran on the GPU (weights stay in `expert_w`).
-                let _ = sl.is_moe;
                 queue.submit(Some(encoder.finish()));
                 let route_ids =
                     read_buffer_u32(&shared, &mut exec, &shared.route_ids, 0, cfg.n_expert_used)?;
                 let top_idx: Vec<usize> = route_ids.iter().map(|&v| v as usize).collect();
-                if layer < current_routes.len() {
-                    current_routes[layer] = route_ids;
-                }
                 encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mimo2-expert-layer"),
                 });
@@ -5299,7 +5159,6 @@ impl Mimo2GpuRunner {
             }
         }
 
-        self.last_routes = current_routes;
         if self.layers == shared.cfg.text_layers {
             let want = want_logits;
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -5321,6 +5180,7 @@ impl Mimo2GpuRunner {
             if want {
                 let logits = read_act_f32(&shared, &mut exec, act_layout.logits, cfg.n_vocab)?;
                 self.logits.copy_from_slice(&logits);
+                promote_experts(&shared, &mut exec)?;
                 Ok(None)
             } else {
                 // Queue operations are ordered: later `write_buffer` calls and
@@ -5335,6 +5195,123 @@ impl Mimo2GpuRunner {
             let hidden = read_act_f32(&shared, &mut exec, act_layout.h, cfg.n_embd)?;
             Ok(Some(hidden))
         }
+    }
+
+    /// Add the routed experts of one decode token to the residual stream:
+    /// VRAM-cached experts run on the GPU while the CPU evaluates the others
+    /// from the host tier. Returns the encoder for the following work.
+    fn hybrid_experts(
+        &self,
+        shared: &Arc<Mimo2GpuShared>,
+        exec: &mut GpuExecState,
+        host: &HostExperts,
+        layer: usize,
+        down_kind: RawDownKind,
+        inputs: &RoutedInputs,
+    ) -> Result<wgpu::CommandEncoder, EngineError> {
+        let cfg = &shared.cfg;
+        let queue = &shared.queue;
+        let raw = shared
+            .raw
+            .as_ref()
+            .ok_or_else(|| gpu_err("raw expert ops missing"))?;
+        host.touch(layer, &inputs.ids);
+        let mut weights: Vec<f32> = Vec::with_capacity(inputs.ids.len());
+        let mut routes: Vec<RoutedExpert> = Vec::with_capacity(inputs.ids.len());
+        let new_encoder = |label| {
+            shared
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+        };
+        let topk = cfg.n_expert_used;
+        // Slots and output indices of the cached experts of each shard.
+        let mut cached = vec![(0usize, vec![0u32; 2 * topk]); raw.shards.len()];
+        for (&expert, &weight) in inputs.ids.iter().zip(&inputs.weights) {
+            let key = expert_key(cfg, layer, expert);
+            let Some(slot) = exec.cache.touch_key(key) else {
+                exec.cache.misses += 1;
+                exec.cpu_experts.push((layer, expert));
+                routes.push(RoutedExpert {
+                    token: 0,
+                    expert,
+                    weight,
+                });
+                continue;
+            };
+            exec.cache.hits += 1;
+            let (shard, local) = exec.cache.location(slot);
+            let (count, table) = &mut cached[shard as usize];
+            table[*count] = local;
+            table[topk + *count] = weights.len() as u32;
+            *count += 1;
+            weights.push(weight);
+        }
+        if !weights.is_empty() {
+            let table: Vec<u32> = cached
+                .iter()
+                .flat_map(|(_, table)| table.iter().copied())
+                .collect();
+            write_bytes(queue, &raw.shard_routes, 0, bytemuck::cast_slice(&table));
+            let mut encoder = new_encoder("mimo2-cached-experts");
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("mimo2-cached-experts"),
+                    timestamp_writes: None,
+                });
+                for ((count, _), experts) in cached.iter().zip(&raw.shard_experts) {
+                    if *count > 0 {
+                        experts.encode(
+                            &mut pass,
+                            &shared.pipelines,
+                            cfg,
+                            down_kind,
+                            *count as u32,
+                        )?;
+                    }
+                }
+            }
+            queue.submit(Some(encoder.finish()));
+        }
+        if !routes.is_empty() {
+            exec.cpu_out.resize(cfg.n_embd, 0.0);
+            host.evaluate(
+                layer,
+                &inputs.x,
+                &routes,
+                &mut exec.cpu_out,
+                &mut exec.eval_scratch,
+            )?;
+            // The CPU sum joins the combine as one more unit-weight expert.
+            write_bytes(
+                queue,
+                &shared.moe_tmp,
+                (weights.len() * cfg.n_embd * 4) as u64,
+                bytemuck::cast_slice(&exec.cpu_out),
+            );
+            weights.push(1.0);
+        }
+        let mut encoder = new_encoder("mimo2-expert-combine");
+        write_bytes(queue, &shared.expert_w, 0, bytemuck::cast_slice(&weights));
+        write_param(
+            queue,
+            &raw.combine.param,
+            &CombineParams {
+                n: cfg.n_embd as u32,
+                res_off: shared.act_layout.h,
+                tmp_stride: cfg.n_embd as u32,
+                topk: weights.len() as u32,
+            },
+        );
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("mimo2-expert-combine"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&shared.pipelines.combine);
+            pass.set_bind_group(0, &raw.combine.bg, &[]);
+            pass.dispatch_workgroups((cfg.n_embd as u32).div_ceil(256), 1, 1);
+        }
+        Ok(encoder)
     }
 
     fn encode_raw_experts(
@@ -5383,7 +5360,6 @@ impl Mimo2GpuRunner {
             &mut exec.staging,
             slot_bytes,
             shared.prefetch,
-            shared.host_cache.as_ref(),
         )?;
 
         // Staging succeeded: touch hits first (protecting them from this
@@ -5452,31 +5428,8 @@ impl Mimo2GpuRunner {
                 label: Some("mimo2-raw-experts"),
                 timestamp_writes: None,
             });
-            // gate_up_dev over all selected experts at once.
-            pass.set_pipeline(&shared.pipelines.raw_gate_up_q3k);
-            pass.set_bind_group(0, &raw.gate_up.bg, &[]);
-            let gate_rows = meta.gate_rows as u32;
-            let gx = gate_rows.div_ceil(8).min(65535);
-            let gy = gate_rows.div_ceil(8).div_ceil(65535).max(1);
-            pass.dispatch_workgroups(gx, gy, topk as u32);
-            // down_dev
-            let down_op = match down_kind {
-                RawDownKind::Q3K => raw.down_q3k.as_ref(),
-                RawDownKind::Q4K => raw.down_q4k.as_ref(),
-                RawDownKind::Q5K => raw.down_q5k.as_ref(),
-            }
-            .ok_or_else(|| gpu_err("raw down op missing for expert type"))?;
-            let pipeline = match down_kind {
-                RawDownKind::Q3K => &shared.pipelines.raw_down_q3k,
-                RawDownKind::Q4K => &shared.pipelines.raw_down_q4k,
-                RawDownKind::Q5K => &shared.pipelines.raw_down_q5k,
-            };
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &down_op.bg, &[]);
-            let down_rows = meta.down_rows as u32;
-            let dx = down_rows.div_ceil(8).min(65535);
-            let dy = down_rows.div_ceil(8).div_ceil(65535).max(1);
-            pass.dispatch_workgroups(dx, dy, topk as u32);
+            raw.experts
+                .encode(&mut pass, &shared.pipelines, cfg, down_kind, topk as u32)?;
             // weighted combine + residual
             pass.set_pipeline(&shared.pipelines.combine);
             pass.set_bind_group(0, &raw.combine.bg, &[]);
@@ -5542,6 +5495,8 @@ fn encode_gemv_batch<'a>(
     let pipeline = match op.kind {
         GemvKind::F32 => &shared.pipelines.gemv_batch_f32,
         GemvKind::Q8 => &shared.pipelines.gemv_batch_q8,
+        // Iterates over the tokens itself.
+        GemvKind::Q8Rows4 => return encode_gemv(pass, shared, op),
     };
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &op.bg, &[]);
@@ -5555,11 +5510,16 @@ fn encode_gemv<'a>(pass: &mut wgpu::ComputePass<'a>, shared: &'a Mimo2GpuShared,
     let pipeline = match op.kind {
         GemvKind::F32 => &shared.pipelines.gemv_f32,
         GemvKind::Q8 => &shared.pipelines.gemv_q8,
+        GemvKind::Q8Rows4 => &shared.pipelines.gemv4_q8[gemv4_width(op.rows)],
     };
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &op.bg, &[]);
-    let gx = op.rows.min(65535).max(1);
-    let gy = op.rows.div_ceil(65535).max(1);
+    let groups = match op.kind {
+        GemvKind::Q8Rows4 => op.rows / 4,
+        _ => op.rows,
+    };
+    let gx = groups.min(65535).max(1);
+    let gy = groups.div_ceil(65535).max(1);
     pass.dispatch_workgroups(gx, gy, 1);
 }
 
@@ -5604,6 +5564,236 @@ fn read_buffer_u32(
     Ok(result)
 }
 
+fn expert_key(cfg: &Mimo2Config, layer: usize, expert: u32) -> u32 {
+    (layer * cfg.n_expert) as u32 + expert
+}
+
+/// Router logits and expert inputs of a chunk within an activation buffer.
+struct RoutedSource<'a> {
+    act: &'a wgpu::Buffer,
+    router: u32,
+    normed: u32,
+}
+
+/// Submit `encoder`, read router logits and expert inputs of `tokens` tokens
+/// with a single map, and select the experts on the CPU.
+fn read_routed_inputs(
+    shared: &Mimo2GpuShared,
+    exec: &mut GpuExecState,
+    mut encoder: wgpu::CommandEncoder,
+    from: RoutedSource<'_>,
+    layer: usize,
+    tokens: usize,
+) -> Result<RoutedInputs, EngineError> {
+    let cfg = &shared.cfg;
+    let bias = shared.aux_layout.bias_off[layer]
+        .and_then(|at| {
+            let at = at as usize;
+            shared.aux_layout.values.get(at..at + cfg.n_expert)
+        })
+        .ok_or_else(|| gpu_err(format!("missing router bias for layer {layer}")))?;
+    let logits = tokens * cfg.n_expert;
+    let values = tokens * cfg.n_embd;
+    let total = logits + values;
+    if total > exec.readback_elems {
+        return Err(gpu_err(format!(
+            "readback of {total} elements exceeds staged buffer {}",
+            exec.readback_elems
+        )));
+    }
+    let bytes = |count: usize| (count * 4) as u64;
+    let target = &exec.readback;
+    encoder.copy_buffer_to_buffer(from.act, from.router as u64 * 4, target, 0, bytes(logits));
+    encoder.copy_buffer_to_buffer(
+        from.act,
+        from.normed as u64 * 4,
+        target,
+        bytes(logits),
+        bytes(values),
+    );
+    shared.queue.submit(Some(encoder.finish()));
+    let slice = target.slice(0..bytes(total));
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = shared.device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|_| gpu_err("readback map callback dropped"))?
+        .map_err(|e| gpu_err(format!("readback map failed: {e}")))?;
+    let inputs = {
+        let data = slice.get_mapped_range();
+        let floats: &[f32] = bytemuck::cast_slice(&data);
+        let topk = cfg.n_expert_used;
+        let mut picked = vec![0usize; topk];
+        let mut weights = vec![0.0f32; tokens * topk];
+        let mut ids = Vec::with_capacity(tokens * topk);
+        for (logits, weights) in floats[..logits]
+            .chunks_exact(cfg.n_expert)
+            .zip(weights.chunks_exact_mut(topk))
+        {
+            moe_route(logits, bias, topk, &mut picked, weights);
+            ids.extend(picked.iter().map(|&expert| expert as u32));
+        }
+        RoutedInputs {
+            ids,
+            weights,
+            x: floats[logits..].to_vec(),
+        }
+    };
+    target.unmap();
+    Ok(inputs)
+}
+
+/// Evaluate every routed expert of a prefill chunk on the CPU (each expert's
+/// rows are read once for all its tokens) and add the sums to the residuals.
+fn host_batch_experts(
+    shared: &Mimo2GpuShared,
+    exec: &mut GpuExecState,
+    host: &HostExperts,
+    layer: usize,
+    batch: &BatchOps,
+    inputs: &RoutedInputs,
+    len: usize,
+) -> Result<(), EngineError> {
+    let cfg = &shared.cfg;
+    let queue = &shared.queue;
+    let routes: Vec<RoutedExpert> = inputs
+        .ids
+        .iter()
+        .zip(&inputs.weights)
+        .enumerate()
+        .map(|(index, (&expert, &weight))| RoutedExpert {
+            token: (index / cfg.n_expert_used) as u32,
+            expert,
+            weight,
+        })
+        .collect();
+    host.touch(layer, &inputs.ids);
+    exec.cpu_out.resize(len * cfg.n_embd, 0.0);
+    host.evaluate(
+        layer,
+        &inputs.x,
+        &routes,
+        &mut exec.cpu_out,
+        &mut exec.eval_scratch,
+    )?;
+    let ones = vec![1.0f32; len];
+    write_bytes(queue, &batch.route_weights, 0, bytemuck::cast_slice(&ones));
+    write_bytes(
+        queue,
+        &batch.moe_tmp,
+        0,
+        bytemuck::cast_slice(&exec.cpu_out),
+    );
+    write_param(
+        queue,
+        &batch.raw.combine.param,
+        &CombineBatchParams {
+            n: cfg.n_embd as u32,
+            res_off: batch.layout.h,
+            tmp_stride: cfg.n_embd as u32,
+            topk: 1,
+            token_start: 0,
+            wave_tokens: len as u32,
+            _p0: 0,
+            _p1: 0,
+        },
+    );
+    let mut encoder = shared
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mimo2-batch-host-experts"),
+        });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("mimo2-batch-host-experts"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&shared.pipelines.combine_batch);
+        pass.set_bind_group(0, &batch.raw.combine.bg, &[]);
+        pass.dispatch_workgroups((cfg.n_embd as u32).div_ceil(256), len as u32, 1);
+    }
+    queue.submit(Some(encoder.finish()));
+    Ok(())
+}
+
+/// The VRAM expert cache as the target of host-tier promotions.
+struct CachedExperts<'a> {
+    shared: &'a Mimo2GpuShared,
+    raw: &'a RawOps,
+    cache: &'a mut ExpertCache,
+}
+
+impl VramExperts for CachedExperts<'_> {
+    fn slot_bytes(&self) -> u64 {
+        self.raw.slot_bytes
+    }
+
+    fn free_slots(&self) -> usize {
+        self.cache.free_slots()
+    }
+
+    fn cached_keys(&self) -> Vec<u32> {
+        self.cache.key_map.keys().copied().collect()
+    }
+
+    fn evict(&mut self, key: u32) {
+        self.cache.evict(key);
+    }
+
+    fn upload(&mut self, key: u32, layer: usize, view: ExpertView<'_>) -> Result<(), EngineError> {
+        let meta = self.shared.layers_data[layer]
+            .expert_meta
+            .as_ref()
+            .ok_or_else(|| gpu_err(format!("missing expert metadata for layer {layer}")))?;
+        let slot = self
+            .cache
+            .commit_miss(key)
+            .ok_or_else(|| gpu_err("no VRAM slot for a promoted expert"))?;
+        let (shard, local) = self.cache.location(slot);
+        let packed = std::num::NonZeroU64::new(self.raw.slot_bytes)
+            .and_then(|size| {
+                self.shared.queue.write_buffer_with(
+                    &self.raw.shards[shard as usize],
+                    local as u64 * self.raw.slot_bytes,
+                    size,
+                )
+            })
+            .ok_or_else(|| gpu_err("cannot stage an expert upload"))
+            .and_then(|mut target| {
+                pack_expert_slot(&mut target, meta, 0, view.gate, view.up, view.down)
+            });
+        if packed.is_err() {
+            self.cache.evict(key);
+            return packed;
+        }
+        self.cache.uploads += 1;
+        self.cache.uploaded_bytes += self.raw.slot_bytes;
+        Ok(())
+    }
+}
+
+/// Move the most used experts this pass computed on the CPU into VRAM.
+fn promote_experts(shared: &Mimo2GpuShared, exec: &mut GpuExecState) -> Result<(), EngineError> {
+    let (Some(host), Some(raw)) = (shared.host.as_ref(), shared.raw.as_ref()) else {
+        return Ok(());
+    };
+    let computed: Vec<u32> = exec
+        .cpu_experts
+        .iter()
+        .map(|&(layer, expert)| expert_key(&shared.cfg, layer, expert))
+        .collect();
+    host.promote(
+        &computed,
+        &mut CachedExperts {
+            shared,
+            raw,
+            cache: &mut exec.cache,
+        },
+    )
+}
+
 fn read_act_f32(
     shared: &Arc<Mimo2GpuShared>,
     exec: &mut GpuExecState,
@@ -5644,12 +5834,9 @@ fn read_act_f32(
     Ok(result)
 }
 
-/// Host-materialize the missed experts of one routed wave into `staging`.
-/// Pure with respect to the expert cache: callers publish/evict cache
-/// entries only after this returns `Ok`. When a host-RAM cache is present,
-/// hits are copied directly from the heap and misses wait for any in-flight
-/// background prefetch before falling back to mmap packing; successfully
-/// packed misses are inserted into the host cache.
+/// Host-materialize the missed experts of one routed wave into `staging`
+/// (streaming mode, i.e. without a host tier). Pure with respect to the expert
+/// cache: callers publish/evict cache entries only after this returns `Ok`.
 #[allow(clippy::too_many_arguments)]
 fn stage_missing_experts(
     gguf: &GgufFile,
@@ -5660,7 +5847,6 @@ fn stage_missing_experts(
     staging: &mut [u8],
     slot_bytes: u64,
     prefetch: bool,
-    host_cache: Option<&Arc<HostSlotCache>>,
 ) -> Result<(), EngineError> {
     let topk = top_idx.len();
     if keys.len() < topk || initial_hits.len() < topk {
@@ -5683,24 +5869,6 @@ fn stage_missing_experts(
     let mut to_pack = vec![false; topk];
     for rank in 0..topk {
         to_pack[rank] = initial_hits[rank].is_none();
-    }
-    if let Some(cache) = host_cache {
-        for rank in 0..topk {
-            if !to_pack[rank] {
-                continue;
-            }
-            let key = keys[rank];
-            let chunk = &mut staging[rank * stride..(rank + 1) * stride];
-            if cache.try_copy(key, chunk) {
-                to_pack[rank] = false;
-                continue;
-            }
-            if cache.wait_if_pending(key) && cache.try_copy(key, chunk) {
-                to_pack[rank] = false;
-                continue;
-            }
-            cache.note_miss();
-        }
     }
     if prefetch {
         use rayon::prelude::*;
@@ -5732,14 +5900,6 @@ fn stage_missing_experts(
         for (rank, chunk) in staging.chunks_mut(stride).take(topk).enumerate() {
             if to_pack[rank] {
                 pack_expert_slot(chunk, meta, top_idx[rank], gate_bytes, up_bytes, down_bytes)?;
-            }
-        }
-    }
-    if let Some(cache) = host_cache {
-        for rank in 0..topk {
-            if to_pack[rank] {
-                let chunk = &staging[rank * stride..(rank + 1) * stride];
-                cache.insert(keys[rank], chunk);
             }
         }
     }
@@ -6486,7 +6646,6 @@ mod tests {
 
     #[test]
     fn gpu_route_selection_matches_cpu_reference_and_ties() {
-        use crate::mimo2::ops::moe_route;
         if !crate::gpu::gpu_test_available() {
             eprintln!(
                 "skipping gpu_route_selection_matches_cpu_reference_and_ties: no GPU adapter"
@@ -6686,57 +6845,6 @@ mod tests {
     }
 
     #[test]
-    fn host_prefetcher_materializes_slots_bit_exact() {
-        let mut b = GgufBuilder::new();
-        add_f32(&mut b, "g", &[2, 2], &[1.0, 2.0, 3.0, 4.0]);
-        add_f32(&mut b, "u", &[2, 2], &[5.0, 6.0, 7.0, 8.0]);
-        add_f32(&mut b, "d", &[2, 2], &[9.0, 10.0, 11.0, 12.0]);
-        let gguf = Arc::new(GgufFile::from_bytes(b.build().unwrap()).unwrap());
-        let meta = ExpertLayerMeta {
-            gate_name: "g".into(),
-            up_name: "u".into(),
-            down_name: "d".into(),
-            gate_ty: GgmlType::F32,
-            down_ty: GgmlType::F32,
-            gate_rows: 1,
-            down_rows: 1,
-            gate_row_bytes: 8,
-            down_row_bytes: 8,
-            gate_row_words: 2,
-            down_row_words: 2,
-            gate_mat_words: 2,
-            gate_per_expert_bytes: 8,
-            up_per_expert_bytes: 8,
-            down_per_expert_bytes: 8,
-        };
-        let slot_bytes = align_up_u64((2 + 2 + 2) as u64 * 4, 256);
-        let cache = HostSlotCache::new(slot_bytes * 2, slot_bytes, 8).unwrap();
-        let prefetcher = Prefetcher::spawn(
-            Arc::clone(&gguf),
-            vec![Some(meta.clone())],
-            2,
-            Arc::clone(&cache),
-            slot_bytes,
-        );
-        prefetcher.request(vec![0, 1]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while cache.stats().prefetches < 2 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(cache.stats().prefetches, 2, "{:?}", cache.stats());
-        for expert in 0..2usize {
-            let mut got = vec![0u8; slot_bytes as usize];
-            assert!(cache.try_copy(expert as u32, &mut got));
-            let mut want = vec![0u8; slot_bytes as usize];
-            let gate = gguf.tensor_bytes("g").unwrap();
-            let up = gguf.tensor_bytes("u").unwrap();
-            let down = gguf.tensor_bytes("d").unwrap();
-            pack_expert_slot(&mut want, &meta, expert, gate, up, down).unwrap();
-            assert_eq!(got, want, "expert {expert}");
-        }
-    }
-
-    #[test]
     fn storage_limit_and_aux_count_helpers_are_exact() {
         assert!(check_storage_size("x", 100, 100, 100).is_ok());
         assert!(check_storage_size("x", 101, 100, 1000).is_err());
@@ -6922,7 +7030,6 @@ mod tests {
             &mut staging,
             slot_bytes,
             false,
-            None
         )
         .is_err());
         // The failed staging attempt must not publish keys or LRU state.
@@ -6945,7 +7052,6 @@ mod tests {
             &mut staging,
             slot_bytes,
             true,
-            None,
         )
         .unwrap();
         assert_eq!(cache.lookup_hit(0), None);
@@ -7032,20 +7138,6 @@ mod tests {
         assert_eq!(merged[0].experts.len(), 4);
         assert!(plan_batch_moe_waves(&route_ids, 4, 2, 1).is_err());
         assert!(plan_batch_moe_waves(&route_ids, 5, 2, 4).is_err());
-    }
-
-    #[test]
-    fn prefetch_claim_drop_releases_pending_claim() {
-        let cache = HostSlotCache::new(64, 64, 4).unwrap();
-        let claim = PrefetchClaim::begin(Arc::clone(&cache), 7).unwrap();
-        assert!(!cache.begin_prefetch(7), "claim must mark key pending");
-        drop(claim);
-        let data = [9u8; 64];
-        let claim = PrefetchClaim::begin(Arc::clone(&cache), 7).unwrap();
-        claim.finish(Some(&data));
-        let mut out = [0u8; 64];
-        assert!(cache.try_copy(7, &mut out));
-        assert_eq!(out, data);
     }
 
     #[test]

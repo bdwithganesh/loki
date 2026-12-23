@@ -226,9 +226,9 @@ pub const MAX_QWEN4_EXPERT_CACHE_MIB: u64 = 131_072;
 /// The runner is a hybrid: Q8_0/F32 dense weights, recurrent/attention state,
 /// GPU-side router softmax/top-k and indexer block selection, and a
 /// VRAM-resident routed-expert cache live on the GPU, while the 14 GiB PLE
-/// n-gram table stays in host RAM/mmap and is gathered by the CPU; expert
-/// cache eviction and host staging stay host-orchestrated using a compact
-/// router-index readback. Nothing here claims full-GPU execution.
+/// n-gram and token embedding tables stay in host RAM/mmap and are gathered by
+/// the CPU, and routed experts are loaded from host memory into a VRAM cache.
+/// Nothing here claims full-GPU execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Qwen4ExpGpuLayout {
     /// `"wgpu hybrid"`.
@@ -251,6 +251,11 @@ pub struct Qwen4ExpGpuLayout {
     pub expert_cache_slots: usize,
     /// Bytes per expert cache slot (gate + up + down for the largest layer).
     pub expert_slot_bytes: u64,
+    /// True when the GPU looks up, evicts and fetches cached experts itself;
+    /// false when the CPU stages them after a router readback per layer.
+    pub gpu_managed_experts: bool,
+    /// Host memory pinned for GPU-managed experts (zero when staged).
+    pub host_expert_bytes: u64,
     /// Total routed-expert weight bytes in the checkpoint (served from host
     /// mmap/RAM on cache misses and uploaded into a VRAM slot).
     pub routed_expert_bytes_total: u64,
@@ -260,7 +265,8 @@ pub struct Qwen4ExpGpuLayout {
     /// Activation/logits scratch arena bytes per runner slot at the configured
     /// context capacity (includes the `n_vocab` logits buffer).
     pub scratch_vram_bytes_per_slot: u64,
-    /// Active-expert staging buffer bytes per runner slot (top-k slots).
+    /// Active-expert staging buffer bytes per runner slot (top-k slots; zero
+    /// for GPU-managed experts, which are used in place).
     pub active_expert_bytes: u64,
     /// Batched-prefill active-expert staging buffer bytes per runner slot
     /// (`PREFILL_CHUNK_TOKENS * top-k` slots).

@@ -10,12 +10,13 @@
 //!   absorbed MLA attention, dense clamped SwiGLU, MoE router selection,
 //!   shared experts and rank-batched routed expert gate/up/down over raw
 //!   quantized weights.
-//! - Memory tiers: dense weights + GPU state + a bounded VRAM routed-expert
-//!   LRU cache, an explicit host-RAM packed-expert LRU cache (with optional
-//!   threaded read-ahead), and the mmap/OS page cache (NVMe-backed cold
-//!   experts). Routed experts are staged into a top-8 active buffer per layer.
-//! - On the CPU (host orchestration): expert-cache LRU decisions, host/RAM
-//!   staging, compact 8-word router-index readback per MoE layer, sampling and
+//! - Memory tiers: dense weights, GPU state and the most used routed experts in
+//!   VRAM; as many other experts as fit in a host-RAM tier (`host_experts`),
+//!   which the CPU evaluates in place; the rest is read from the checkpoint on
+//!   demand. With the host tier disabled every routed expert is staged from the
+//!   mapped file into a top-8 active buffer per layer and runs on the GPU.
+//! - On the CPU (host orchestration): expert selection from a compact router
+//!   readback per MoE layer, evaluation of host-tier experts, sampling and
 //!   the final logits readback. For a partial GPU prefix (`--gpu-layers N`)
 //!   the CPU tail executes layers `N..45` plus output head with the unchanged
 //!   CPU kernels (`Glm5NextCpuTailRunner`).
@@ -33,10 +34,17 @@ use wgpu::util::DeviceExt;
 use crate::glm5_next::config::{
     Glm5NextConfig, Glm5NextGpuLayout, Glm5NextSummary, MixerKind, HC_COUNT,
 };
+use crate::glm5_next::ops::moe_route;
 use crate::glm5_next::runner::Glm5NextCpuTailRunner;
 use crate::glm5_next::state::SlotState;
-use crate::gpu::create_gpu_device;
-use crate::mimo2::host_cache::{default_host_expert_cache_mib, HostCacheStats, HostSlotCache};
+use crate::gpu::{
+    create_gpu_device, fits_gemv4, gemv4_width, quant_gemv4_source, QUANT_SEGMENTS_WGSL,
+};
+use crate::gpu_awake::GpuKeepAwake;
+use crate::host_experts::{
+    default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
+    ExpertView, HostExperts, RoutedExpert, VramExperts,
+};
 use crate::mimo2::MAX_HOST_EXPERT_CACHE_MIB;
 use crate::EngineError;
 
@@ -171,6 +179,46 @@ fn readback_buffer(device: &wgpu::Device, label: &str, words: usize) -> wgpu::Bu
     })
 }
 
+/// `glm5_quant.wgsl` with its expert kernels instantiated per weight type.
+fn quant_shader_source() -> String {
+    let source = include_str!("../shaders/glm5_quant.wgsl");
+    let (common, experts) = source
+        .split_once("// ==== KIND kernels ====")
+        .expect("glm5_quant.wgsl has a KIND section");
+    let mut out = format!("{QUANT_SEGMENTS_WGSL}{common}");
+    for kind in ["q8_0", "q3k", "q4k", "q6k", "iq3_xxs", "iq4_xs"] {
+        out.push_str(&experts.replace("KIND", kind));
+    }
+    out
+}
+
+const GEMV4_ENTRIES: [&str; 9] = [
+    "gemv4_f32_32",
+    "gemv4_f32_64",
+    "gemv4_f32_128",
+    "gemv4_q8_0_32",
+    "gemv4_q8_0_64",
+    "gemv4_q8_0_128",
+    "gemv4_q6k_32",
+    "gemv4_q6k_64",
+    "gemv4_q6k_128",
+];
+
+const QUANT_ENTRIES: [&str; 12] = [
+    "experts_gate_up4_q8_0",
+    "experts_gate_up4_q3k",
+    "experts_gate_up4_q4k",
+    "experts_gate_up4_q6k",
+    "experts_gate_up4_iq3_xxs",
+    "experts_gate_up4_iq4_xs",
+    "experts_down4_q8_0",
+    "experts_down4_q3k",
+    "experts_down4_q4k",
+    "experts_down4_q6k",
+    "experts_down4_iq3_xxs",
+    "experts_down4_iq4_xs",
+];
+
 fn row_grid(rows: usize) -> (u32, u32) {
     (rows.min(65535) as u32, rows.div_ceil(65535).max(1) as u32)
 }
@@ -272,6 +320,41 @@ impl DenseKind {
             DenseKind::Q6K => "gemv_q6k",
             DenseKind::Iq3Xxs => "gemv_iq3_xxs",
             DenseKind::Iq4Xs => "gemv_iq4_xs",
+        }
+    }
+
+    /// Four-row dense kernel for a large projection, if this type has one.
+    fn gemv4_entry(self, rows: usize) -> Option<&'static str> {
+        let width = gemv4_width(rows);
+        match self {
+            DenseKind::F32 => Some(["gemv4_f32_32", "gemv4_f32_64", "gemv4_f32_128"][width]),
+            DenseKind::Q8_0 => Some(["gemv4_q8_0_32", "gemv4_q8_0_64", "gemv4_q8_0_128"][width]),
+            DenseKind::Q6K => Some(["gemv4_q6k_32", "gemv4_q6k_64", "gemv4_q6k_128"][width]),
+            _ => None,
+        }
+    }
+
+    fn gate_up4_entry(self) -> Option<&'static str> {
+        match self {
+            DenseKind::F32 => None,
+            DenseKind::Q8_0 => Some("experts_gate_up4_q8_0"),
+            DenseKind::Q3K => Some("experts_gate_up4_q3k"),
+            DenseKind::Q4K => Some("experts_gate_up4_q4k"),
+            DenseKind::Q6K => Some("experts_gate_up4_q6k"),
+            DenseKind::Iq3Xxs => Some("experts_gate_up4_iq3_xxs"),
+            DenseKind::Iq4Xs => Some("experts_gate_up4_iq4_xs"),
+        }
+    }
+
+    fn down4_entry(self) -> Option<&'static str> {
+        match self {
+            DenseKind::F32 => None,
+            DenseKind::Q8_0 => Some("experts_down4_q8_0"),
+            DenseKind::Q3K => Some("experts_down4_q3k"),
+            DenseKind::Q4K => Some("experts_down4_q4k"),
+            DenseKind::Q6K => Some("experts_down4_q6k"),
+            DenseKind::Iq3Xxs => Some("experts_down4_iq3_xxs"),
+            DenseKind::Iq4Xs => Some("experts_down4_iq4_xs"),
         }
     }
 
@@ -479,7 +562,9 @@ struct MoeW {
     gate_shexp: usize,
     up_shexp: usize,
     down_shexp: usize,
+    /// Word offset of the router bias in the aux buffer, and its values.
     router_bias: u32,
+    router_bias_values: Vec<f32>,
 }
 
 struct LayerW {
@@ -620,44 +705,50 @@ fn expert_meta_for_layer(
     })
 }
 
+/// Lay out one expert in `out` the way the GPU kernels address it.
+fn pack_expert_view(
+    meta: &ExpertMeta,
+    view: ExpertView<'_>,
+    out: &mut [u8],
+) -> Result<(), EngineError> {
+    let up_off = meta.up_off_words as usize * 4;
+    let down_off = meta.down_off_words as usize * 4;
+    for (offset, bytes) in [(0, view.gate), (up_off, view.up), (down_off, view.down)] {
+        out.get_mut(offset..offset + bytes.len())
+            .ok_or_else(|| {
+                EngineError::Inference(
+                    "glm5-next gpu: expert slot is smaller than its packed slices".into(),
+                )
+            })?
+            .copy_from_slice(bytes);
+    }
+    Ok(())
+}
+
 fn pack_expert_slot(
     gguf: &GgufFile,
     meta: &ExpertMeta,
     expert: usize,
     out: &mut [u8],
 ) -> Result<(), EngineError> {
-    let gate = gguf.tensor_bytes(&meta.gate.name)?;
-    let up = gguf.tensor_bytes(&meta.up.name)?;
-    let down = gguf.tensor_bytes(&meta.down.name)?;
-    let goff = expert
-        .checked_mul(meta.gate.sub_bytes)
-        .ok_or_else(|| EngineError::Inference("glm5-next gpu: gate slice overflow".into()))?;
-    let uoff = expert
-        .checked_mul(meta.up.sub_bytes)
-        .ok_or_else(|| EngineError::Inference("glm5-next gpu: up slice overflow".into()))?;
-    let doff = expert
-        .checked_mul(meta.down.sub_bytes)
-        .ok_or_else(|| EngineError::Inference("glm5-next gpu: down slice overflow".into()))?;
-    let gs = gate.get(goff..goff + meta.gate.sub_bytes).ok_or_else(|| {
-        EngineError::Inference("glm5-next gpu: gate expert slice out of range".into())
-    })?;
-    let us = up.get(uoff..uoff + meta.up.sub_bytes).ok_or_else(|| {
-        EngineError::Inference("glm5-next gpu: up expert slice out of range".into())
-    })?;
-    let ds = down.get(doff..doff + meta.down.sub_bytes).ok_or_else(|| {
-        EngineError::Inference("glm5-next gpu: down expert slice out of range".into())
-    })?;
-    let up_off = meta.up_off_words as usize * 4;
-    let down_off = meta.down_off_words as usize * 4;
-    if up_off + meta.up.sub_bytes > out.len() || down_off + meta.down.sub_bytes > out.len() {
-        return Err(EngineError::Inference(
-            "glm5-next gpu: expert slot is smaller than its packed slices".into(),
-        ));
-    }
-    out[..meta.gate.sub_bytes].copy_from_slice(gs);
-    out[up_off..up_off + meta.up.sub_bytes].copy_from_slice(us);
-    out[down_off..down_off + meta.down.sub_bytes].copy_from_slice(ds);
-    Ok(())
+    let slice = |info: &ExpertTensorInfo| -> Result<&[u8], EngineError> {
+        expert
+            .checked_mul(info.sub_bytes)
+            .and_then(|start| Some(start..start.checked_add(info.sub_bytes)?))
+            .and_then(|range| gguf.tensor_bytes(&info.name).ok()?.get(range))
+            .ok_or_else(|| {
+                EngineError::Inference(format!(
+                    "glm5-next gpu: expert {expert} of '{}' is out of range",
+                    info.name
+                ))
+            })
+    };
+    let view = ExpertView {
+        gate: slice(&meta.gate)?,
+        up: slice(&meta.up)?,
+        down: slice(&meta.down)?,
+    };
+    pack_expert_view(meta, view, out)
 }
 
 type ExpertKey = (usize, usize);
@@ -751,16 +842,42 @@ impl ExpertCache {
         self.chunks.iter().map(|c| c.size()).sum()
     }
 
+    /// Slot of a cached expert; counts the hit or miss.
+    fn touch(&mut self, key: ExpertKey) -> Option<usize> {
+        self.tick += 1;
+        let slot = self.map.get(&key).copied();
+        match slot {
+            Some(slot) => {
+                self.stamps[slot] = self.tick;
+                self.hits += 1;
+            }
+            None => self.misses += 1,
+        }
+        slot
+    }
+
+    fn free_slots(&self) -> usize {
+        self.keys.len() - self.map.len()
+    }
+
+    fn evict(&mut self, key: ExpertKey) {
+        if let Some(slot) = self.map.remove(&key) {
+            self.keys[slot] = None;
+            self.stamps[slot] = 0;
+        }
+    }
+
+    /// Slot for `key`, displacing the least recently used expert on a miss.
     fn acquire(&mut self, layer: usize, expert: usize) -> (usize, bool) {
         let key = (layer, expert);
-        self.tick += 1;
-        let tick = self.tick;
-        if let Some(&slot) = self.map.get(&key) {
-            self.stamps[slot] = tick;
-            self.hits += 1;
+        if let Some(slot) = self.touch(key) {
             return (slot, true);
         }
-        self.misses += 1;
+        (self.insert(key), false)
+    }
+
+    /// Assign a slot to an expert that is not cached.
+    fn insert(&mut self, key: ExpertKey) -> usize {
         let slot = if let Some(free) = self.keys.iter().position(|k| k.is_none()) {
             free
         } else {
@@ -779,8 +896,8 @@ impl ExpertCache {
         }
         self.keys[slot] = Some(key);
         self.map.insert(key, slot);
-        self.stamps[slot] = tick;
-        (slot, false)
+        self.stamps[slot] = self.tick;
+        slot
     }
 
     fn invalidate(&mut self) {
@@ -824,138 +941,6 @@ pub struct Glm5NextExpertCacheStats {
     pub host_misses: u64,
     pub host_prefetches: u64,
     pub host_resident: u32,
-}
-
-enum PrefetchMsg {
-    Keys(Vec<u32>),
-    Stop,
-}
-
-struct PrefetchClaim {
-    cache: Arc<HostSlotCache>,
-    key: u32,
-    finished: bool,
-}
-
-impl PrefetchClaim {
-    fn begin(cache: Arc<HostSlotCache>, key: u32) -> Option<Self> {
-        if !cache.begin_prefetch(key) {
-            return None;
-        }
-        Some(Self {
-            cache,
-            key,
-            finished: false,
-        })
-    }
-    fn finish(mut self, data: Option<&[u8]>) {
-        self.finished = true;
-        self.cache.finish_prefetch(self.key, data);
-    }
-}
-
-impl Drop for PrefetchClaim {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.cache.abort_prefetch(self.key);
-        }
-    }
-}
-
-struct Prefetcher {
-    tx: Mutex<Option<std::sync::mpsc::Sender<PrefetchMsg>>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-impl Prefetcher {
-    fn spawn(
-        gguf: Arc<GgufFile>,
-        metas: Vec<Option<ExpertMeta>>,
-        experts: usize,
-        cache: Arc<HostSlotCache>,
-        slot_bytes: usize,
-    ) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<PrefetchMsg>();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let handle = std::thread::Builder::new()
-            .name("glm5-host-prefetch".into())
-            .spawn(move || {
-                let mut temp = Vec::new();
-                let temp_ok = slot_bytes > 0 && temp.try_reserve_exact(slot_bytes).is_ok();
-                if temp_ok {
-                    temp.resize(slot_bytes, 0);
-                }
-                'worker: while let Ok(msg) = rx.recv() {
-                    if worker_stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    match msg {
-                        PrefetchMsg::Stop => break,
-                        PrefetchMsg::Keys(keys) => {
-                            for key in keys {
-                                if worker_stop.load(Ordering::Relaxed) {
-                                    break 'worker;
-                                }
-                                let Some(claim) = PrefetchClaim::begin(Arc::clone(&cache), key)
-                                else {
-                                    continue;
-                                };
-                                if !temp_ok || experts == 0 {
-                                    claim.finish(None);
-                                    continue;
-                                }
-                                let layer = (key as usize) / experts;
-                                let expert = (key as usize) % experts;
-                                let Some(meta) = metas.get(layer).and_then(|m| m.as_ref()) else {
-                                    claim.finish(None);
-                                    continue;
-                                };
-                                match pack_expert_slot(&gguf, meta, expert, &mut temp) {
-                                    Ok(()) => claim.finish(Some(&temp)),
-                                    Err(_) => claim.finish(None),
-                                }
-                            }
-                        }
-                    }
-                }
-            })
-            .ok();
-        Self {
-            tx: Mutex::new(Some(tx)),
-            stop,
-            handle: Mutex::new(handle),
-        }
-    }
-
-    fn request(&self, keys: Vec<u32>) {
-        if keys.is_empty() || self.stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(PrefetchMsg::Keys(keys));
-        }
-    }
-}
-
-impl Drop for Prefetcher {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        {
-            let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(PrefetchMsg::Stop);
-            }
-        }
-        let handle = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
-        }
-        let mut guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = None;
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1131,9 +1116,12 @@ fn build_scratch(cfg: &Glm5NextConfig, capacity: usize) -> Result<ScratchOffsets
     macro_rules! alloc {
         ($n:expr) => {{
             let off = to_u32_words(cur, "scratch arena")?;
-            cur = cur.checked_add($n as u64).ok_or_else(|| {
-                EngineError::Inference("glm5-next gpu: scratch size overflow".into())
-            })?;
+            // Offsets are vec4 aligned for the four-row kernels.
+            cur = cur
+                .checked_add(($n as u64).next_multiple_of(4))
+                .ok_or_else(|| {
+                    EngineError::Inference("glm5-next gpu: scratch size overflow".into())
+                })?;
             if cur > u32::MAX as u64 {
                 return Err(EngineError::UnsupportedFeature(
                     "glm5-next gpu: activation scratch arena exceeds u32 word offsets".into(),
@@ -1389,11 +1377,15 @@ impl<'a> Batch<'a> {
         let p = GemvParams::new(rows, cols, w_word_off, x_off, y_off);
         let d = &self.shared.dummy;
         let tables = &self.shared.tables;
+        let (entry, grid) = match kind.gemv4_entry(rows) {
+            Some(entry) if fits_gemv4(rows, cols, [x_off, y_off]) => (entry, row_grid(rows / 4)),
+            _ => (kind.gemv_entry(), row_grid(rows)),
+        };
         self.dispatch(
-            kind.gemv_entry(),
+            entry,
             &p.0,
             [weight, self.scratch, self.scratch, tables, d, d, d, d],
-            row_grid(rows),
+            grid,
         );
     }
 
@@ -1427,6 +1419,7 @@ impl<'a> Batch<'a> {
         active: &wgpu::Buffer,
         rows: usize,
         cols: usize,
+        gate_off_words: u32,
         up_off_words: u32,
         slot_words: u32,
         clamp: f32,
@@ -1434,18 +1427,22 @@ impl<'a> Batch<'a> {
         x_off: u32,
         y_off: u32,
     ) {
-        let p = GemvParams::new(rows, cols, 0, x_off, y_off)
+        let p = GemvParams::new(rows, cols, gate_off_words, x_off, y_off)
             .clamp(clamp)
             .w2_off(up_off_words)
             .rank_words(slot_words)
             .y_rank_stride(rows as u32);
         let d = &self.shared.dummy;
         let tables = &self.shared.tables;
+        let (entry, groups) = match kind.gate_up4_entry() {
+            Some(entry) if fits_gemv4(rows, cols, [x_off, y_off]) => (entry, rows / 4),
+            _ => (kind.gate_up_entry(), rows),
+        };
         self.dispatch(
-            kind.gate_up_entry(),
+            entry,
             &p.0,
             [active, self.scratch, self.scratch, tables, d, d, d, d],
-            (rows as u32, top_k as u32),
+            (groups as u32, top_k as u32),
         );
     }
 
@@ -1469,11 +1466,15 @@ impl<'a> Batch<'a> {
             .y_rank_stride(rows as u32);
         let d = &self.shared.dummy;
         let tables = &self.shared.tables;
+        let (entry, groups) = match kind.down4_entry() {
+            Some(entry) if fits_gemv4(rows, cols, [x_off, y_off]) => (entry, rows / 4),
+            _ => (kind.down_entry(), rows),
+        };
         self.dispatch(
-            kind.down_entry(),
+            entry,
             &p.0,
             [active, self.scratch, self.scratch, tables, d, d, d, d],
-            (rows as u32, top_k as u32),
+            (groups as u32, top_k as u32),
         );
     }
 
@@ -1913,7 +1914,6 @@ impl<'a> Batch<'a> {
         let s = self.scratch;
         let aux = &sh.aux;
         let d = &sh.dummy;
-        let hidden = cfg.n_embd;
         let shared_ff = cfg.moe.shared_ff;
         let w = &sh.dense[moe.gate_shexp];
         self.gemv(w.kind, &w.buf, w.rows, w.cols, 0, so.normed, so.gate_ff);
@@ -1943,16 +1943,18 @@ impl<'a> Batch<'a> {
             so.normed,
             so.router_logits,
         );
-        let p = OpParams::new()
-            .n(cfg.moe.experts)
-            .a(cfg.moe.used.max(1) as u32)
-            .off(0, so.router_logits)
-            .off(1, moe.router_bias)
-            .off(2, so.top_idx)
-            .off(3, so.top_w)
-            .f0(cfg.moe.scale);
-        self.ops("moe_route", p, [s, aux, s, s, d, d, d, d], (1, 1));
-        let _ = hidden;
+        // The host tier selects the experts on the CPU.
+        if sh.host.is_none() {
+            let p = OpParams::new()
+                .n(cfg.moe.experts)
+                .a(cfg.moe.used.max(1) as u32)
+                .off(0, so.router_logits)
+                .off(1, moe.router_bias)
+                .off(2, so.top_idx)
+                .off(3, so.top_w)
+                .f0(cfg.moe.scale);
+            self.ops("moe_route", p, [s, aux, s, s, d, d, d, d], (1, 1));
+        }
     }
 
     fn submit(&mut self) -> Result<(), EngineError> {
@@ -2445,8 +2447,10 @@ pub struct Glm5NextGpuShared {
     slot_bytes: usize,
     slot_words: u32,
     cache: Mutex<ExpertCache>,
-    host_cache: Option<Arc<HostSlotCache>>,
-    prefetcher: Option<Prefetcher>,
+    /// Host-RAM experts evaluated on the CPU; `None` streams misses to VRAM.
+    host: Option<HostExperts>,
+    /// Bridges the CPU phases of host-tier passes.
+    awake: Option<GpuKeepAwake>,
     layout_info: Glm5NextGpuLayout,
     uniform_arena: wgpu::Buffer,
     uniform_stride: u64,
@@ -2735,49 +2739,38 @@ impl Glm5NextGpuShared {
                 )));
             }
         }
-        // ---- host RAM cache sizing ----
-        let host_cache = if est.has_moe && est.slot_bytes > 0 {
-            let budget_mib = match options.host_expert_cache_mib {
-                Some(0) => 0,
-                Some(m) => m,
-                None => default_host_expert_cache_mib(),
-            };
-            if budget_mib == 0 {
-                None
-            } else {
-                let budget_bytes = mib(budget_mib);
-                let cap_slots =
-                    ((budget_bytes / est.slot_bytes as u64) as usize).min(est.total_keys);
-                if cap_slots == 0 {
-                    if options.host_expert_cache_mib.is_some() {
-                        return Err(EngineError::UnsupportedFeature(format!(
-                            "glm5-next gpu: --host-expert-cache-mib {budget_mib} is smaller than one packed expert slot ({} bytes)",
-                            est.slot_bytes
-                        )));
-                    }
-                    None
-                } else {
-                    match HostSlotCache::new(budget_bytes, est.slot_bytes as u64, est.total_keys) {
-                        Some(cache) => Some(cache),
-                        None => {
-                            if options.host_expert_cache_mib.is_some() {
-                                return Err(EngineError::UnsupportedFeature(
-                                    "glm5-next gpu: failed to allocate the requested host expert cache".into(),
-                                ));
-                            }
-                            None
-                        }
-                    }
-                }
-            }
-        } else {
-            if options.host_expert_cache_mib.is_some_and(|m| m > 0) {
-                return Err(EngineError::UnsupportedFeature(
-                    "glm5-next gpu: --host-expert-cache-mib requires routed experts on the GPU prefix".into(),
-                ));
-            }
-            None
-        };
+        // ---- host RAM tier: experts outside VRAM are evaluated on the CPU ----
+        let host_layers = (0..gpu_layers)
+            .map(|layer| {
+                (!cfg.is_dense(layer))
+                    .then(|| {
+                        ExpertLayer::split_tensors(
+                            &gguf,
+                            layer,
+                            cfg.n_embd,
+                            cfg.moe.ff,
+                            ExpertActivation::SiluClamped(cfg.clamp_exp[layer]),
+                        )
+                    })
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let explicit_host = options.host_expert_cache_mib.is_some_and(|m| m > 0);
+        let min_host_bytes = HostExperts::min_budget_bytes(&gguf, &host_layers)?;
+        if explicit_host && min_host_bytes == 0 {
+            return Err(EngineError::UnsupportedFeature(
+                "glm5-next gpu: --host-expert-cache-mib requires routed experts on the GPU prefix"
+                    .into(),
+            ));
+        }
+        let host_mib = options
+            .host_expert_cache_mib
+            .unwrap_or_else(default_host_expert_budget_mib);
+        if explicit_host && mib(host_mib) < min_host_bytes {
+            return Err(EngineError::UnsupportedFeature(format!(
+                "glm5-next gpu: --host-expert-cache-mib {host_mib} is smaller than one expert ({min_host_bytes} bytes)"
+            )));
+        }
 
         // ---- upload dense weights / aux tables / build pipelines ----
         // RAII scopes avoid leaking on an early `?` return; `check()` below
@@ -2953,11 +2946,11 @@ impl Glm5NextGpuShared {
                 let gate_shexp = add_matrix(&format!("{p}ffn_gate_shexp.weight"))?;
                 let up_shexp = add_matrix(&format!("{p}ffn_up_shexp.weight"))?;
                 let down_shexp = add_matrix(&format!("{p}ffn_down_shexp.weight"))?;
-                let bias = aux.push_f32(&read_vec(
+                let bias = read_vec(
                     gguf.as_ref(),
                     &format!("{p}exp_probs_b.bias"),
                     cfg.moe.experts,
-                )?);
+                )?;
                 let meta = expert_meta_for_layer(gguf.as_ref(), &cfg, layer)?;
                 (
                     None,
@@ -2966,7 +2959,8 @@ impl Glm5NextGpuShared {
                         gate_shexp,
                         up_shexp,
                         down_shexp,
-                        router_bias: bias,
+                        router_bias: aux.push_f32(&bias),
+                        router_bias_values: bias,
                     }),
                     Some(meta),
                 )
@@ -3041,18 +3035,20 @@ impl Glm5NextGpuShared {
             slot_bytes,
             max_buffer_bytes.min(max_storage_bind),
         )?;
-        let prefetch = options.prefetch && host_cache.is_some() && est.has_moe;
-        let prefetcher = if prefetch {
-            Some(Prefetcher::spawn(
-                Arc::clone(&gguf),
-                expert_metas.clone(),
-                cfg.moe.experts,
-                Arc::clone(host_cache.as_ref().unwrap()),
-                slot_bytes,
-            ))
+        // The CPU tail and the streaming path keep reading from the mapping.
+        let gguf = if mib(host_mib) >= min_host_bytes.max(1) && gpu_layers == cfg.text_layers {
+            release_mapping(&gguf, |_| false)?
         } else {
-            None
+            gguf
         };
+        let host = HostExperts::new(
+            Arc::clone(&gguf),
+            host_layers,
+            cfg.moe.experts,
+            mib(host_mib),
+            options.prefetch,
+        )?;
+        let prefetch = options.prefetch && host.is_some();
         let uniform_arena = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-glm5-uniform-arena"),
             size: arena_bytes,
@@ -3096,11 +3092,25 @@ impl Glm5NextGpuShared {
             label: Some("loki-glm5-gemv"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/glm5_gemv.wgsl").into()),
         });
+        let gemv4_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loki-glm5-gemv4"),
+            source: wgpu::ShaderSource::Wgsl(quant_gemv4_source(&["f32", "q8_0", "q6k"]).into()),
+        });
+        let quant_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loki-glm5-quant"),
+            source: wgpu::ShaderSource::Wgsl(quant_shader_source().into()),
+        });
         let ops_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("loki-glm5-ops"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/glm5_ops.wgsl").into()),
         });
         let mut pipes: HashMap<&'static str, wgpu::ComputePipeline> = HashMap::new();
+        for entry in GEMV4_ENTRIES {
+            pipes.insert(entry, make_pipe(&device, &layout, &gemv4_module, entry));
+        }
+        for entry in QUANT_ENTRIES {
+            pipes.insert(entry, make_pipe(&device, &layout, &quant_module, entry));
+        }
         for entry in [
             "gemv_q8_0",
             "gemv_f32",
@@ -3177,9 +3187,8 @@ impl Glm5NextGpuShared {
                 "glm5-next gpu: expert cache allocated size mismatch".into(),
             ));
         }
-        let host_layout_slots = host_cache.as_ref().map(|c| c.capacity_slots()).unwrap_or(0);
-        let host_layout_bytes = (host_layout_slots as u64).saturating_mul(slot_bytes as u64);
-        let _ = host_cache;
+        let host_layout_slots = host.as_ref().map_or(0, HostExperts::capacity);
+        let host_layout_bytes = host.as_ref().map_or(0, HostExperts::budget_bytes);
         let gpu_state_bytes_per_slot = state_bytes_per_slot;
         let total_state_bytes = (0..cfg.text_layers)
             .map(|layer| SlotState::layer_byte_size(&cfg, capacity, layer) as u64)
@@ -3224,9 +3233,9 @@ impl Glm5NextGpuShared {
                 "clamped SwiGLU, sigmoid MoE router top-8 selection with unbiased normalized weights, shared expert, rank-batched routed gate/up (fused clamped SwiGLU) and down over raw quantized expert slots, weighted combine".into(),
             ],
             cpu_ops: vec![
-                "expert-cache LRU decisions and host-to-VRAM expert staging (VRAM cache hits copied GPU-side, misses packed from host RAM LRU/mmap and uploaded)".into(),
-                "compact 8-word top-k router index readback per MoE layer to drive expert staging (weights stay on the GPU)".into(),
-                "threaded host-cache read-ahead hints from the previous token's routes".into(),
+                "routed experts outside the VRAM cache, evaluated in place from the host-RAM expert tier with the CPU kernels (missing experts are read from the checkpoint with parallel unbuffered I/O)".into(),
+                "frequency-based promotion of routed experts into the VRAM cache".into(),
+                "per-MoE-layer readback of the router selection and the expert input".into(),
                 "sampling, tokenizer, chat templating and the final logits readback".into(),
             ],
         };
@@ -3254,8 +3263,10 @@ impl Glm5NextGpuShared {
             slot_bytes,
             slot_words,
             cache: Mutex::new(cache),
-            host_cache,
-            prefetcher,
+            awake: host
+                .as_ref()
+                .and_then(|_| GpuKeepAwake::new(&device, &queue)),
+            host,
             layout_info,
             uniform_arena,
             uniform_stride,
@@ -3360,17 +3371,17 @@ impl Glm5NextGpuShared {
     fn cache_stats(&self) -> Glm5NextExpertCacheStats {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let host = self
-            .host_cache
+            .host
             .as_ref()
-            .map(|c| c.stats())
-            .unwrap_or_else(HostCacheStats::default);
+            .map(HostExperts::stats)
+            .unwrap_or_default();
         Glm5NextExpertCacheStats {
             vram_hits: cache.hits,
             vram_misses: cache.misses,
             uploads: cache.uploads,
             host_hits: host.hits,
             host_misses: host.misses,
-            host_prefetches: host.prefetches,
+            host_prefetches: host.warmed,
             host_resident: host.resident,
         }
     }
@@ -3392,7 +3403,7 @@ pub fn glm5_gpu_shared_label(layout: &Glm5NextGpuLayout) -> String {
         )
     };
     format!(
-        "{} (glm5-next {}: {} {}; {}; dense {:.2} GiB + aux {:.1} MiB + expert cache {} slots/{:.2} GiB in VRAM, host cache {} slots/{:.2} GiB, GPU routing)",
+        "{} (glm5-next {}: {} {}; {}; dense {:.2} GiB + aux {:.1} MiB + expert cache {} slots/{:.2} GiB in VRAM, host tier {} experts/{:.2} GiB (CPU-evaluated), GPU routing)",
         kind,
         kind,
         layout.adapter,
@@ -3455,6 +3466,19 @@ fn read_words_from_inner(
     count: usize,
     rb: &wgpu::Buffer,
 ) -> Result<Vec<u32>, EngineError> {
+    read_regions(device, queue, src, &[(src_word_off, count)], rb)
+}
+
+/// Read several `(word offset, word count)` regions of `src`, concatenated,
+/// with a single map.
+fn read_regions(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src: &wgpu::Buffer,
+    regions: &[(u32, usize)],
+    rb: &wgpu::Buffer,
+) -> Result<Vec<u32>, EngineError> {
+    let count: usize = regions.iter().map(|&(_, count)| count).sum();
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -3465,19 +3489,26 @@ fn read_words_from_inner(
             rb.size()
         )));
     }
-    let src_off = src_word_off as u64 * 4;
-    if src_off + bytes > src.size() {
-        return Err(EngineError::Inference(format!(
-            "glm5-next gpu: readback range [{src_off}, {}) exceeds scratch buffer {} bytes",
-            src_off + bytes,
-            src.size()
-        )));
+    for &(offset, count) in regions {
+        let end = (offset as u64 + count as u64) * 4;
+        if end > src.size() {
+            return Err(EngineError::Inference(format!(
+                "glm5-next gpu: readback range [{}, {end}) exceeds scratch buffer {} bytes",
+                offset as u64 * 4,
+                src.size()
+            )));
+        }
     }
     let scopes = DeviceErrorScopes::new(device);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("loki-glm5-readback"),
     });
-    encoder.copy_buffer_to_buffer(src, src_off, rb, 0, bytes);
+    let mut at = 0;
+    for &(offset, count) in regions {
+        let bytes = count as u64 * 4;
+        encoder.copy_buffer_to_buffer(src, offset as u64 * 4, rb, at, bytes);
+        at += bytes;
+    }
     queue.submit(Some(encoder.finish()));
     let _ = device.poll(wgpu::Maintain::Wait);
     let scope_result = scopes.finish();
@@ -3526,7 +3557,6 @@ fn stage_and_encode_experts(
     layer: usize,
     meta: &ExpertMeta,
     ids: &[u32],
-    last_routes: &mut Vec<u32>,
 ) -> Result<(), EngineError> {
     let cfg = &shared.cfg;
     let experts = cfg.moe.experts;
@@ -3543,7 +3573,6 @@ fn stage_and_encode_experts(
                 "glm5-next gpu: routed expert {id} out of range {experts} at layer {layer}"
             )));
         }
-        last_routes.push((layer * experts + id as usize) as u32);
     }
     let slot_bytes = shared.slot_bytes;
     if staging.len() != top_k * slot_bytes {
@@ -3588,25 +3617,7 @@ fn stage_and_encode_experts(
                 if !is_miss[rank] {
                     return Ok(());
                 }
-                let expert = ids[rank] as usize;
-                let key = (layer * experts + expert) as u32;
-                let mut have = false;
-                if let Some(hc) = &shared.host_cache {
-                    if hc.try_copy(key, chunk) {
-                        have = true;
-                    } else {
-                        hc.note_miss();
-                        if hc.wait_if_pending(key) && hc.try_copy(key, chunk) {
-                            have = true;
-                        }
-                    }
-                }
-                if !have {
-                    pack_expert_slot(shared.gguf.as_ref(), meta, expert, chunk)?;
-                    if let Some(hc) = &shared.host_cache {
-                        let _ = hc.insert(key, chunk);
-                    }
-                }
+                pack_expert_slot(shared.gguf.as_ref(), meta, ids[rank] as usize, chunk)?;
                 Ok(())
             },
         );
@@ -3650,12 +3661,12 @@ fn stage_and_encode_experts(
         cache.uploads += miss_count as u64;
         cache.uploaded_bytes += miss_count as u64 * slot_bytes as u64;
     }
-    let top_k_u = top_k as u32;
     rb.experts_gate_up(
         meta.gate.kind,
         active,
         meta.gate.rows_per_expert,
         meta.gate.cols,
+        0,
         meta.up_off_words,
         shared.slot_words,
         cfg.clamp_exp[layer],
@@ -3675,39 +3686,210 @@ fn stage_and_encode_experts(
         so.exp_down,
         cfg.moe.ff as u32,
     );
-    let hidden = cfg.n_embd;
-    let d = &shared.dummy;
-    let p = OpParams::new()
-        .n(hidden)
-        .a(top_k_u)
-        .off(0, so.shared_out)
-        .off(1, so.exp_down)
-        .off(2, so.top_w)
-        .off(3, so.ffn_out);
-    rb.ops(
-        "moe_combine",
-        p,
-        [scratch, scratch, scratch, scratch, d, d, d, d],
-        (grid_ceil(hidden, 256), 1),
-    );
-    let p = OpParams::new()
-        .n(hidden)
-        .off(0, so.stack)
-        .off(1, so.ffn_out)
-        .off(2, so.hc_post)
-        .off(3, so.hc_comb);
-    rb.ops(
-        "hc_combine",
-        p,
-        [scratch, scratch, scratch, scratch, d, d, d, d],
-        (grid_ceil(hidden, 256), 1),
-    );
+    combine_experts(&mut rb, scratch, so, top_k);
     let submit = rb.submit();
     if let Err(error) = submit {
         cache.invalidate();
         return Err(error);
     }
     Ok(())
+}
+
+/// Add the shared expert and `count` weighted expert outputs to the residual
+/// streams.
+fn combine_experts(
+    batch: &mut Batch<'_>,
+    scratch: &wgpu::Buffer,
+    so: ScratchOffsets,
+    count: usize,
+) {
+    let hidden = batch.shared.cfg.n_embd;
+    let d = &batch.shared.dummy;
+    let p = OpParams::new()
+        .n(hidden)
+        .a(count as u32)
+        .off(0, so.shared_out)
+        .off(1, so.exp_down)
+        .off(2, so.top_w)
+        .off(3, so.ffn_out);
+    batch.ops(
+        "moe_combine",
+        p,
+        [scratch, scratch, scratch, scratch, d, d, d, d],
+        (grid_ceil(hidden, 256), 1),
+    );
+    batch.hc_combine(so, so.ffn_out);
+}
+
+/// Router selection and expert input of one MoE layer.
+struct RoutedInputs {
+    ids: Vec<u32>,
+    weights: Vec<f32>,
+    x: Vec<f32>,
+}
+
+/// Evaluate the routed experts of one layer: VRAM-cached experts on the GPU,
+/// the others on the CPU from the host tier. Returns the batch that adds their
+/// weighted sum to the residual streams.
+fn hybrid_experts<'a>(
+    shared: &'a Glm5NextGpuShared,
+    host: &HostExperts,
+    scratch: &'a wgpu::Buffer,
+    gpu_id: u64,
+    so: ScratchOffsets,
+    layer: usize,
+    inputs: &RoutedInputs,
+    exec: &mut HostExec,
+) -> Result<Batch<'a>, EngineError> {
+    let cfg = &shared.cfg;
+    let hidden = cfg.n_embd;
+    let meta = shared.expert_metas[layer].as_ref().ok_or_else(|| {
+        EngineError::Inference(format!("missing routed-expert metadata for layer {layer}"))
+    })?;
+    host.touch(layer, &inputs.ids);
+    let mut weights: Vec<f32> = Vec::with_capacity(inputs.ids.len());
+    let mut routes: Vec<RoutedExpert> = Vec::with_capacity(inputs.ids.len());
+    {
+        let mut cache = shared
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut batch = Batch::new(shared, gpu_id, scratch);
+        for (&expert, &weight) in inputs.ids.iter().zip(&inputs.weights) {
+            let Some(slot) = cache.touch((layer, expert as usize)) else {
+                exec.computed
+                    .push((layer * cfg.moe.experts) as u32 + expert);
+                routes.push(RoutedExpert {
+                    token: 0,
+                    expert,
+                    weight,
+                });
+                continue;
+            };
+            let (shard, offset) = cache.slot_location(slot);
+            let base = (offset / 4) as u32;
+            let rank = weights.len();
+            let act = so.exp_h + (rank * cfg.moe.ff) as u32;
+            batch.experts_gate_up(
+                meta.gate.kind,
+                &cache.chunks[shard],
+                meta.gate.rows_per_expert,
+                meta.gate.cols,
+                base,
+                meta.up_off_words,
+                shared.slot_words,
+                cfg.clamp_exp[layer],
+                1,
+                so.normed,
+                act,
+            );
+            batch.experts_down(
+                meta.down.kind,
+                &cache.chunks[shard],
+                meta.down.rows_per_expert,
+                meta.down.cols,
+                base + meta.down_off_words,
+                shared.slot_words,
+                1,
+                act,
+                so.exp_down + (rank * hidden) as u32,
+                cfg.moe.ff as u32,
+            );
+            weights.push(weight);
+        }
+        if !weights.is_empty() {
+            batch.submit()?;
+        }
+    }
+    if !routes.is_empty() {
+        exec.out.resize(hidden, 0.0);
+        host.evaluate(layer, &inputs.x, &routes, &mut exec.out, &mut exec.scratch)?;
+        // The CPU sum joins the combine as one more unit-weight expert.
+        shared.queue.write_buffer(
+            scratch,
+            (so.exp_down as u64 + (weights.len() * hidden) as u64) * 4,
+            bytemuck::cast_slice(&exec.out),
+        );
+        weights.push(1.0);
+    }
+    shared
+        .queue
+        .write_buffer(scratch, so.top_w as u64 * 4, bytemuck::cast_slice(&weights));
+    let mut batch = Batch::new(shared, gpu_id, scratch);
+    combine_experts(&mut batch, scratch, so, weights.len());
+    Ok(batch)
+}
+
+/// Per-runner buffers of the CPU-evaluated experts.
+#[derive(Default)]
+struct HostExec {
+    /// Keys the current pass evaluated on the CPU.
+    computed: Vec<u32>,
+    out: Vec<f32>,
+    scratch: EvalScratch,
+}
+
+/// The VRAM expert cache as the target of host-tier promotions.
+struct CachedExperts<'a> {
+    shared: &'a Glm5NextGpuShared,
+    cache: &'a mut ExpertCache,
+}
+
+impl CachedExperts<'_> {
+    fn key(&self, key: u32) -> ExpertKey {
+        let experts = self.shared.cfg.moe.experts;
+        (key as usize / experts, key as usize % experts)
+    }
+}
+
+impl VramExperts for CachedExperts<'_> {
+    fn slot_bytes(&self) -> u64 {
+        self.cache.slot_bytes as u64
+    }
+
+    fn free_slots(&self) -> usize {
+        self.cache.free_slots()
+    }
+
+    fn cached_keys(&self) -> Vec<u32> {
+        let experts = self.shared.cfg.moe.experts;
+        self.cache
+            .map
+            .keys()
+            .map(|&(layer, expert)| (layer * experts + expert) as u32)
+            .collect()
+    }
+
+    fn evict(&mut self, key: u32) {
+        let key = self.key(key);
+        self.cache.evict(key);
+    }
+
+    fn upload(&mut self, key: u32, layer: usize, view: ExpertView<'_>) -> Result<(), EngineError> {
+        let meta = self.shared.expert_metas[layer].as_ref().ok_or_else(|| {
+            EngineError::Inference(format!("missing routed-expert metadata for layer {layer}"))
+        })?;
+        let key = self.key(key);
+        let slot = self.cache.insert(key);
+        let (shard, offset) = self.cache.slot_location(slot);
+        let packed = std::num::NonZeroU64::new(meta.slot_bytes as u64)
+            .and_then(|size| {
+                self.shared
+                    .queue
+                    .write_buffer_with(&self.cache.chunks[shard], offset, size)
+            })
+            .ok_or_else(|| {
+                EngineError::Inference("glm5-next gpu: cannot stage an expert upload".into())
+            })
+            .and_then(|mut target| pack_expert_view(meta, view, &mut target));
+        if packed.is_err() {
+            self.cache.evict(key);
+            return packed;
+        }
+        self.cache.uploads += 1;
+        self.cache.uploaded_bytes += meta.slot_bytes as u64;
+        Ok(())
+    }
 }
 
 /// GPU/hybrid runner for one sequence slot of GLM-5.3-Flash.
@@ -3725,7 +3907,7 @@ pub struct Glm5NextGpuRunner {
     logits_rb: wgpu::Buffer,
     stack_rb: wgpu::Buffer,
     staging: Vec<u8>,
-    last_routes: Vec<u32>,
+    host_exec: HostExec,
     fail_next_readback: Cell<bool>,
     fail_next_gpu_op: Cell<bool>,
 }
@@ -3786,7 +3968,11 @@ impl Glm5NextGpuRunner {
         let scratch = storage_rw(device, "loki-glm5-scratch", scratch_bytes);
         let state = storage_rw(device, "loki-glm5-state", state_words * 4);
         let active_experts = storage_rw(device, "loki-glm5-active-experts", active_bytes);
-        let router_rb = readback_buffer(device, "loki-glm5-router-rb", top_k);
+        let router_rb = readback_buffer(
+            device,
+            "loki-glm5-router-rb",
+            top_k.max(cfg.moe.experts + cfg.n_embd),
+        );
         let logits_rb = readback_buffer(device, "loki-glm5-logits-rb", cfg.n_vocab);
         let stack_rb = readback_buffer(
             device,
@@ -3808,11 +3994,13 @@ impl Glm5NextGpuRunner {
             return Err(scope_failure(errors, "allocating runner state"));
         }
         drop(scopes);
-        let staging = if shared.layout_info.active_expert_bytes_per_slot > 0 {
-            vec![0u8; top_k * shared.slot_bytes]
-        } else {
-            Vec::new()
-        };
+        // Only the streaming path packs experts into the staging arena.
+        let staging =
+            if shared.host.is_none() && shared.layout_info.active_expert_bytes_per_slot > 0 {
+                vec![0u8; top_k * shared.slot_bytes]
+            } else {
+                Vec::new()
+            };
         let mut runner = Self {
             gpu_id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
             shared,
@@ -3827,7 +4015,7 @@ impl Glm5NextGpuRunner {
             logits_rb,
             stack_rb,
             staging,
-            last_routes: Vec::new(),
+            host_exec: HostExec::default(),
             fail_next_readback: Cell::new(false),
             fail_next_gpu_op: Cell::new(false),
         };
@@ -3888,7 +4076,7 @@ impl Glm5NextGpuRunner {
             batch.submit()?;
             self.pos = 0;
             self.tokens.clear();
-            self.last_routes.clear();
+            self.host_exec.computed.clear();
             Ok(())
         })();
         let scope_result = scopes.finish();
@@ -4139,6 +4327,11 @@ impl Glm5NextGpuRunner {
         let active = &self.active_experts;
         let aux = &shared.aux;
         let d = &shared.dummy;
+        if let Some(host) = &shared.host {
+            host.begin_pass();
+        }
+        self.host_exec.computed.clear();
+        let _awake = shared.awake.as_ref().map(GpuKeepAwake::hold);
         let mut batch = Batch::new(&shared, self.gpu_id, scratch);
         if self.fail_next_gpu_op.replace(false) {
             batch.copy_before(scratch, 0, scratch, 0, scratch.size().saturating_add(4));
@@ -4199,6 +4392,40 @@ impl Glm5NextGpuRunner {
                         "glm5-next gpu: injected router-index readback failure".into(),
                     ));
                 }
+                if let Some(host) = &shared.host {
+                    let words = read_regions(
+                        &shared.device,
+                        &shared.queue,
+                        scratch,
+                        &[(so.router_logits, cfg.moe.experts), (so.normed, hidden)],
+                        &self.router_rb,
+                    )?;
+                    let (logits, x) =
+                        bytemuck::cast_slice::<u32, f32>(&words).split_at(cfg.moe.experts);
+                    let (experts, weights) = moe_route(
+                        logits,
+                        &moe.router_bias_values,
+                        cfg.moe.used.max(1),
+                        cfg.moe.scale,
+                        cfg.moe.weights_norm,
+                    );
+                    let inputs = RoutedInputs {
+                        ids: experts.iter().map(|&expert| expert as u32).collect(),
+                        weights,
+                        x: x.to_vec(),
+                    };
+                    batch = hybrid_experts(
+                        &shared,
+                        host,
+                        scratch,
+                        self.gpu_id,
+                        so,
+                        layer,
+                        &inputs,
+                        &mut self.host_exec,
+                    )?;
+                    continue;
+                }
                 let ids = read_words_from_inner(
                     &shared.device,
                     &shared.queue,
@@ -4222,7 +4449,6 @@ impl Glm5NextGpuRunner {
                     layer,
                     meta,
                     &ids,
-                    &mut self.last_routes,
                 )?;
                 batch = Batch::new(&shared, self.gpu_id, scratch);
             }
@@ -4295,13 +4521,18 @@ impl Glm5NextGpuRunner {
         }
         self.pos = pos + 1;
         self.tokens.push(token);
-        if let Some(pf) = &shared.prefetcher {
-            if !self.last_routes.is_empty() {
-                let hints = std::mem::take(&mut self.last_routes);
-                pf.request(hints);
-            }
-        } else {
-            self.last_routes.clear();
+        if let Some(host) = &shared.host {
+            let mut cache = shared
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            host.promote(
+                &self.host_exec.computed,
+                &mut CachedExperts {
+                    shared: &shared,
+                    cache: &mut cache,
+                },
+            )?;
         }
         Ok(out_stack)
     }
@@ -5080,6 +5311,160 @@ mod tests {
                     want_w[i]
                 );
             }
+        }
+    }
+
+    /// Random blocks of `ty` whose scale fields are finite.
+    fn random_rows(ty: GgmlType, rows: usize, cols: usize, state: &mut u64) -> Vec<u8> {
+        let block = ty.block_size() as usize;
+        let size = ty.type_size() as usize;
+        let scale_at: &[usize] = match ty {
+            GgmlType::Q8_0 | GgmlType::IQ3_XXS | GgmlType::IQ4_XS => &[0],
+            GgmlType::Q3_K => &[108],
+            GgmlType::Q4_K => &[0, 2],
+            GgmlType::Q6_K => &[208],
+            other => panic!("no test blocks for {other:?}"),
+        };
+        let mut out = Vec::with_capacity(rows * cols / block * size);
+        for _ in 0..rows * cols / block {
+            let start = out.len();
+            out.extend((0..size).map(|_| (lcg(state) * 128.0) as i8 as u8));
+            for &at in scale_at {
+                // f16 in [2^-9, 2^-8)
+                let bits = 0x1800u16 | ((lcg(state) * 512.0) as i32 & 0x3ff) as u16;
+                out[start + at..start + at + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn gpu_four_row_kernels_match_cpu_rows() {
+        let Some(t) = TestGpu::new("gpu_four_row_kernels_match_cpu_rows") else {
+            return;
+        };
+        let module = t.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loki-glm5-test-quant"),
+            source: wgpu::ShaderSource::Wgsl(quant_shader_source().into()),
+        });
+        let gemv4 = t.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loki-glm5-test-gemv4"),
+            source: wgpu::ShaderSource::Wgsl(quant_gemv4_source(&["f32", "q8_0", "q6k"]).into()),
+        });
+        let tables = table_words();
+        let table_buf = storage_rw(&t.device, "q-tables", tables.len() as u64 * 4);
+        write_words(&table_buf, &t.queue, &tables);
+        let (rows, cols, ranks) = (8usize, 768usize, 2usize);
+        let mut state = 77u64;
+        let x: Vec<f32> = (0..ranks * cols).map(|_| lcg(&mut state)).collect();
+        for ty in [
+            GgmlType::Q8_0,
+            GgmlType::Q3_K,
+            GgmlType::Q4_K,
+            GgmlType::Q6_K,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ4_XS,
+        ] {
+            let kind = DenseKind::from_ggml(ty).unwrap();
+            // Rows of odd word-unaligned blocks are padded in no container, so
+            // use a column count whose rows are whole words.
+            let cols = if kind.row_words(cols).is_ok() {
+                cols
+            } else {
+                512
+            };
+            let row_bytes = kind.row_bytes(cols).unwrap();
+            // Per rank: gate rows, then up rows.
+            let bytes = random_rows(ty, ranks * 2 * rows, cols, &mut state);
+            let row = |index: usize, x: &[f32]| -> f32 {
+                let bytes = &bytes[index * row_bytes..(index + 1) * row_bytes];
+                loki_gguf::quant::dot_row(ty, bytes, x).unwrap()
+            };
+            let weights = storage_init(&t.device, "q-weights", &bytes);
+            let mut words = f32_words(&x);
+            words.resize(ranks * 768 + 64, 0);
+            let sbuf = storage_rw(&t.device, "q-scratch", words.len() as u64 * 4);
+            let y_off = (ranks * 768) as u32;
+            let d = &t.dummy;
+            let check = |module: &wgpu::ShaderModule,
+                         entry: &'static str,
+                         p: GemvParams,
+                         grid,
+                         want: Vec<f32>| {
+                write_words(&sbuf, &t.queue, &words);
+                t.run(
+                    module,
+                    entry,
+                    &p.0,
+                    [&weights, &sbuf, &sbuf, &table_buf, d, d, d, d],
+                    grid,
+                );
+                let got = t.read_f32(&sbuf, y_off, want.len());
+                let peak = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+                for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (got - want).abs() <= 2e-4 * peak,
+                        "{entry} value {i}: {got} vs {want}"
+                    );
+                }
+            };
+            let words_per_rank = (2 * rows * row_bytes / 4) as u32;
+            if kind.gemv4_entry(rows).is_some() {
+                for lanes in crate::gpu::GEMV4_LANES {
+                    let entry = GEMV4_ENTRIES
+                        .into_iter()
+                        .find(|e| *e == format!("gemv4_{}_{lanes}", kind.label()))
+                        .unwrap();
+                    check(
+                        &gemv4,
+                        entry,
+                        GemvParams::new(rows, cols, words_per_rank, 0, y_off),
+                        (rows as u32 / 4, 1),
+                        (0..rows).map(|r| row(2 * rows + r, &x[..cols])).collect(),
+                    );
+                }
+            }
+            for limit in [0.0f32, 0.05] {
+                let mut want = Vec::new();
+                for rank in 0..ranks {
+                    for r in 0..rows {
+                        let mut g = row(2 * rank * rows + r, &x[..cols]);
+                        let mut u = row((2 * rank + 1) * rows + r, &x[..cols]);
+                        if limit > 0.0 {
+                            g = g.min(limit);
+                            u = u.clamp(-limit, limit);
+                        }
+                        want.push(g / (1.0 + (-g).exp()) * u);
+                    }
+                }
+                check(
+                    &module,
+                    kind.gate_up4_entry().unwrap(),
+                    GemvParams::new(rows, cols, 0, 0, y_off)
+                        .clamp(limit)
+                        .w2_off(words_per_rank / 2)
+                        .rank_words(words_per_rank)
+                        .y_rank_stride(rows as u32),
+                    (rows as u32 / 4, ranks as u32),
+                    want,
+                );
+            }
+            check(
+                &module,
+                kind.down4_entry().unwrap(),
+                GemvParams::new(rows, cols, 0, 0, y_off)
+                    .rank_words(words_per_rank)
+                    .x_rank_stride(cols as u32)
+                    .y_rank_stride(rows as u32),
+                (rows as u32 / 4, ranks as u32),
+                (0..ranks)
+                    .flat_map(|rank| {
+                        let x = &x[rank * cols..(rank + 1) * cols];
+                        (0..rows).map(move |r| (2 * rank * rows + r, x))
+                    })
+                    .map(|(index, x)| row(index, x))
+                    .collect(),
+            );
         }
     }
 

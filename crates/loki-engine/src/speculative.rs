@@ -44,14 +44,17 @@ pub const GATE_PROFIT_MARGIN_STRONG: f64 = 1.05;
 
 /// Speculative decoding mode.
 ///
-/// `Off` is the default: speculation is opt-in because even with adaptive
-/// gating an occasional unproductive probe adds measurable overhead to short
-/// non-repetitive prompts.
+/// None of the modes changes the output. By default only models with their own
+/// next-token prediction speculate; the other drafters are opt-in because even
+/// with adaptive gating an occasional unproductive probe adds measurable overhead
+/// to short non-repetitive prompts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeculativeMode {
-    /// Never speculate; decode exactly as before.
+    /// `Mtp` if the model and its backend support it, otherwise `Off`.
     #[default]
+    Default,
+    /// Never speculate.
     Off,
     /// Prompt-lookup drafting, or the draft GGUF model when `draft_model` is
     /// configured.
@@ -60,23 +63,36 @@ pub enum SpeculativeMode {
     Prompt,
     /// Draft GGUF model (`draft_model` is required).
     Draft,
+    /// Multi-token prediction: the model's own next-token prediction block plus
+    /// lookup of repeated text (Qwen4 on the GPU). Applies to every request, see
+    /// [`crate::lookahead`].
+    Mtp,
 }
 
 impl SpeculativeMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            SpeculativeMode::Default => "default",
             SpeculativeMode::Off => "off",
             SpeculativeMode::Auto => "auto",
             SpeculativeMode::Prompt => "prompt",
             SpeculativeMode::Draft => "draft",
+            SpeculativeMode::Mtp => "mtp",
         }
+    }
+
+    /// Whether the caller asked for speculation, as opposed to accepting it.
+    pub fn is_requested(self) -> bool {
+        !matches!(self, SpeculativeMode::Default | SpeculativeMode::Off)
     }
 
     /// Parse a mode name (case-insensitive). Accepts `prompt-lookup` / `lookup`
     /// as aliases for `prompt`.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(SpeculativeMode::Default),
             "off" | "none" | "disabled" => Some(SpeculativeMode::Off),
+            "mtp" => Some(SpeculativeMode::Mtp),
             "auto" => Some(SpeculativeMode::Auto),
             "prompt" | "lookup" | "prompt-lookup" | "prompt_lookup" => {
                 Some(SpeculativeMode::Prompt)
@@ -370,7 +386,9 @@ mod tests {
     #[test]
     fn mode_parsing_and_display() {
         for (s, m) in [
+            ("default", SpeculativeMode::Default),
             ("off", SpeculativeMode::Off),
+            ("mtp", SpeculativeMode::Mtp),
             ("AUTO", SpeculativeMode::Auto),
             ("prompt", SpeculativeMode::Prompt),
             ("prompt-lookup", SpeculativeMode::Prompt),
@@ -380,7 +398,10 @@ mod tests {
             assert_eq!(m.as_str(), m.to_string());
         }
         assert_eq!(SpeculativeMode::parse("bogus"), None);
-        assert_eq!(SpeculativeMode::default(), SpeculativeMode::Off);
+        assert_eq!(SpeculativeMode::default(), SpeculativeMode::Default);
+        assert!(!SpeculativeMode::Default.is_requested());
+        assert!(!SpeculativeMode::Off.is_requested());
+        assert!(SpeculativeMode::Mtp.is_requested());
     }
 
     #[test]

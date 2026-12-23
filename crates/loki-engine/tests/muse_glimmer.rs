@@ -1578,7 +1578,10 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
     assert_eq!(hsum.kv_bytes_gpu_total, hsum.kv_bytes_gpu * 2);
     assert_eq!(hsum.kv_bytes_cpu, spec.state_bytes(128) - hsum.kv_bytes_gpu);
     assert_eq!(hsum.kv_bytes_total_per_slot, spec.state_bytes(128));
-    assert!(hsum.embedding_on_gpu);
+    assert!(
+        !hsum.embedding_on_gpu,
+        "one row per token is read on the host"
+    );
     assert!(!hsum.output_head_on_gpu);
     assert!(hsum.dense_weight_bytes > 0);
     assert!(hsum.scratch_vram_bytes_per_slot > 0);
@@ -2103,6 +2106,13 @@ fn gpu_planner_matrix_and_head_buffer_limits() {
     let head_cfg = MuseGlimmerConfig::from_gguf(&head_gguf).unwrap();
     let embed_len = head_gguf.tensor("token_embd.weight").unwrap().byte_len;
     let output_len = head_gguf.tensor("output.weight").unwrap().byte_len;
+    // The embedding table stays on the host, so a limit below the embedding
+    // but above every layer matrix must still allow the 3-layer prefix.
+    assert_eq!(
+        plan_layers(&head_gguf, &head_cfg, 16, 1, 1024, 265_000).unwrap(),
+        3,
+        "host-resident embedding must not constrain the GPU prefix"
+    );
     assert!(
         embed_len > 270_000 && embed_len < 400_000,
         "embed len {embed_len}"
@@ -2123,7 +2133,7 @@ fn gpu_planner_matrix_and_head_buffer_limits() {
     assert_eq!(
         plan_layers(&head_gguf, &head_cfg, 16, 1, 1024, 100_000).unwrap(),
         0,
-        "embedding buffer above limit cannot fit any GPU prefix"
+        "layer matrices above the limit cannot fit any GPU prefix"
     );
 
     // Per-layer/fused matrix limit: layer 0 (IQ4_XS, fused gate+up ~139 KB)
@@ -2147,8 +2157,9 @@ fn gpu_planner_matrix_and_head_buffer_limits() {
 #[test]
 fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
     // muse-glimmer treats --gpu-layers all/omitted/auto as the VRAM planner:
-    // with a 3 MiB budget the tiny quantized model fits exactly one GPU layer
-    // (2 MiB scratch reserve + one layer) and runs as a hybrid.
+    // with a 3 MiB budget the tiny quantized model fits exactly two GPU layers
+    // (2 MiB scratch reserve + two layers; the embedding stays on the host)
+    // and runs as a hybrid.
     let spec = quant_spec();
     let bytes = quant_gguf_bytes(&spec);
     let file = temp_gguf(&bytes, "gpu-all-alias");
@@ -2186,8 +2197,8 @@ fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
         .and_then(|s| s.gpu.as_ref())
         .expect("hybrid GPU summary");
     assert_eq!(summary.backend, "hybrid");
-    assert_eq!(summary.gpu_layers, 1);
-    assert_eq!(summary.cpu_layers, spec.n_layer - 1);
+    assert_eq!(summary.gpu_layers, 2);
+    assert_eq!(summary.cpu_layers, spec.n_layer - 2);
     assert_eq!(summary.vram_budget_mib, 3);
     assert!(!summary.output_head_on_gpu);
 }
@@ -2720,7 +2731,7 @@ fn real_muse_glimmer_gpu_greedy_and_speed() {
     );
     assert_eq!(summary.adapter.is_empty(), false);
     assert!(summary.gpu_layers >= 1);
-    assert!(summary.embedding_on_gpu);
+    assert!(!summary.embedding_on_gpu);
     // Full-model KV accounting at ctx 512: every layer has 512-row ring/table.
     let expected_512 = 13 * 512 * 2048 + 39 * 512 * 2048;
     assert_eq!(summary.kv_bytes_total_per_slot, expected_512);

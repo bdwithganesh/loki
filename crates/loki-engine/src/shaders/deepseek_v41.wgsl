@@ -376,62 +376,46 @@ fn hc_mixes(
         w2(post_off + s, post_v);
     }
     let cb = 2u * hc;
-    var comb: array<f32, 16>;
+    // Column `k` of the mixing matrix, rows as components. Rows and columns
+    // beyond `hc` stay zero and do not change any sum.
+    var comb: array<vec4<f32>, 4>;
     for (var s: u32 = 0u; s < hc; s = s + 1u) {
+        var row = vec4<f32>(0.0);
         var row_max: f32 = -3.4028234e38;
-        var row: array<f32, 4>;
         for (var k: u32 = 0u; k < hc; k = k + 1u) {
             let idx = cb + s * hc + k;
-            let v = mixes[idx] * s2 + f4(base_off + idx);
-            row[k] = v;
-            row_max = max(row_max, v);
+            row[k] = mixes[idx] * s2 + f4(base_off + idx);
+            row_max = max(row_max, row[k]);
         }
         var sum: f32 = 0.0;
         for (var k: u32 = 0u; k < hc; k = k + 1u) {
-            let e = exp(row[k] - row_max);
-            row[k] = e;
-            sum = sum + e;
+            row[k] = exp(row[k] - row_max);
+            sum = sum + row[k];
         }
         for (var k: u32 = 0u; k < hc; k = k + 1u) {
-            comb[s * hc + k] = row[k] / sum + hc_eps;
+            comb[k][s] = row[k] / sum + hc_eps;
         }
     }
-    for (var k: u32 = 0u; k < hc; k = k + 1u) {
-        var cs: f32 = hc_eps;
-        for (var s: u32 = 0u; s < hc; s = s + 1u) {
-            cs = cs + comb[s * hc + k];
+    for (var it: u32 = 0u; it < max(iters, 1u); it = it + 1u) {
+        if (it > 0u) {
+            let rs = vec4<f32>(hc_eps) + comb[0] + comb[1] + comb[2] + comb[3];
+            comb[0] = comb[0] / rs;
+            comb[1] = comb[1] / rs;
+            comb[2] = comb[2] / rs;
+            comb[3] = comb[3] / rs;
         }
-        for (var s: u32 = 0u; s < hc; s = s + 1u) {
-            comb[s * hc + k] = comb[s * hc + k] / cs;
-        }
-    }
-    var it: u32 = 1u;
-    loop {
-        if (it >= iters) {
-            break;
-        }
-        for (var s: u32 = 0u; s < hc; s = s + 1u) {
-            var rs: f32 = hc_eps;
-            for (var k: u32 = 0u; k < hc; k = k + 1u) {
-                rs = rs + comb[s * hc + k];
-            }
-            for (var k: u32 = 0u; k < hc; k = k + 1u) {
-                comb[s * hc + k] = comb[s * hc + k] / rs;
-            }
-        }
-        for (var k: u32 = 0u; k < hc; k = k + 1u) {
-            var cs: f32 = hc_eps;
-            for (var s: u32 = 0u; s < hc; s = s + 1u) {
-                cs = cs + comb[s * hc + k];
-            }
-            for (var s: u32 = 0u; s < hc; s = s + 1u) {
-                comb[s * hc + k] = comb[s * hc + k] / cs;
-            }
-        }
-        it = it + 1u;
+        let cs = vec4<f32>(hc_eps)
+            + vec4<f32>(comb[0].x, comb[1].x, comb[2].x, comb[3].x)
+            + vec4<f32>(comb[0].y, comb[1].y, comb[2].y, comb[3].y)
+            + vec4<f32>(comb[0].z, comb[1].z, comb[2].z, comb[3].z)
+            + vec4<f32>(comb[0].w, comb[1].w, comb[2].w, comb[3].w);
+        comb[0] = comb[0] / cs.x;
+        comb[1] = comb[1] / cs.y;
+        comb[2] = comb[2] / cs.z;
+        comb[3] = comb[3] / cs.w;
     }
     for (var i: u32 = 0u; i < hc * hc; i = i + 1u) {
-        w2(comb_off + i, comb[i]);
+        w2(comb_off + i, comb[i % hc][i / hc]);
     }
 }
 

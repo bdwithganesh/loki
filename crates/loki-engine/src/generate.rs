@@ -42,6 +42,7 @@ use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::kv_page::{
     KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
 };
+use crate::lookahead::{Lookahead, SpeculativeRunner};
 use crate::mimo2::config::{Mimo2Config, ARCH as MIMO2_ARCH, TEXT_LAYERS as MIMO2_TEXT_LAYERS};
 #[cfg(feature = "gpu")]
 use crate::mimo2::gpu::{
@@ -51,10 +52,8 @@ use crate::mimo2::gpu::{
 };
 use crate::mimo2::runner::Mimo2Runner;
 use crate::mimo2::{Mimo2GpuSummary, MAX_HOST_EXPERT_CACHE_MIB, MAX_MIMO2_PREFILL_CHUNK};
-use crate::minimaxm3::config::{
-    MinimaxM3Config, ARCH as MINIMAXM3_ARCH, DEFAULT_EXPERT_CACHE_MIB, MAX_EXPERT_CACHE_MIB,
-};
-use crate::minimaxm3::runner::{MinimaxM3Model, MinimaxM3Runner};
+use crate::minimaxm3::config::{MinimaxM3Config, ARCH as MINIMAXM3_ARCH, MAX_EXPERT_CACHE_MIB};
+use crate::minimaxm3::runner::{default_expert_cache_mib, MinimaxM3Model, MinimaxM3Runner};
 #[cfg(feature = "gpu")]
 use crate::muse_glimmer::config::MuseGlimmerGpuSummary;
 use crate::muse_glimmer::config::{MuseGlimmerConfig, ARCH as MUSE_GLIMMER_ARCH};
@@ -76,9 +75,9 @@ use crate::qwen4exp::config::{Qwen4ExpConfig, ARCH as QWEN4EXP_ARCH, MAX_QWEN4_E
 use crate::qwen4exp::gpu::Qwen4ExpGpuRunner;
 use crate::qwen4exp::runner::Qwen4ExpRunner;
 use crate::sampler::{
-    apply_logit_bias, greedy_token, is_deterministic_greedy, log_softmax_top, prepare_logits,
-    sample_from_prepared_logits, sample_token, validate_logit_bias, Rng, SamplingParams,
-    TokenLogprobData,
+    apply_logit_bias, greedy_token, is_deterministic_greedy, is_plain_greedy, log_softmax_top,
+    prepare_logits, sample_from_prepared_logits, sample_token, validate_logit_bias, Rng,
+    SamplingParams, TokenLogprobData,
 };
 use crate::slot_cache::{self, SlotSnapshotInfo, SnapshotBackend, SnapshotFile, SnapshotHeader};
 use crate::speculative::{
@@ -112,8 +111,8 @@ pub struct DeepSeekLoadExtras {
     /// Engram hot-row cache budget in MiB (`None` uses 2048).
     pub engram_cache_mib: Option<u64>,
     /// Routed-expert cache budget in MiB. CPU: recorded/reported (`None` uses
-    /// 57344; experts are read via v1 mmap demand paging). GPU: host-RAM LRU
-    /// override (`None` uses the RAM-aware default; 0 disables the heap tier).
+    /// 57344; experts are read via v1 mmap demand paging). GPU: budget
+    /// of the host-RAM tier (`None` uses the available memory; 0 disables it).
     pub expert_cache_mib: Option<u64>,
     /// Disable Engram contributions (degraded zero-contribution text path).
     pub no_engram: bool,
@@ -176,15 +175,15 @@ pub struct EngineOptions {
     pub kv_page_kib: Option<u32>,
     /// Optional GPU MoE expert-cache budget in MiB. `None` uses the VRAM
     /// budget minus dense weights/KV/scratch; `Some(0)` disables GPU MoE
-    /// (Auto falls back to CPU, an explicit GPU device errors). For the CPU
-    /// MiniMax-M3 backend this is the shared raw routed-expert LRU cache
-    /// budget: `None` uses 32 GiB, `Some(0)` disables the cache.
+    /// (Auto falls back to CPU, an explicit GPU device errors). For MiniMax-M3
+    /// this is the RAM budget of the routed experts: `None` uses the memory that
+    /// is available minus a reserve, `Some(0)` reads them from the mapped file.
     pub moe_expert_cache_mib: Option<u64>,
-    /// Host-RAM routed-expert LRU cache budget in MiB for the GPU `mimo2`
-    /// backend: `None` uses `min(32 GiB, physical RAM / 8)` (8 GiB fallback
-    /// when physical RAM cannot be queried), `Some(0)` disables the explicit
-    /// host heap tier (mmap staging only); explicit positive values must fit
-    /// at least one packed expert slot.
+    /// Host-RAM budget in MiB of the routed experts for the GPU `mimo2`,
+    /// `glm5-next` and `deepseek_v41` backends, which evaluate them on the CPU:
+    /// `None` uses the memory that is available minus a reserve (8 GiB when it
+    /// cannot be queried), `Some(0)` disables the tier and streams every expert
+    /// from the mapped file to the GPU; positive values must fit one expert.
     pub host_expert_cache_mib: Option<u64>,
     /// MiMo2 GPU batched-prefill chunk size in tokens (`None` uses the
     /// backend default 16; `Some(1)` forces sequential prefill; valid range
@@ -1118,6 +1117,55 @@ impl RunnerBackend {
         }
     }
 
+    /// Whether decoding can run through a [`Lookahead`].
+    fn supports_lookahead(&self) -> bool {
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the model predicts tokens beyond the next one itself.
+    fn can_draft(&self) -> bool {
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => r.can_draft(),
+            _ => false,
+        }
+    }
+
+    /// Forward the last token of `history` unless `look` already did. Its logits
+    /// replace the contents of `logits`, if `look` provides them.
+    #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
+    fn advance(
+        &mut self,
+        look: &mut Lookahead,
+        history: &[u32],
+        logits: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
+        fn run(
+            runner: &mut impl SpeculativeRunner,
+            look: &mut Lookahead,
+            history: &[u32],
+            logits: &mut Vec<f32>,
+        ) -> Result<(), EngineError> {
+            look.advance(runner, history)?;
+            if look.needs_logits() {
+                logits.clear();
+                logits.extend_from_slice(look.logits(runner));
+            }
+            Ok(())
+        }
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => run(r.as_mut(), look, history, logits),
+            _ => Err(EngineError::UnsupportedFeature(
+                "this backend does not decode ahead".into(),
+            )),
+        }
+    }
+
     /// Feed a batch of candidate tokens at `start_pos..` and return the
     /// vocabulary logits for every candidate position as a row-major
     /// `[tokens.len(), n_vocab]` buffer. On success the runner position is
@@ -1130,7 +1178,7 @@ impl RunnerBackend {
             )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(_) => Err(EngineError::UnsupportedFeature(
-                "qwen4exp speculative verification is not implemented on the GPU runner".into(),
+                "the qwen4exp GPU runner speculates through `advance` only".into(),
             )),
             RunnerBackend::MuseGlimmer(_) => Err(EngineError::UnsupportedFeature(
                 "muse-glimmer speculative verification is not implemented on the CPU backend"
@@ -2585,6 +2633,7 @@ fn qwen4exp_backends(
     gpu_layers: GpuLayers,
     vram_budget_mib: Option<u64>,
     moe_expert_cache_mib: Option<u64>,
+    speculative: SpeculativeMode,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let use_cpu = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
     if use_cpu {
@@ -2619,6 +2668,7 @@ fn qwen4exp_backends(
             slots,
             vram_budget_mib,
             moe_expert_cache_mib,
+            !matches!(speculative, SpeculativeMode::Off | SpeculativeMode::Prompt),
         ) {
             Ok(shared) => shared,
             Err(error) if device == Device::Auto => {
@@ -2658,7 +2708,7 @@ fn qwen4exp_backends(
     }
     #[cfg(not(feature = "gpu"))]
     {
-        let _ = (vram_budget_mib, moe_expert_cache_mib);
+        let _ = (vram_budget_mib, moe_expert_cache_mib, speculative);
         if device == Device::Auto {
             let (runners, _) = qwen4exp_cpu_backends(gguf, cfg, capacity, slots)?;
             return Ok((
@@ -2672,18 +2722,81 @@ fn qwen4exp_backends(
     }
 }
 
+/// Whether the dense MiniMax-M3 weights should go to the GPU: always when it is
+/// required, otherwise when an adapter is present and they fit the VRAM budget.
+fn minimaxm3_wants_gpu(
+    gguf: &GgufFile,
+    cfg: &MinimaxM3Config,
+    device: Device,
+    gpu_layers: GpuLayers,
+    vram_budget_mib: Option<u64>,
+) -> bool {
+    match device {
+        Device::Cpu => false,
+        _ if gpu_layers == GpuLayers::Fixed(0) => false,
+        Device::Gpu => true,
+        #[cfg(feature = "gpu")]
+        Device::Auto => crate::minimaxm3::gpu::usable(gguf, cfg, vram_budget_mib),
+        #[cfg(not(feature = "gpu"))]
+        Device::Auto => {
+            let _ = (gguf, cfg, vram_budget_mib);
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn minimaxm3_backends(
     gguf: &Arc<GgufFile>,
     cfg: &MinimaxM3Config,
     capacity: usize,
     slots: usize,
-    cache_mib: u64,
+    device: Device,
+    gpu_layers: GpuLayers,
+    vram_budget_mib: Option<u64>,
+    expert_cache_mib: Option<u64>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
-    let model = Arc::new(MinimaxM3Model::new(
-        Arc::clone(gguf),
-        cfg.clone(),
-        cache_mib,
-    )?);
+    let wants_gpu = minimaxm3_wants_gpu(gguf, cfg, device, gpu_layers, vram_budget_mib);
+    let cache_mib = expert_cache_mib.unwrap_or_else(|| default_expert_cache_mib(gguf, wants_gpu));
+    let model = if wants_gpu {
+        #[cfg(feature = "gpu")]
+        let loaded =
+            MinimaxM3Model::with_gpu(Arc::clone(gguf), cfg.clone(), cache_mib, vram_budget_mib);
+        #[cfg(not(feature = "gpu"))]
+        let loaded: Result<MinimaxM3Model, _> = Err(EngineError::UnsupportedFeature(
+            "minimaxm3: the wgpu GPU backend is not compiled in (enable the gpu feature); use --device cpu".into(),
+        ));
+        match loaded {
+            Ok(model) => Some(model),
+            Err(error) if device == Device::Gpu => return Err(error),
+            // `auto` falls back to the CPU, which keeps the dense weights in RAM.
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let model = match model {
+        Some(model) => model,
+        None => {
+            let cache_mib = if wants_gpu {
+                cache_mib.min(default_expert_cache_mib(gguf, false))
+            } else {
+                cache_mib
+            };
+            MinimaxM3Model::new(Arc::clone(gguf), cfg.clone(), cache_mib)?
+        }
+    };
+    #[cfg(feature = "gpu")]
+    let gpu = model.gpu_weights().map(|(adapter, bytes)| {
+        format!(
+            "gpu (minimaxm3 hybrid: {adapter}; dense weights {:.2} GiB in VRAM, attention and routed experts on the CPU)",
+            bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        )
+    });
+    #[cfg(not(feature = "gpu"))]
+    let gpu: Option<String> = None;
+    let label = gpu.unwrap_or_else(|| "cpu (minimaxm3)".to_string());
+    let model = Arc::new(model);
     let mut runners = Vec::with_capacity(slots);
     for _ in 0..slots {
         runners.push(RunnerBackend::MinimaxM3(Box::new(MinimaxM3Runner::new(
@@ -2691,22 +2804,20 @@ fn minimaxm3_backends(
             capacity,
         )?)));
     }
-    Ok((runners, "cpu (minimaxm3)".to_string()))
+    Ok((runners, label))
 }
 
 /// Reject options whose backend paths are not implemented for MiniMax-M3 yet.
 fn validate_minimaxm3_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("minimaxm3: {msg}"));
-    if options.device == Device::Gpu {
-        return Err(unsupported(
-            "GPU execution is not implemented; use --device cpu or --device auto",
-        ));
-    }
     if let GpuLayers::Fixed(n) = options.gpu_layers {
         if n > 0 {
             return Err(unsupported(
-                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+                "partial GPU layer offload is not implemented; omit --gpu-layers to keep all dense weights on the GPU or pass --gpu-layers 0 for the CPU",
             ));
+        }
+        if options.device == Device::Gpu {
+            return Err(unsupported("--device gpu conflicts with --gpu-layers 0"));
         }
     }
     if options.gpu_layers == GpuLayers::Auto {
@@ -2714,7 +2825,7 @@ fn validate_minimaxm3_options(options: &EngineOptions) -> Result<(), EngineError
             "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
         ));
     }
-    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+    if options.speculative.is_requested() || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding and DSpark drafting are not implemented; use --speculative off",
         ));
@@ -2950,7 +3061,7 @@ fn mimo2_backends(
 /// validation without materializing tensor payloads.
 pub fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("mimo2: {msg}"));
-    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+    if options.speculative.is_requested() || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding and MTP drafting are not implemented; use --speculative off",
         ));
@@ -3228,7 +3339,7 @@ fn validate_glm5_next_auto_cpu_fallback(options: &EngineOptions) -> Result<(), E
 /// validation without materializing tensor payloads.
 pub fn validate_glm5_next_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("glm5-next: {msg}"));
-    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+    if options.speculative.is_requested() || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding and MTP/NextN drafting are not implemented; use --speculative off",
         ));
@@ -3461,7 +3572,7 @@ fn muse_glimmer_backends(
                         && muse_gpu_is_oom(&error)
                         && muse_gpu_reduced_prefix(attempt_layers).is_some() =>
                 {
-                    // The default 14,336 MiB budget assumes a 16 GB card; on a
+                    // The default 15,360 MiB budget assumes a 16 GB card; on a
                     // smaller adapter the automatic plan can exceed what the
                     // driver/user can allocate. Drop the failed shared context
                     // (already released) and retry with a halved GPU prefix.
@@ -3519,7 +3630,7 @@ fn muse_glimmer_backends(
 /// non-default GPU weight formats stay rejected on both paths.
 fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("muse-glimmer: {msg}"));
-    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+    if options.speculative.is_requested() || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding, DFlash2 drafting and MTP are not implemented; use --speculative off",
         ));
@@ -3594,14 +3705,20 @@ fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
 /// GPU/hybrid execution (`--device gpu|auto` with `--gpu-layers all|auto` or
 /// `N >= n_layer`, or the default `Auto`/`All`) accepts `--vram-budget-mib`
 /// and `--moe-expert-cache-mib`. The pure CPU path keeps rejecting those
-/// GPU-only options, and paged KV, snapshots, speculative decoding, int8 KV,
+/// GPU-only options and speculative decoding, and paged KV, snapshots, int8 KV,
 /// GPU weight-format selection and MoE expert format/fast-path flags stay
 /// rejected on both paths.
 fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("qwen4exp: {msg}"));
-    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+    if options.speculative == SpeculativeMode::Draft || options.draft_model.is_some() {
         return Err(unsupported(
-            "speculative decoding and MTP drafting are not implemented; use --speculative off",
+            "a separate draft model is not implemented; use --speculative mtp or prompt",
+        ));
+    }
+    let on_cpu = options.device == Device::Cpu || options.gpu_layers == GpuLayers::Fixed(0);
+    if on_cpu && options.speculative.is_requested() {
+        return Err(unsupported(
+            "speculative decoding needs the GPU backend; use --speculative off",
         ));
     }
     if options.prompt_cache_dir.is_some() {
@@ -3688,7 +3805,7 @@ fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError>
 /// rejection without materializing tensor payloads.
 pub fn validate_deepseek_v41_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("deepseek_v41: {msg}"));
-    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+    if options.speculative.is_requested() || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding and DSpark drafting are not implemented; use --speculative off",
         ));
@@ -3887,20 +4004,18 @@ fn deepseek_v41_backends(
             }
             let mut s = shared.summary().clone();
             s.prefill_chunk = prefill_chunk;
-            expert_cache_mib = host_cache_mib.unwrap_or_else(|| {
-                crate::deepseek_v41::gpu::default_deepseek_v41_host_expert_cache_mib(
-                    s.expert_slot_bytes,
-                )
-            });
+            expert_cache_mib = s.host_expert_cache_bytes / MIB;
             label = format!(
-                "gpu (deepseek_v41 hybrid: {} {}; {} GPU layers / 0 CPU layers, dense {:.2} GiB VRAM, experts {}, host cache {} slots / {} MiB, kv f32 latent)",
+                "gpu (deepseek_v41 hybrid: {} {}; {} GPU layers / 0 CPU layers, dense {:.2} GiB + expert cache {} slots/{:.2} GiB in VRAM, host tier {} experts/{:.2} GiB, experts {}, kv f32 latent)",
                 s.adapter,
                 s.api,
                 s.gpu_layers,
                 s.dense_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                s.expert_format,
+                s.vram_expert_cache_slots,
+                s.vram_expert_cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 s.host_expert_cache_slots,
-                s.host_expert_cache_bytes / MIB,
+                s.host_expert_cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                s.expert_format,
             );
             gpu_summary = Some(s);
         } else if options.device == Device::Gpu {
@@ -3998,6 +4113,7 @@ fn load_backends(
             gpu_layers,
             vram_budget_mib,
             moe_expert_cache_mib,
+            options.speculative,
         );
     }
     if gguf.architecture() == Some(GLM5_NEXT_ARCH) {
@@ -4020,8 +4136,16 @@ fn load_backends(
     if gguf.architecture() == Some(MINIMAXM3_ARCH) {
         let cfg = MinimaxM3Config::from_gguf(gguf)?;
         cfg.validate_tensors(gguf)?;
-        let cache_mib = moe_expert_cache_mib.unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
-        return minimaxm3_backends(gguf, &cfg, capacity, slots, cache_mib);
+        return minimaxm3_backends(
+            gguf,
+            &cfg,
+            capacity,
+            slots,
+            device,
+            gpu_layers,
+            vram_budget_mib,
+            moe_expert_cache_mib,
+        );
     }
     if gguf.architecture() == Some(MUSE_GLIMMER_ARCH) {
         return muse_glimmer_backends(gguf, capacity, slots, device, gpu_layers, vram_budget_mib);
@@ -5252,9 +5376,17 @@ impl Engine {
             validate_minimaxm3_options(&options)?;
             let mcfg = MinimaxM3Config::from_gguf(&gguf)?;
             mcfg.validate_tensors(&gguf)?;
-            let cache_mib = options
+            // Resolved once, so the summary reports the budget the runner gets.
+            let dense_on_gpu = minimaxm3_wants_gpu(
+                &gguf,
+                &mcfg,
+                options.device,
+                options.gpu_layers,
+                options.vram_budget_mib,
+            );
+            let cache_mib = *options
                 .moe_expert_cache_mib
-                .unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
+                .get_or_insert_with(|| default_expert_cache_mib(&gguf, dense_on_gpu));
             (
                 mcfg.to_model_config(),
                 None,
@@ -5371,7 +5503,9 @@ impl Engine {
                 options.draft_max
             )));
         }
-        let mode = match options.speculative {
+        let mut mode = match options.speculative {
+            // Settled once the backend is known.
+            SpeculativeMode::Default | SpeculativeMode::Mtp => options.speculative,
             SpeculativeMode::Off => SpeculativeMode::Off,
             SpeculativeMode::Auto => {
                 if options.draft_model.is_some() {
@@ -5762,6 +5896,26 @@ impl Engine {
                 &options,
             )?
         };
+        let first = runners.first();
+        let lookahead = first.is_some_and(RunnerBackend::supports_lookahead);
+        let can_draft = first.is_some_and(RunnerBackend::can_draft);
+        match options.speculative {
+            SpeculativeMode::Default if can_draft => mode = SpeculativeMode::Mtp,
+            SpeculativeMode::Default => mode = SpeculativeMode::Off,
+            SpeculativeMode::Auto if can_draft => mode = SpeculativeMode::Mtp,
+            SpeculativeMode::Auto | SpeculativeMode::Prompt if qwen4exp && !lookahead => {
+                warnings.push(
+                    "qwen4exp: speculative decoding needs the GPU backend; it is off".to_string(),
+                );
+                mode = SpeculativeMode::Off;
+            }
+            SpeculativeMode::Mtp if !can_draft => {
+                return Err(EngineError::InvalidSpeculative(
+                    "--speculative mtp needs a model with a next-token prediction block that runs on the GPU (Qwen4)".to_string(),
+                ));
+            }
+            _ => {}
+        }
         // Reconcile the analytic plan with the backend that actually loaded
         // (actual GPU layer count, actual MoE pool/upload-ring residency, CPU
         // fallback when Device::Auto finds no GPU adapter).
@@ -5805,10 +5959,14 @@ impl Engine {
             summary.engram_disabled = runtime.engram_disabled;
             summary.expert_cache_mib = runtime.expert_cache_mib;
             summary.expert_execution = if let Some(g) = runtime.gpu_summary.as_ref() {
-                format!(
-                    "wgpu hybrid: dense weights GPU + routed expert raw/F32 GPU kernels; host LRU/mmap staging ({} slots x {} bytes, {} MiB host cache); Engram table host gather",
-                    g.host_expert_cache_slots, g.host_expert_cache_slot_bytes, g.host_expert_cache_bytes / MIB
-                )
+                if g.host_expert_cache_slots > 0 {
+                    format!(
+                        "wgpu hybrid: dense weights and hot experts on the GPU, other experts on the CPU from a host tier of {} experts ({} MiB); Engram table host gather",
+                        g.host_expert_cache_slots, g.host_expert_cache_bytes / MIB
+                    )
+                } else {
+                    "wgpu hybrid: dense weights on the GPU, routed experts streamed to it from the mapped file; Engram table host gather".to_string()
+                }
             } else {
                 "mmap demand paging (expert cache deferred in v1)".to_string()
             };
@@ -6738,6 +6896,7 @@ impl Engine {
         // through the token masker before each sample) takes the original
         // decode loop untouched.
         let spec_mode = if inner.speculative != SpeculativeMode::Off
+            && inner.speculative != SpeculativeMode::Mtp
             && req.json_constraint.is_none()
             && req.logit_bias.is_empty()
             && req.logprobs.is_none()
@@ -6748,7 +6907,22 @@ impl Engine {
             SpeculativeMode::Off
         };
 
+        // The model's own drafts serve every request. The logits themselves are
+        // only needed when anything but their maximum decides the next token.
+        let greedy_only = req.json_constraint.is_none()
+            && req.logit_bias.is_empty()
+            && req.logprobs.is_none()
+            && is_plain_greedy(&req.params);
+
         let mut slot = acquire_slot(inner, &prompt_ids);
+        let mut look = (inner.speculative != SpeculativeMode::Off
+            && slot.runner_mut().supports_lookahead())
+        .then(|| Lookahead::new(inner.draft_max, !greedy_only));
+        let spec_mode = if look.is_some() {
+            SpeculativeMode::Off
+        } else {
+            spec_mode
+        };
         let runner_pos = slot.runner_mut().position();
         let mut reused = 0usize;
         if inner.prompt_cache && !slot.cached.is_empty() && slot.cached.len() == runner_pos {
@@ -6872,9 +7046,11 @@ impl Engine {
         } else if limit == 0 {
             finish_reason = FinishReason::Length;
         } else if spec_mode == SpeculativeMode::Off || limit < 2 {
-            // Non-speculative decode: also the path for every JSON-constrained
-            // request (speculation is disabled when a constraint is present).
+            // One token at a time, either forwarded here or by the lookahead: also
+            // the path for every JSON-constrained request.
             let mut pos = prompt_ids.len();
+            // The next token, if the runner has already chosen it.
+            let mut chosen: Option<u32> = None;
             for step in 0..limit {
                 if is_cancelled() {
                     finish_reason = FinishReason::Cancelled;
@@ -6883,9 +7059,13 @@ impl Engine {
                 // Logit bias is applied to raw logits before grammar masking
                 // (mask-after-bias) and sampler penalties; the logprobs path
                 // isolates prepare/sample so it can read the effective logits.
-                apply_logit_bias(&mut logits, &req.logit_bias)?;
-                sink.mask_logits(&mut logits)?;
-                let (next, sampled_logprob) = if req.logprobs.is_some() {
+                if chosen.is_none() {
+                    apply_logit_bias(&mut logits, &req.logit_bias)?;
+                    sink.mask_logits(&mut logits)?;
+                }
+                let (next, sampled_logprob) = if let Some(next) = chosen.take() {
+                    (next, None)
+                } else if req.logprobs.is_some() {
                     prepare_logits(&mut logits, &counts, &req.params)?;
                     let next = sample_from_prepared_logits(&mut logits, &req.params, &mut rng)?;
                     let top = req.logprobs.map(|c| c.top).unwrap_or(0);
@@ -6923,13 +7103,29 @@ impl Engine {
                     finish_reason = FinishReason::Cancelled;
                     break;
                 }
-                {
+                if let Some(look) = look.as_mut() {
+                    slot.kv_tokens.push(next);
+                    let history = std::mem::take(&mut slot.kv_tokens);
+                    let result = slot.runner_mut().advance(look, &history, &mut logits);
+                    slot.kv_tokens = history;
+                    result?;
+                    chosen = greedy_only.then(|| look.greedy());
+                } else {
                     let l = slot.runner_mut().forward_token(next, pos)?;
                     logits.clear();
                     logits.extend_from_slice(l);
+                    slot.kv_tokens.push(next);
                 }
-                slot.kv_tokens.push(next);
                 pos += 1;
+            }
+            if let Some(look) = &look {
+                // Drop the tokens that nobody chose.
+                slot.runner_mut().rewind(pos);
+                (
+                    speculative_rounds,
+                    draft_tokens_offered,
+                    draft_tokens_accepted,
+                ) = look.stats();
             }
         } else {
             // Speculative greedy decode. Invariant at the top of each round:

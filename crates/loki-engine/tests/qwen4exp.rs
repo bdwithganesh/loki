@@ -622,6 +622,13 @@ fn quant_tiny_config() -> Qwen4ExpConfig {
 
 #[cfg(feature = "gpu")]
 fn quant_tiny_gguf() -> GgufFile {
+    quant_tiny_gguf_with(false, 4)
+}
+
+/// `draft` appends the next-token prediction block, an attention block like the
+/// last one without n-gram embeddings.
+#[cfg(feature = "gpu")]
+fn quant_tiny_gguf_with(draft: bool, experts: u64) -> GgufFile {
     let b = std::cell::RefCell::new(GgufBuilder::new());
     let hidden = 256u64;
     let width = 1024u64;
@@ -629,7 +636,6 @@ fn quant_tiny_gguf() -> GgufFile {
     let lowrank = 64u64;
     let streams = 4u64;
     let ff = 512u64;
-    let experts = 4u64;
     let seed = std::cell::Cell::new(1u64);
     let next_seed = || -> u64 {
         let s = seed.get().wrapping_add(17);
@@ -683,9 +689,9 @@ fn quant_tiny_gguf() -> GgufFile {
         0.05,
     );
 
-    for layer in 0..2u64 {
+    for layer in 0..2 + draft as u64 {
         let p = |s: &str| format!("blk.{layer}.{s}");
-        let is_qsa = layer == 1;
+        let is_qsa = layer >= 1;
         f32add(
             &p("hc_attn_norm.weight"),
             &[width],
@@ -723,7 +729,11 @@ fn quant_tiny_gguf() -> GgufFile {
         f32add(
             &p("ffn_gate_inp.weight"),
             &[hidden, experts],
-            tiny_values((hidden * experts) as usize, next_seed(), 0.1, 0.0),
+            // Weights that BF16 can hold, as in the released model.
+            tiny_values((hidden * experts) as usize, next_seed(), 0.1, 0.0)
+                .into_iter()
+                .map(|v| f32::from_bits(v.to_bits() & 0xffff_0000))
+                .collect(),
         );
         f32add(
             &p("ffn_gate_inp_shexp.weight"),
@@ -750,10 +760,10 @@ fn quant_tiny_gguf() -> GgufFile {
         );
         // Routed experts: layer 0 = Q4_K gate/up + Q6_K down; layer 1 =
         // Q5_K gate/up + Q8_0 down. Covers every quantized expert kernel.
-        let (gate_ty, down_ty) = if layer == 0 {
-            (GgmlType::Q4_K, GgmlType::Q6_K)
-        } else {
-            (GgmlType::Q5_K, GgmlType::Q8_0)
+        let (gate_ty, down_ty) = match layer {
+            0 => (GgmlType::Q4_K, GgmlType::Q6_K),
+            1 => (GgmlType::Q5_K, GgmlType::Q8_0),
+            _ => (GgmlType::Q8_0, GgmlType::Q8_0),
         };
         qadd(
             &p("ffn_gate_exps.weight"),
@@ -816,6 +826,29 @@ fn quant_tiny_gguf() -> GgufFile {
                 &[16],
                 norm_vec(16, next_seed()),
             );
+        }
+        if layer == 2 {
+            for name in ["hc_head_norm", "hnorm"] {
+                f32add(
+                    &p(&format!("nextn.{name}.weight")),
+                    &[width],
+                    norm_vec(width as usize, next_seed()),
+                );
+            }
+            f32add(
+                &p("nextn.enorm.weight"),
+                &[hidden],
+                norm_vec(hidden as usize, next_seed()),
+            );
+            for (name, dims) in [
+                ("eh_proj", [2 * hidden, hidden]),
+                ("hc_head_down", [width, lowrank]),
+                ("hc_head_up", [lowrank, width]),
+            ] {
+                let name = p(&format!("nextn.{name}.weight"));
+                qadd(&name, &dims, GgmlType::Q8_0, 0.05);
+            }
+        } else if layer == 1 {
             // PLE on block 1.
             qadd(&p("ple_key.weight"), &[hidden, width], GgmlType::Q8_0, 0.05);
             qadd(
@@ -898,7 +931,7 @@ fn qwen4exp_synthetic_gpu_runner_matches_cpu() {
     let gguf = Arc::new(tiny_gguf());
     let cfg = tiny_config();
     let mut cpu = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 8).unwrap();
-    let shared = Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(1))
+    let shared = Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(1), false)
         .expect("qwen4exp gpu shared");
     assert_eq!(shared.layout().full_gpu, false);
     assert_eq!(shared.layout().hybrid, true);
@@ -908,7 +941,8 @@ fn qwen4exp_synthetic_gpu_runner_matches_cpu() {
     assert_eq!(gpu.kv_type_label(), "f32");
     assert_eq!(gpu.position(), 0);
     assert_eq!(gpu.capacity(), 8);
-    assert_eq!(gpu.kv_bytes(), cpu.kv_bytes());
+    // The GPU state also holds rings of recent inputs for `rewind`.
+    assert!(gpu.kv_bytes() > cpu.kv_bytes());
 
     // First token logits parity + argmax.
     let cpu_l0 = cpu.forward_token(3, 0).unwrap().to_vec();
@@ -960,7 +994,7 @@ fn qwen4exp_synthetic_gpu_runner_matches_cpu() {
     assert!(max_abs_diff(&prefill, fresh.logits()) < 2e-3);
 
     // Budget/validation errors are reported before any slot is created.
-    let bad = Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(0));
+    let bad = Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(0), false);
     assert!(matches!(bad, Err(EngineError::UnsupportedFeature(_))));
     let bad = Qwen4ExpGpuShared::new(
         Arc::clone(&gguf),
@@ -969,9 +1003,18 @@ fn qwen4exp_synthetic_gpu_runner_matches_cpu() {
         1,
         None,
         Some(loki_engine::qwen4exp::config::MAX_QWEN4_EXPERT_CACHE_MIB + 1),
+        false,
     );
     assert!(matches!(bad, Err(EngineError::UnsupportedFeature(_))));
-    let bad = Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, Some(1), Some(1024));
+    let bad = Qwen4ExpGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        8,
+        1,
+        Some(1),
+        Some(1024),
+        false,
+    );
     assert!(matches!(bad, Err(EngineError::UnsupportedFeature(_))));
 
     // Capacity overflow error parity.
@@ -1013,6 +1056,7 @@ fn qwen4exp_synthetic_gpu_budget_capacity_and_bounds() {
         1,
         Some(1),
         None,
+        false,
     ));
     assert!(matches!(err, EngineError::UnsupportedFeature(_)));
     assert!(err.to_string().contains("too small"), "{err}");
@@ -1024,6 +1068,7 @@ fn qwen4exp_synthetic_gpu_budget_capacity_and_bounds() {
         1,
         Some(loki_engine::qwen4exp::gpu::DEFAULT_QWEN4_VRAM_BUDGET_MIB),
         Some(20_000),
+        false,
     ));
     assert!(matches!(err, EngineError::UnsupportedFeature(_)));
     assert!(err.to_string().contains("exceeds the VRAM left"), "{err}");
@@ -1036,6 +1081,7 @@ fn qwen4exp_synthetic_gpu_budget_capacity_and_bounds() {
         1,
         None,
         Some(1),
+        false,
     ));
     assert!(matches!(err, EngineError::UnsupportedFeature(_)));
     let text = err.to_string();
@@ -1043,24 +1089,275 @@ fn qwen4exp_synthetic_gpu_budget_capacity_and_bounds() {
     // A tight but sufficient explicit budget accounts for dense + arena +
     // state + scratch + active experts + cache; the allocated cache is exact
     // (last-chunk sizing) and never rounds up over the budget.
-    let shared = Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, Some(64), Some(1))
-        .expect("64 MiB budget fits the tiny fixture");
+    let shared = Qwen4ExpGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        8,
+        1,
+        Some(64),
+        Some(1),
+        false,
+    )
+    .expect("64 MiB budget fits the tiny fixture");
     let layout = shared.layout();
     assert_eq!(layout.configured_capacity, 8);
-    assert_eq!(
-        layout.state_vram_bytes_per_slot,
-        loki_engine::qwen4exp::state::state_bytes(&cfg, 8) as u64
+    assert!(
+        layout.state_vram_bytes_per_slot
+            > loki_engine::qwen4exp::state::state_bytes(&cfg, 8) as u64
     );
     assert!(layout.scratch_vram_bytes_per_slot >= (cfg.n_vocab as u64) * 4);
     assert!(layout.state_vram_bytes_per_slot > 0);
-    assert_eq!(
-        layout.active_expert_bytes,
-        (cfg.n_expert_used as u64) * layout.expert_slot_bytes
-    );
-    let exact = (layout.expert_cache_slots as u64) * layout.expert_slot_bytes;
-    assert_eq!(layout.expert_cache_bytes, exact);
+    if layout.gpu_managed_experts {
+        // Every expert is pinned in host memory; nothing is staged.
+        assert_eq!(layout.active_expert_bytes, 0);
+        assert!(layout.host_expert_bytes > 0);
+    } else {
+        assert_eq!(
+            layout.active_expert_bytes,
+            (cfg.n_expert_used as u64) * layout.expert_slot_bytes
+        );
+        let exact = (layout.expert_cache_slots as u64) * layout.expert_slot_bytes;
+        assert_eq!(layout.expert_cache_bytes, exact);
+    }
     assert!(layout.expert_cache_bytes <= 1024 * 1024);
     assert!(layout.expert_cache_slots >= cfg.n_expert_used);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_managed_experts_match_staged_experts() {
+    use loki_engine::qwen4exp::{Qwen4ExpGpuRunner, Qwen4ExpGpuShared};
+    if !gpu_available() {
+        eprintln!(
+            "skipping qwen4exp_synthetic_gpu_managed_experts_match_staged_experts: no GPU adapter"
+        );
+        return;
+    }
+    // More experts than slots: experts are evicted and fetched again.
+    for (experts, all_fit) in [(4, true), (24, false)] {
+        let gguf = Arc::new(quant_tiny_gguf_with(false, experts as u64));
+        let cfg = Qwen4ExpConfig {
+            n_expert: experts,
+            ..quant_tiny_config()
+        };
+        let load = |cache_mib| {
+            Qwen4ExpGpuShared::new(
+                Arc::clone(&gguf),
+                cfg.clone(),
+                12,
+                2,
+                None,
+                Some(cache_mib),
+                false,
+            )
+            .unwrap()
+        };
+        // 2 MiB cannot hold every expert of a prefill chunk, so the CPU stages.
+        let staged = load(2);
+        assert!(!staged.layout().gpu_managed_experts);
+        assert_eq!(staged.layout().host_expert_bytes, 0);
+        let managed = load(8);
+        if !managed.layout().gpu_managed_experts {
+            eprintln!("skipping: adapter cannot map storage buffers");
+            continue;
+        }
+        assert_eq!(managed.layout().active_expert_bytes, 0);
+        assert_eq!(managed.layout().batch_active_expert_bytes, 0);
+        let slots = managed.layout().expert_cache_slots / cfg.n_layer;
+        assert_eq!(slots == experts, all_fit, "{slots} slots");
+        let tokens = [5u32, 17, 23, 41, 7, 19, 31, 3];
+        let run = |shared: &Arc<Qwen4ExpGpuShared>, prefill: usize| {
+            let mut runner = Qwen4ExpGpuRunner::from_shared(Arc::clone(shared), 12).unwrap();
+            let mut rows = Vec::new();
+            if prefill > 0 {
+                rows.push(
+                    runner
+                        .prefill_batch(&tokens[..prefill], 0, true)
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            for (i, &token) in tokens.iter().enumerate().skip(prefill) {
+                rows.push(runner.forward_token(token, i).unwrap().to_vec());
+            }
+            rows
+        };
+        for prefill in [0, 5] {
+            // The same kernels read the same weights, so results are identical.
+            assert_eq!(
+                run(&managed, prefill),
+                run(&staged, prefill),
+                "prefill {prefill}"
+            );
+        }
+        let (hits, misses, uploaded) = managed.cache_stats();
+        let ranks = 2 * tokens.len() * cfg.n_layer * cfg.n_expert_used;
+        assert_eq!(hits + misses, ranks as u64);
+        // The cache starts full, so nothing is ever fetched if all experts fit.
+        assert_eq!(misses == 0, all_fit, "{misses} misses");
+        assert_eq!(uploaded == 0, all_fit);
+    }
+}
+
+/// Runners on the tiny model with a draft block.
+#[cfg(feature = "gpu")]
+fn drafting_shared(
+    test: &str,
+    capacity: usize,
+) -> Option<Arc<loki_engine::qwen4exp::Qwen4ExpGpuShared>> {
+    if !gpu_available() {
+        eprintln!("skipping {test}: no GPU adapter");
+        return None;
+    }
+    let gguf = Arc::new(quant_tiny_gguf_with(true, 4));
+    let cfg = quant_tiny_config();
+    let shared =
+        loki_engine::qwen4exp::Qwen4ExpGpuShared::new(gguf, cfg, capacity, 2, None, Some(12), true)
+            .unwrap();
+    if !shared.can_draft() {
+        eprintln!("skipping {test}: adapter cannot map storage buffers");
+        return None;
+    }
+    Some(shared)
+}
+
+/// Every row of a speculative pass equals forwarding its tokens one by one, for
+/// each split of the text around the end of the dense attention, and dropping any
+/// number of its tokens leaves the state of a runner that never saw them.
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_speculation_matches_sequential_decode() {
+    use loki_engine::qwen4exp::Qwen4ExpGpuRunner;
+    const CAPACITY: usize = 24;
+    let test = "qwen4exp_synthetic_gpu_speculation_matches_sequential_decode";
+    let Some(shared) = drafting_shared(test, CAPACITY) else {
+        return;
+    };
+    let new = || Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), CAPACITY).unwrap();
+    // Drafts of a pass assume the greedy choices, so all of them can be compared
+    // only for a text that consists of these.
+    for greedy_text in [false, true] {
+        let mut text: Vec<u32> = (0..CAPACITY as u32).map(|i| (i * 23 + 5) % 61).collect();
+        let mut reference = new();
+        let mut rows = Vec::new();
+        let mut drafts = Vec::new();
+        for pos in 0..CAPACITY {
+            let row = reference.forward_token(text[pos], pos).unwrap().to_vec();
+            if pos + 1 < CAPACITY {
+                drafts.push(reference.draft(argmax(&row), 1).unwrap()[0]);
+                if greedy_text {
+                    text[pos + 1] = argmax(&row);
+                }
+            }
+            rows.push(row);
+        }
+        let compared = std::cell::Cell::new(0);
+        let check = |runner: &mut Qwen4ExpGpuRunner, start: usize, count: usize| {
+            let ahead = runner
+                .speculate(&text[start..start + count], start, 0, true)
+                .unwrap();
+            let done = ahead.greedy.len();
+            assert!(done >= 1 && done <= count);
+            assert_eq!(runner.position(), start + done);
+            let logits = runner.logit_rows();
+            assert_eq!(logits.len(), done * rows[0].len());
+            let mut follows = true;
+            for (i, row) in logits.chunks_exact(rows[0].len()).enumerate() {
+                let at = format!("greedy {greedy_text}, start {start}, count {count}, row {i}");
+                assert_eq!(row, rows[start + i], "{at}");
+                assert_eq!(ahead.greedy[i], argmax(row), "{at}");
+                if let Some(draft) = ahead.drafts.get(i).filter(|_| follows) {
+                    let expected = drafts[start + i];
+                    let error = (draft.probability - expected.probability).abs();
+                    let same = draft.token == expected.token && error < 1e-5;
+                    assert!(same, "{at}: {draft:?}, expected {expected:?}");
+                    compared.set(compared.get() + (i > 0) as usize);
+                }
+                follows &= text.get(start + i + 1) == Some(&ahead.greedy[i]);
+            }
+            done
+        };
+        let mut runner = new();
+        for start in 0..CAPACITY {
+            for count in [1, 2, 3, 8] {
+                let count = count.min(CAPACITY - start);
+                // Tokens the text does not contain, then back to the text.
+                let wrong: Vec<u32> = (0..count as u32).map(|i| 61 - i).collect();
+                runner.speculate(&wrong, start, 0, false).unwrap();
+                runner.rewind(start).unwrap();
+                check(&mut runner, start, count);
+                runner.rewind(start).unwrap();
+            }
+            // Keep one token more.
+            assert_eq!(check(&mut runner, start, 1), 1);
+        }
+        assert_eq!(runner.tokens(), &text);
+        assert!(!greedy_text || compared.get() > 100, "{compared:?}");
+    }
+}
+
+/// Decoding through a lookahead chooses the tokens of plain decoding, whatever
+/// the sampler does, and leaves the runner ready to continue.
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_lookahead_keeps_the_output() {
+    use loki_engine::lookahead::Lookahead;
+    use loki_engine::qwen4exp::Qwen4ExpGpuRunner;
+    use loki_engine::sampler::{sample_token, Rng};
+    const CAPACITY: usize = 48;
+    let test = "qwen4exp_synthetic_gpu_lookahead_keeps_the_output";
+    let Some(shared) = drafting_shared(test, CAPACITY) else {
+        return;
+    };
+    let prompt = [7u32, 11, 13, 7, 11, 13, 7];
+    let greedy = SamplingParams {
+        temperature: 0.0,
+        ..SamplingParams::default()
+    };
+    let penalised = SamplingParams {
+        repetition_penalty: 1.3,
+        ..greedy.clone()
+    };
+    let random = SamplingParams {
+        temperature: 1.2,
+        top_k: 0,
+        top_p: 1.0,
+        ..SamplingParams::default()
+    };
+    for params in [greedy, penalised, random] {
+        for drafts in [0, 1, 3, 7] {
+            let decode = |ahead: bool| {
+                let mut runner =
+                    Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), CAPACITY).unwrap();
+                let mut look = Lookahead::new(drafts, true);
+                let mut rng = Rng::new(42);
+                let mut history = prompt.to_vec();
+                let mut counts = vec![0u32; 64];
+                let mut logits = runner.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+                while history.len() < CAPACITY {
+                    let next = sample_token(&mut logits, &counts, &params, &mut rng).unwrap();
+                    counts[next as usize] += 1;
+                    history.push(next);
+                    logits = if ahead {
+                        look.advance(&mut runner, &history).unwrap();
+                        look.logits(&runner).to_vec()
+                    } else {
+                        runner
+                            .forward_token(next, history.len() - 1)
+                            .unwrap()
+                            .to_vec()
+                    };
+                }
+                runner.rewind(history.len()).unwrap();
+                assert_eq!(runner.tokens(), &history);
+                let (rounds, offered, accepted) = look.stats();
+                assert!(accepted <= offered);
+                assert!(!ahead || rounds + accepted == CAPACITY - prompt.len());
+                (history, logits)
+            };
+            assert_eq!(decode(true), decode(false), "{drafts} drafts, {params:?}");
+        }
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -1075,7 +1372,8 @@ fn qwen4exp_synthetic_gpu_batched_prefill_parity() {
     let gguf = Arc::new(quant_tiny_gguf());
     let cfg = quant_tiny_config();
     let shared =
-        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 12, 1, None, Some(2)).unwrap();
+        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 12, 1, None, Some(2), false)
+            .unwrap();
     let layout = shared.layout();
     assert_eq!(
         layout.batch_active_expert_bytes,
@@ -1113,8 +1411,16 @@ fn qwen4exp_synthetic_gpu_batched_prefill_parity() {
     // Full 8-token dense chunk and multi-chunk prompts with start_pos > 0.
     let mut dense_cfg = cfg.clone();
     dense_cfg.indexer_budget = 64;
-    let dense_shared =
-        Qwen4ExpGpuShared::new(Arc::clone(&gguf), dense_cfg.clone(), 16, 1, None, Some(2)).unwrap();
+    let dense_shared = Qwen4ExpGpuShared::new(
+        Arc::clone(&gguf),
+        dense_cfg.clone(),
+        16,
+        1,
+        None,
+        Some(2),
+        false,
+    )
+    .unwrap();
     let eight = [5u32, 17, 23, 41, 7, 19, 31, 3];
     let mut chunked = Qwen4ExpGpuRunner::from_shared(Arc::clone(&dense_shared), 16).unwrap();
     let chunk_logits = chunked
@@ -1175,7 +1481,8 @@ fn qwen4exp_synthetic_gpu_batched_prefill_parity() {
     // as an isolated reference: the cache lock is held through batch submit.
     let seq = [5u32, 17, 23, 41, 7, 19, 31, 3];
     let reference_shared =
-        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 12, 1, None, Some(2)).unwrap();
+        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 12, 1, None, Some(2), false)
+            .unwrap();
     let mut reference = Qwen4ExpGpuRunner::from_shared(Arc::clone(&reference_shared), 12).unwrap();
     for (i, &token) in seq.iter().enumerate() {
         reference.forward_token(token, i).unwrap();
@@ -1214,7 +1521,7 @@ fn qwen4exp_synthetic_gpu_runner_error_rolls_back_slot() {
     let gguf = Arc::new(tiny_gguf());
     let cfg = tiny_config();
     let shared =
-        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(1)).unwrap();
+        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(1), false).unwrap();
     let mut gpu = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 8).unwrap();
     let first = gpu.forward_token(3, 0).unwrap().to_vec();
     assert_eq!(gpu.position(), 1);
@@ -1251,7 +1558,7 @@ fn qwen4exp_synthetic_quantized_gpu_parity_and_cache_eviction() {
     // (layer, expert) keys, so varied tokens force misses, evictions and hits.
     // The allocation is exact, not rounded up to whole 256 MiB chunks (H1).
     let shared =
-        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(2)).unwrap();
+        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(2), false).unwrap();
     let layout = shared.layout();
     let expected_slots = (2 * 1024 * 1024 / layout.expert_slot_bytes) as usize;
     assert_eq!(layout.expert_slot_bytes, 319_488);
@@ -1260,9 +1567,9 @@ fn qwen4exp_synthetic_quantized_gpu_parity_and_cache_eviction() {
     assert!(layout.expert_cache_slots >= cfg.n_expert_used);
     assert!(layout.expert_cache_slots < 8);
     assert_eq!(layout.configured_capacity, 8);
-    assert_eq!(
-        layout.state_vram_bytes_per_slot,
-        loki_engine::qwen4exp::state::state_bytes(&cfg, 8) as u64
+    assert!(
+        layout.state_vram_bytes_per_slot
+            > loki_engine::qwen4exp::state::state_bytes(&cfg, 8) as u64
     );
     assert!(layout.scratch_vram_bytes_per_slot > 0);
     assert_eq!(
@@ -1948,7 +2255,11 @@ fn qwen4exp_gpu_real_smoke_and_speed() {
     assert_eq!(layout.configured_capacity, 512);
     assert_eq!(layout.state_vram_bytes_per_slot, info.kv_cache_bytes as u64);
     assert!(layout.scratch_vram_bytes_per_slot > 0);
-    assert_eq!(layout.active_expert_bytes, 8 * layout.expert_slot_bytes);
+    if layout.gpu_managed_experts {
+        assert_eq!(layout.active_expert_bytes, 0);
+    } else {
+        assert_eq!(layout.active_expert_bytes, 8 * layout.expert_slot_bytes);
+    }
     assert_eq!(info.kv_type, "f32");
 
     // France greedy: cold expert cache (first request), then warm cache.

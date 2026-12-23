@@ -123,7 +123,7 @@ writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,848 bytes):
   largest in the world, and it has many famous landmarks.`
 - Command: `bench <fixture> --device cpu --prompt <above> --max-tokens 64 --ctx-size 256 --runs 5`
   (JSON stats; default `LOKI_THREADS` = 12 total threads = caller + 11 pool workers on the Ryzen 9
-  7950X, since the pool caps total threads at `min(logical CPUs, 12)`). Baseline binary is the
+  7950X, since the pool of that version capped total threads at `min(logical CPUs, 12)`). Baseline binary is the
   master `40ccd0c` release build (`loki_cpumoe_baseline.exe`); new binary is the merged
   `feat/cpu-moe` (`b8ab804`, merged at `9bc5e3f`) release build (`target\release\loki.exe`).
 

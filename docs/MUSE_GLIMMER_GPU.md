@@ -9,16 +9,16 @@ the CPU path and for the CPU tail of hybrid runs. This is an honest
 **prefix-hybrid** design, not a full-GPU claim on 16 GB cards: the real IQ4_XS
 checkpoint carries about **15.2 GB** of weights per token (embedding ~0.68 GiB,
 untied Q6_K head ~1.03 GiB, 52 decoder layers ~12.5 GiB) plus KV/scratch, so a
-16 GB RTX 4080 fits a large prefix of the layers and executes the remaining
-tail (plus final norm/head) with the CPU runner. The pure CPU path is
+16 GB RTX 4080 holds all 52 layers and the head once the embedding stays on the CPU
+(13.49 GiB at context 1024). When the budget is smaller, a prefix of the layers runs
+on the GPU and the CPU runner executes the tail plus final norm/head. The pure CPU path is
 bit-identical to the previous release.
 
 ## Coverage (what runs where)
 
 | Stage | GPU | CPU | Notes |
 |---|---|---|---|
-| Token embedding lookup | Yes | - | F32 / IQ4_XS / Q5_K / Q6_K kernels (`muse_embed.wgsl`) |
-| Weightless embedding RMSNorm | Yes | - | `muse_rmsnorm.wgsl`, no gain |
+| Token embedding lookup + weightless RMSNorm | - | Yes | One row per token is dequantized and normalized on the CPU and uploaded, which saves ~0.7 GiB of VRAM |
 | Centered pre-attention / post-attention / FFN / post-FFN RMSNorm | Yes | Tail | Stored `1+w` gains uploaded as f32 aux; eps 1e-5 / post eps 1e-8 |
 | Q/K/V projections | Yes | Tail | Raw IQ4_XS/Q5_K/Q6_K/F32 dense GEMV (`muse_gemv.wgsl`); Q/K/V are fused into one buffer/dispatch when they share storage type/stride, otherwise three dispatches |
 | Per-head QK RMSNorm (3.87 / 1.0 gains) | Yes | Tail | `muse_qk_norm.wgsl`, one workgroup per head |
@@ -66,21 +66,18 @@ accounts for:
   full GPU, hidden state for hybrid).
 - **10% headroom** (`VRAM_HEADROOM_PERCENT`): the budget is multiplied by
   `100 / 110` before fitting weights/KV/scratch. The default Muse-Glimmer
-  budget is **14,336 MiB** (`DEFAULT_MUSE_VRAM_BUDGET_MIB`, sized for a 16 GB
-  card; other GPU backends keep their 12,288 MiB default). On the real IQ4_XS
-  artifact at 16 GB RTX 4080, 512 context, one slot this selects **50/52 GPU
-  layers** (~12.65 GiB weights, 50 MiB KV/slot, ~0.5 MiB scratch/slot); a
-  `--vram-budget-mib 12288` run selects **42/52** (~10.73 GiB weights, 42 MiB
-  KV/slot). Both leave the remaining tail layers plus final norm/head to the
-  CPU.
+  budget is **15,360 MiB** (`DEFAULT_MUSE_VRAM_BUDGET_MIB`, sized for a 16 GB
+  card). On the real IQ4_XS artifact at 16 GB RTX 4080 and context 1024 this selects
+  **52/52 layers** and the head. Before the embedding moved to the CPU, a 14,336 MiB
+  budget selected 50/52 and `--vram-budget-mib 12288` 42/52 layers (~10.73 GiB
+  weights, 42 MiB KV/slot), which left the tail layers plus final norm/head to the CPU.
 
 The planner also checks every uploaded storage buffer against the adapter's
-`min(max_buffer_size, max_storage_buffer_binding_size)` limit: the embedding,
+`min(max_buffer_size, max_storage_buffer_binding_size)` limit:
 each layer's matrices (including fused Q/K/V and gate/up buffers), per-layer
 KV, and `output.weight` only for the full-GPU candidate. A head or matrix
 buffer that does not fit falls through to a shorter hybrid prefix instead of
-failing after selection (e.g. between the ~715 MiB embedding and ~1.10 GB Q6_K
-head, 51/52 layers is selected rather than 52/52).
+failing after selection.
 
 `--vram-budget-mib` validates positive/non-overflowing values, rejects a
 budget that cannot fit even one GPU layer with a breakdown naming weights, aux,
@@ -89,7 +86,7 @@ KV and scratch (and suggests lowering `--ctx-size`, `--max-slots`,
 storage buffer (matrix, KV layer, activation, aux, arena) against
 `max_buffer_size` / `max_storage_buffer_binding_size` before allocation.
 
-The 14,336 MiB default assumes a 16 GB card. On `--device auto` with no
+The 15,360 MiB default assumes a 16 GB card. On `--device auto` with no
 explicit `--vram-budget-mib`, if an automatic plan (`all`/`auto`) hits a wgpu
 out-of-memory error during shared allocation, the loader drops the failed
 context and retries with a halved GPU prefix until it fits. An OOM that still
@@ -135,7 +132,7 @@ phase/layer/context, never an uncaptured-error panic.
   with a clear error. Labels are `gpu (muse-glimmer, <adapter>, 52/52 layers,
   kv f32, embedding + weights ... GiB in VRAM, KV ... MiB/slot, vram budget ...
   MiB)` or the same with `hybrid` and `N/52 layers`.
-- `--vram-budget-mib B`: total VRAM budget in MiB (default 14,336 for
+- `--vram-budget-mib B`: total VRAM budget in MiB (default 15,360 for
   Muse-Glimmer; positive integer).
 - `--gpu-weights` must remain the default (`f16` raw-GGUF marker); `f32`/`q8_0`
   are rejected because the runner executes stored F32/IQ4_XS/Q5_K/Q6_K blocks
@@ -271,6 +268,11 @@ no adapter is present (never failing):
 
 ## Measured performance (RTX 4080 16 GB, Vulkan, Windows 11, release)
 
+**Current (2026-12-23): 34.8 tok/s decode** (134 tokens, default settings, 52/52
+layers on the GPU), against 13.3 tok/s for commit `e4030b1` on the same prompt. The
+bandwidth bound is about 49 tok/s; see [`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md).
+The rest of this section records older versions with a CPU tail.
+
 Machine/run note: single-session release test runs on the shared workstation
 with variable background load; numbers are **single runs**, not controlled
 medians, and prompt/decode vary with contention. CPU baseline runs ranged
@@ -326,18 +328,8 @@ Honest reading / roofline:
   processing uses the per-token GEMV path. Adding a batched token-tile
   GEMV/GEMM plus chunked causal/sliding-ring attention is the main prompt-speed
   follow-up.
-- **Raw GEMV efficiency**: IQ4_XS/Q5_K/Q6_K block decoding is scalar per
-  lane with a shared IQ4NL table; repacking weights to GPU-friendly layouts or
-  wider vectorized unpacking and reducing dispatch count (more fusion) could
-  close part of the bandwidth gap.
-- **Full-GPU path on 16 GB**: code supports all layers + head on GPU, but the
-  real 52-layer checkpoint exceeds 16 GB VRAM once KV/scratch/head are included;
-  use `--vram-budget-mib`/smaller context or a larger card. Full-GPU output
-  head/softcap is tested synthetically; real full-GPU was not fit/measured on
-  this 16 GB card.
-- **Hybrid CPU tail** costs ~10-15% of total time per layer at 50/52 split;
-  raising `--vram-budget-mib` fits more GPU layers (use cautiously with display
-  memory) and lowering `--ctx-size` reduces KV.
+- **Smaller budgets**: every layer that does not fit runs on the CPU and costs far more
+  than on the GPU; a smaller `--ctx-size` frees KV memory for layers.
 - **Deferred features unchanged**: vision `mmproj`, DFlash2 drafting,
   speculative verification, paged KV, slot snapshots/persistent prompt caches,
   int8/F16 KV, native ATEM output parsing and HF SafeTensors/PyTorch mapping

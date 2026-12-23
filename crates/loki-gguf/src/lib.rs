@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use memmap2::Mmap;
 use thiserror::Error;
@@ -74,6 +75,10 @@ pub enum GgufError {
     Quant(#[from] QuantError),
     #[error("tensor '{0}' not found")]
     TensorNotFound(String),
+    #[error("tensor '{0}' is not kept in memory by this detached GGUF view")]
+    TensorReleased(String),
+    #[error("cannot allocate {len} bytes for tensor '{name}'")]
+    TensorAllocation { name: String, len: usize },
     #[error("tensor '{0}' is not a 2-D matrix")]
     NotMatrix(String),
     #[error("ggml type {0:?} cannot be used as a quantization target")]
@@ -358,7 +363,11 @@ impl Deref for Storage {
 
 /// Read-only byte backing for a GGUF file or for a virtual tensor source
 /// (memory-mapped file or owned buffer). Shared by any number of virtual views.
-pub struct Backing(Storage);
+pub struct Backing {
+    storage: Storage,
+    /// File behind a memory mapping (`None` for owned buffers).
+    path: Option<PathBuf>,
+}
 
 impl Backing {
     /// Memory-map a non-empty file read-only.
@@ -371,31 +380,46 @@ impl Backing {
         // SAFETY: the mapping is read-only; concurrent external truncation is
         // undefined behaviour, as with any mmap-based reader.
         let mmap = unsafe { Mmap::map(&file)? };
-        Ok(Self(Storage::Mmap(mmap)))
+        Ok(Self::from_mmap(mmap, path.as_ref()))
     }
 
     /// Wrap an owned byte buffer.
     pub fn from_vec(bytes: Vec<u8>) -> Self {
-        Self(Storage::Owned(bytes))
+        Self {
+            storage: Storage::Owned(bytes),
+            path: None,
+        }
+    }
+
+    fn from_mmap(mmap: Mmap, path: &Path) -> Self {
+        Self {
+            storage: Storage::Mmap(mmap),
+            path: Some(path.to_path_buf()),
+        }
+    }
+
+    /// Path of the memory-mapped file; `None` for owned buffers.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        &self.0
+        &self.storage
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.storage.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.storage.is_empty()
     }
 }
 
 impl std::fmt::Debug for Backing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Backing")
-            .field("len", &self.0.len())
+            .field("len", &self.storage.len())
             .finish()
     }
 }
@@ -408,7 +432,7 @@ struct Segment {
 }
 
 struct ShardBacking {
-    backing: Backing,
+    backing: Arc<Backing>,
     /// Start of this shard's tensor data section within `backing`.
     data_offset: usize,
 }
@@ -431,11 +455,11 @@ pub struct GgufShardInfo {
 
 enum FileStorage {
     /// A regular GGUF file: tensor offsets are relative to `data_offset`.
-    Contiguous(Backing),
+    Contiguous(Arc<Backing>),
     /// A synthesized read-only view: every tensor maps to one segment of one
     /// caller-owned backing buffer (offsets are absolute in that buffer).
     Virtual {
-        buffers: Vec<Backing>,
+        buffers: Vec<Arc<Backing>>,
         segments: Vec<Segment>,
     },
     /// A split GGUF file: every tensor lives in one shard, with its offset
@@ -444,6 +468,22 @@ enum FileStorage {
         shards: Vec<ShardBacking>,
         tensor_shards: Vec<u32>,
     },
+    /// A view that gave up some memory mappings: tensors of those files are
+    /// private copies or only known by their location.
+    Detached {
+        files: Vec<DetachedFile>,
+        /// `(file index, absolute offset, length)` per tensor.
+        ranges: Vec<(usize, u64, u64)>,
+        /// Private copies of tensors in files without a backing.
+        copies: Vec<Option<Vec<u8>>>,
+    },
+}
+
+#[derive(Clone)]
+struct DetachedFile {
+    path: Option<PathBuf>,
+    len: u64,
+    backing: Option<Arc<Backing>>,
 }
 
 impl FileStorage {
@@ -454,6 +494,24 @@ impl FileStorage {
             FileStorage::Sharded { shards, .. } => {
                 shards.iter().map(|s| s.backing.len() as u64).sum()
             }
+            FileStorage::Detached { files, .. } => files.iter().map(|file| file.len).sum(),
+        }
+    }
+
+    /// Every file or buffer in index order.
+    fn files(&self) -> Vec<DetachedFile> {
+        let attached = |backing: &Arc<Backing>| DetachedFile {
+            path: backing.path().map(Path::to_path_buf),
+            len: backing.len() as u64,
+            backing: Some(Arc::clone(backing)),
+        };
+        match self {
+            FileStorage::Contiguous(backing) => vec![attached(backing)],
+            FileStorage::Virtual { buffers, .. } => buffers.iter().map(attached).collect(),
+            FileStorage::Sharded { shards, .. } => {
+                shards.iter().map(|s| attached(&s.backing)).collect()
+            }
+            FileStorage::Detached { files, .. } => files.clone(),
         }
     }
 }
@@ -503,6 +561,61 @@ impl std::fmt::Debug for GgufFile {
             .field("shards", &self.shards.len())
             .finish()
     }
+}
+
+/// Private copies of the named byte ranges, made by several threads: most of the
+/// time goes into page faults of a mapped source, which one thread cannot overlap.
+fn copy_parallel(sources: &[Option<(&str, &[u8])>]) -> Result<Vec<Option<Vec<u8>>>, GgufError> {
+    const CHUNK: usize = 4 << 20;
+    const THREADS: usize = 16;
+    let mut copies = Vec::with_capacity(sources.len());
+    for source in sources {
+        copies.push(match source {
+            Some((name, bytes)) => {
+                let mut copy: Vec<u8> = Vec::new();
+                copy.try_reserve_exact(bytes.len())
+                    .map_err(|_| GgufError::TensorAllocation {
+                        name: name.to_string(),
+                        len: bytes.len(),
+                    })?;
+                Some(copy)
+            }
+            None => None,
+        });
+    }
+    let pairs = || sources.iter().flatten().map(|(_, bytes)| *bytes);
+    let jobs = Mutex::new(
+        copies
+            .iter_mut()
+            .flatten()
+            .zip(pairs())
+            .flat_map(|(copy, bytes)| {
+                copy.spare_capacity_mut()[..bytes.len()]
+                    .chunks_mut(CHUNK)
+                    .zip(bytes.chunks(CHUNK))
+            }),
+    );
+    let work = || loop {
+        let job = jobs.lock().unwrap_or_else(|p| p.into_inner()).next();
+        let Some((dst, src)) = job else { return };
+        // SAFETY: both slices are `src.len()` bytes long and cannot overlap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), src.len());
+        }
+    };
+    let chunks: usize = pairs().map(|bytes| bytes.len().div_ceil(CHUNK)).sum();
+    std::thread::scope(|scope| {
+        for _ in 1..chunks.min(THREADS) {
+            scope.spawn(work);
+        }
+        work();
+    });
+    for (copy, bytes) in copies.iter_mut().flatten().zip(pairs()) {
+        // SAFETY: the chunks cover the first `bytes.len()` bytes and were all
+        // written: a panicking thread would have left the scope with a panic.
+        unsafe { copy.set_len(bytes.len()) };
+    }
+    Ok(copies)
 }
 
 struct Cursor<'a> {
@@ -748,7 +861,7 @@ impl GgufFile {
             return Self::open_split_paths(&paths, Some((path.to_path_buf(), mmap, gguf)));
         }
         // Keep the mapping alive by re-wrapping it as the storage.
-        gguf.storage = FileStorage::Contiguous(Backing(Storage::Mmap(mmap)));
+        gguf.storage = FileStorage::Contiguous(Arc::new(Backing::from_mmap(mmap, path)));
         Ok(gguf)
     }
 
@@ -780,7 +893,7 @@ impl GgufFile {
         // undefined behaviour, as with any mmap-based reader.
         let mmap = unsafe { Mmap::map(&file)? };
         let mut gguf = Self::parse_impl(&mmap, false)?;
-        gguf.storage = FileStorage::Contiguous(Backing(Storage::Mmap(mmap)));
+        gguf.storage = FileStorage::Contiguous(Arc::new(Backing::from_mmap(mmap, path)));
         Ok(gguf)
     }
 
@@ -926,7 +1039,7 @@ impl GgufFile {
                 tensors.push(t);
             }
             shard_backings.push(ShardBacking {
-                backing: Backing(Storage::Mmap(mmap)),
+                backing: Arc::new(Backing::from_mmap(mmap, shard_path)),
                 data_offset: shard_data_offset,
             });
             shard_infos.push(GgufShardInfo {
@@ -967,7 +1080,7 @@ impl GgufFile {
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, GgufError> {
         Self::parse(&bytes).map(|mut g| {
             // Parse borrowed from `bytes`, then move ownership in.
-            g.storage = FileStorage::Contiguous(Backing(Storage::Owned(bytes)));
+            g.storage = FileStorage::Contiguous(Arc::new(Backing::from_vec(bytes)));
             g
         })
     }
@@ -1072,7 +1185,10 @@ impl GgufFile {
             });
         }
         Ok(Self {
-            storage: FileStorage::Virtual { buffers, segments },
+            storage: FileStorage::Virtual {
+                buffers: buffers.into_iter().map(Arc::new).collect(),
+                segments,
+            },
             version: 3,
             metadata,
             tensors: infos,
@@ -1206,7 +1322,7 @@ impl GgufFile {
         }
 
         Ok(Self {
-            storage: FileStorage::Contiguous(Backing::from_vec(Vec::new())),
+            storage: FileStorage::Contiguous(Arc::new(Backing::from_vec(Vec::new()))),
             version,
             metadata,
             tensors,
@@ -1257,7 +1373,76 @@ impl GgufFile {
                 let offset = (shard.data_offset as u64).checked_add(info.offset)?;
                 Some((shard_idx, offset, info.byte_len))
             }
+            FileStorage::Detached { ranges, .. } => ranges.get(idx).copied(),
         }
+    }
+
+    /// The same file without the memory mappings of the files that hold tensors
+    /// for which `keep` returns false. Those tensors are only available through
+    /// [`GgufFile::tensor_backing_range`] and [`GgufFile::backing_path`], and
+    /// [`GgufFile::tensor_bytes`] fails for them; the other tensors of such a
+    /// file are copied into private memory. Files whose tensors are all kept stay
+    /// mapped, and owned buffers are shared.
+    ///
+    /// While a file is mapped, Windows serialises unbuffered reads of it, which
+    /// halves the throughput of a fast drive. Programs that keep reading tensors
+    /// from the file should therefore use a detached view and drop the original.
+    pub fn detached(&self, keep: impl Fn(&TensorInfo) -> bool) -> Result<Self, GgufError> {
+        let mut files = self.storage.files();
+        let mut ranges = Vec::with_capacity(self.tensors.len());
+        for info in &self.tensors {
+            ranges.push(
+                self.tensor_backing_range(&info.name)
+                    .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?,
+            );
+        }
+        for (info, range) in self.tensors.iter().zip(&ranges) {
+            let file = files
+                .get_mut(range.0)
+                .ok_or_else(|| GgufError::BackingRange {
+                    name: info.name.clone(),
+                })?;
+            if file.path.is_some() && !keep(info) {
+                file.backing = None;
+            }
+        }
+        let sources = self
+            .tensors
+            .iter()
+            .zip(&ranges)
+            .map(|(info, range)| {
+                (files[range.0].backing.is_none() && keep(info))
+                    .then(|| Ok((info.name.as_str(), self.tensor_bytes_of(info)?)))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, GgufError>>()?;
+        let copies = copy_parallel(&sources)?;
+        Ok(Self {
+            storage: FileStorage::Detached {
+                files,
+                ranges,
+                copies,
+            },
+            version: self.version,
+            metadata: self.metadata.clone(),
+            tensors: self.tensors.clone(),
+            index: self.index.clone(),
+            data_offset: self.data_offset,
+            alignment: self.alignment,
+            shards: self.shards.clone(),
+        })
+    }
+
+    /// Path of backing `index` (see [`GgufFile::tensor_backing_range`]), or
+    /// `None` when that backing is an owned buffer or does not exist.
+    pub fn backing_path(&self, index: usize) -> Option<&Path> {
+        let backing = match &self.storage {
+            FileStorage::Contiguous(backing) => (index == 0).then_some(backing),
+            FileStorage::Virtual { buffers, .. } => buffers.get(index),
+            FileStorage::Sharded { shards, .. } => shards.get(index).map(|s| &s.backing),
+            FileStorage::Detached { files, .. } => return files.get(index)?.path.as_deref(),
+        };
+        backing?.path()
     }
 
     /// Start of the tensor data section. For a split GGUF this is shard 0's
@@ -1448,6 +1633,32 @@ impl GgufFile {
                     .backing
                     .as_slice()
                     .get(start..end)
+                    .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))
+            }
+            FileStorage::Detached {
+                files,
+                ranges,
+                copies,
+            } => {
+                let idx = *self
+                    .index
+                    .get(&info.name)
+                    .ok_or_else(|| GgufError::TensorNotFound(info.name.clone()))?;
+                if let Some(copy) = copies.get(idx).and_then(Option::as_deref) {
+                    return Ok(copy);
+                }
+                let &(file, offset, len) =
+                    ranges.get(idx).ok_or_else(|| GgufError::BackingRange {
+                        name: info.name.clone(),
+                    })?;
+                let backing = files
+                    .get(file)
+                    .and_then(|file| file.backing.as_deref())
+                    .ok_or_else(|| GgufError::TensorReleased(info.name.clone()))?;
+                usize::try_from(offset)
+                    .ok()
+                    .zip(usize::try_from(len).ok())
+                    .and_then(|(start, len)| backing.as_slice().get(start..start.checked_add(len)?))
                     .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))
             }
         }

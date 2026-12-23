@@ -410,7 +410,7 @@ fn down_dev(
         let expert = route[dp.experts_off + pair];
         let down_row =
             dp.layer_base_word + expert * dp.slot_words + dp.mat_off_words + row * dp.row_words;
-        let in_base = pair * dp.cols;
+        let in_base = dp.in_off + pair * dp.cols;
         let chunks = (dp.cols + 255u) >> 8u;
         for (var c: u32 = 0u; c < chunks; c = c + 1u) {
             let gidx = c * 256u + lane * 8u;

@@ -4,12 +4,13 @@
 //! device: dense raw-quant/F32 GEMVs, mHC mixing/Sinkhorn/post, RMSNorm, RoPE,
 //! FP8/FP4 quant-dequant emulation, compressors, indexer scoring, sparse
 //! attention with sinks, routed and shared MoE, Engram projection/gate and the
-//! output head. Routed expert weights stay in the host mmap / host-RAM LRU
-//! cache and are staged per layer into a VRAM active buffer for the raw GGML
-//! IQ1_M/IQ2_XXS/IQ2_XS (or F32) expert kernels; the Engram table is gathered
-//! on the host from the companion mmap + hot-row cache; indexer candidate/topk
-//! selection and router top-k selection run on the host from compact GPU
-//! score/logit readbacks.
+//! output head. Routed experts live in a host-RAM tier and are evaluated on the
+//! CPU, while the most used ones are kept in spare VRAM and run on the GPU; with
+//! the tier disabled every expert is staged per layer into a VRAM active buffer
+//! for the raw GGML IQ1_M/IQ2_XXS/IQ2_XS (or F32) kernels. The Engram table is
+//! gathered on the host from the companion mmap + hot-row cache; indexer
+//! candidate/topk selection and router top-k selection run on the host from
+//! compact GPU score/logit readbacks.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -26,48 +27,22 @@ use wgpu::util::DeviceExt;
 use super::{DeepSeekV41GpuSummary, MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB};
 use crate::config::KvCacheType;
 use crate::deepseek_v41::config::DeepSeekV41Config;
-use crate::deepseek_v41::engram::EngramTable;
+use crate::deepseek_v41::engram::{EngramTable, TABLE_TENSOR as ENGRAM_TABLE_TENSOR};
 use crate::deepseek_v41::ops::{
     engram_hash_rows, rope_inv_freq, route_weights, select_candidate_mask, select_experts,
     sqrt_softplus_scores, topk_sorted_indices, YarnParams,
 };
 use crate::forward::mat_view;
-use crate::mimo2::host_cache::HostSlotCache;
+use crate::gpu::{fits_gemv4, gemv4_width, quant_gemv4_source};
+use crate::gpu_awake::GpuKeepAwake;
+use crate::host_experts::{
+    default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
+    ExpertMatrix, ExpertView, HostExperts, RoutedExpert, VramExperts,
+};
 use crate::planner::MIB;
 use crate::EngineError;
 
-pub const DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB: u64 = 12_288;
-/// Upper cap for the automatic host-RAM routed-expert LRU cache.
-pub const DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 57_344;
-/// Automatic host-cache default when physical host RAM cannot be queried.
-pub const FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 8_192;
-
-/// Automatic DeepSeek-V4.1 host-cache budget: at most half of physical host
-/// RAM, capped at [`DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB`], never below
-/// one packed expert slot, with a conservative fallback when RAM is unknown.
-/// Explicit `--host-expert-cache-mib`/`--expert-cache-mib` values remain an
-/// opt-in override (up to the 1 TiB validation maximum).
-pub(crate) fn default_deepseek_v41_host_expert_cache_mib_for_ram(
-    physical_ram_bytes: Option<u64>,
-    slot_bytes: u64,
-) -> u64 {
-    let one_slot_mib = slot_bytes.max(1).div_ceil(MIB).max(1);
-    let cap = DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB.max(one_slot_mib);
-    match physical_ram_bytes {
-        Some(bytes) if bytes > 0 => ((bytes / 2) / MIB).clamp(one_slot_mib, cap),
-        _ => FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB
-            .max(one_slot_mib)
-            .min(cap),
-    }
-}
-
-pub(crate) fn default_deepseek_v41_host_expert_cache_mib(slot_bytes: u64) -> u64 {
-    default_deepseek_v41_host_expert_cache_mib_for_ram(
-        crate::mimo2::host_cache::physical_memory_bytes(),
-        slot_bytes,
-    )
-}
-
+pub const DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB: u64 = 14_336;
 const PARAM_WORDS: usize = 64;
 const BATCH_SLOTS: usize = 256;
 const UNIFORM_ARENA_BYTES: u64 = 32 * 1024 * 1024;
@@ -78,6 +53,8 @@ const MAX_TOPK: usize = 16;
 const MAX_INDEX_HEADS: usize = 32;
 const REFS_WORD_OFF: u32 = 0;
 const ROUTE_WORD_OFF: u32 = 1024;
+/// Slots of the VRAM-cached experts of the current layer.
+const CACHED_ROUTE_WORD_OFF: u32 = ROUTE_WORD_OFF + MAX_TOPK as u32;
 const IDS_WORDS: usize = 1088;
 
 static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
@@ -163,11 +140,12 @@ pub fn gpu_available() -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct DeepSeekV41GpuOptions {
     pub vram_budget_mib: Option<u64>,
-    /// `None` uses a RAM-aware default (at most half physical RAM, capped at
-    /// 57,344 MiB, fallback 8,192 MiB); `Some(0)` disables the host heap tier.
+    /// Host-RAM tier for routed experts, which are then evaluated on the CPU.
+    /// `None` uses the available memory minus a reserve; `Some(0)` disables the
+    /// tier and streams every routed expert to the GPU.
     pub host_expert_cache_mib: Option<u64>,
     /// Main container path used for direct positioned reads of routed-expert
-    /// slices on host-cache misses (falls back to mmap packing when absent).
+    /// slices when streaming (falls back to mmap packing when absent).
     pub container_path: Option<PathBuf>,
 }
 
@@ -196,6 +174,16 @@ impl DenseKind {
             Self::Q8_0 => "gemv_q8_0",
             Self::Q5K => "gemv_q5k",
         }
+    }
+
+    /// Four-row kernel for a projection whose shape allows it.
+    fn gemv4_entry(self, rows: usize) -> &'static str {
+        let entries = match self {
+            Self::F32 => &GEMV4_ENTRIES[0..3],
+            Self::Q8_0 => &GEMV4_ENTRIES[3..6],
+            Self::Q5K => &GEMV4_ENTRIES[6..9],
+        };
+        entries[gemv4_width(rows)]
     }
 
     fn row_bytes(self, cols: usize) -> Result<usize, EngineError> {
@@ -400,8 +388,9 @@ impl ScratchLayout {
         let mut cur = 0usize;
         let mut alloc = |n: usize| -> Result<u32, EngineError> {
             let off = cur;
+            // Offsets are vec4 aligned for the four-row kernels.
             cur = cur
-                .checked_add(n.max(1))
+                .checked_add(n.max(1).next_multiple_of(4))
                 .ok_or_else(|| gpu_err("scratch layout overflow"))?;
             if cur > u32::MAX as usize {
                 return Err(gpu_err("scratch layout exceeds u32 words"));
@@ -784,6 +773,18 @@ struct DevParams {
     p5: u32,
 }
 
+const GEMV4_ENTRIES: [&str; 9] = [
+    "gemv4_f32_32",
+    "gemv4_f32_64",
+    "gemv4_f32_128",
+    "gemv4_q8_0_32",
+    "gemv4_q8_0_64",
+    "gemv4_q8_0_128",
+    "gemv4_q5k_32",
+    "gemv4_q5k_64",
+    "gemv4_q5k_128",
+];
+
 const STD_ENTRIES: [&str; 22] = [
     "gemv_f32",
     "gemv_q8_0",
@@ -1088,6 +1089,132 @@ fn build_expert_meta(
     Ok((metas, slot_words, slot_bytes, total_keys))
 }
 
+/// The routed experts of every layer as the host tier sees them. Gate and up
+/// rows of one expert are adjacent in a joint tensor.
+fn host_expert_layers(
+    cfg: &DeepSeekV41Config,
+    metas: &[ExpertLayerMeta],
+) -> Vec<Option<ExpertLayer>> {
+    let (hidden, inter) = (cfg.n_embd, cfg.moe_inter);
+    metas
+        .iter()
+        .enumerate()
+        .map(|(layer, meta)| {
+            let gate_up = |inner: usize| ExpertMatrix {
+                tensor: meta.gate_tensor.clone(),
+                rows: inter,
+                cols: hidden,
+                stride: meta.gate_per_expert_bytes,
+                inner,
+            };
+            Some(ExpertLayer {
+                gate: gate_up(0),
+                up: gate_up(inter * meta.gate_row_bytes),
+                down: ExpertMatrix {
+                    tensor: meta.down_tensor.clone(),
+                    rows: hidden,
+                    cols: inter,
+                    stride: meta.down_per_expert_bytes,
+                    inner: 0,
+                },
+                activation: ExpertActivation::SiluClamped(cfg.swiglu_clamp_exp[layer]),
+            })
+        })
+        .collect()
+}
+
+/// Routed experts kept in VRAM, in the packed slot layout of the raw kernels.
+struct VramCache {
+    shards: Vec<Arc<wgpu::Buffer>>,
+    slots_per_shard: usize,
+    slots: usize,
+    slot_bytes: u64,
+    /// Slot of every cached `layer * n_expert + expert`.
+    map: HashMap<u32, u32>,
+    free: Vec<u32>,
+}
+
+impl VramCache {
+    fn new(device: &wgpu::Device, slots: usize, slot_bytes: u64, max_buffer_bytes: u64) -> Self {
+        let slots_per_shard = ((max_buffer_bytes / slot_bytes.max(1)) as usize).max(1);
+        let shards = (0..slots.div_ceil(slots_per_shard))
+            .map(|shard| {
+                let here = slots_per_shard.min(slots - shard * slots_per_shard);
+                Arc::new(storage_buffer(
+                    device,
+                    "loki-ds41-expert-cache",
+                    here as u64 * slot_bytes,
+                ))
+            })
+            .collect();
+        Self {
+            shards,
+            slots_per_shard,
+            slots,
+            slot_bytes,
+            map: HashMap::with_capacity(slots),
+            free: (0..slots as u32).rev().collect(),
+        }
+    }
+
+    /// `(shard, slot within the shard)` of a cached expert.
+    fn locate(&self, key: u32) -> Option<(usize, u32)> {
+        let slot = *self.map.get(&key)? as usize;
+        Some((
+            slot / self.slots_per_shard,
+            (slot % self.slots_per_shard) as u32,
+        ))
+    }
+}
+
+/// The VRAM cache as the target of host-tier promotions.
+struct CachedExperts<'a> {
+    shared: &'a DeepSeekV41GpuShared,
+    cache: &'a mut VramCache,
+}
+
+impl VramExperts for CachedExperts<'_> {
+    fn slot_bytes(&self) -> u64 {
+        self.cache.slot_bytes
+    }
+
+    fn free_slots(&self) -> usize {
+        self.cache.free.len()
+    }
+
+    fn cached_keys(&self) -> Vec<u32> {
+        self.cache.map.keys().copied().collect()
+    }
+
+    fn evict(&mut self, key: u32) {
+        if let Some(slot) = self.cache.map.remove(&key) {
+            self.cache.free.push(slot);
+        }
+    }
+
+    fn upload(&mut self, key: u32, layer: usize, view: ExpertView<'_>) -> Result<(), EngineError> {
+        let slot = self
+            .cache
+            .free
+            .pop()
+            .ok_or_else(|| gpu_err("no free expert slot in VRAM"))?;
+        let shard = &self.cache.shards[slot as usize / self.cache.slots_per_shard];
+        let offset = (slot as usize % self.cache.slots_per_shard) as u64 * self.cache.slot_bytes;
+        let packed = NonZeroU64::new(self.cache.slot_bytes)
+            .and_then(|size| self.shared.queue.write_buffer_with(shard, offset, size))
+            .ok_or_else(|| gpu_err("cannot stage an expert upload"))
+            .and_then(|mut target| {
+                pack_expert_view(&mut target, &self.shared.expert_layers[layer], view)
+            });
+        if let Err(error) = packed {
+            self.cache.free.push(slot);
+            return Err(error);
+        }
+        self.cache.map.insert(key, slot);
+        Ok(())
+    }
+}
+
 const RAW_IQ_TABLE_WORDS: usize = 8480;
 const DUMMY_BYTES: u64 = 16;
 
@@ -1372,7 +1499,11 @@ pub struct DeepSeekV41GpuShared {
     max_topk: usize,
     exp_tmp_off: u32,
     readback_words: usize,
-    host_cache: Option<Arc<HostSlotCache>>,
+    /// Host tier evaluating routed experts on the CPU (`None`: stage them).
+    host: Option<HostExperts>,
+    vram: Mutex<VramCache>,
+    /// Bridges the CPU phases of host-tier passes.
+    awake: Option<GpuKeepAwake>,
     summary: DeepSeekV41GpuSummary,
     uniform_arena: wgpu::Buffer,
     uniform_stride: u64,
@@ -1421,22 +1552,6 @@ impl DeepSeekV41GpuShared {
             .map(|m| m.gate_per_expert_bytes.max(m.down_per_expert_bytes))
             .max()
             .unwrap_or(0);
-        let expert_file = if expert_layers
-            .iter()
-            .all(|m| m.gate_file_off.is_some() && m.down_file_off.is_some())
-        {
-            match &options.container_path {
-                Some(path) => Some(Arc::new(File::open(path).map_err(|e| {
-                    gpu_err(format!(
-                        "failed to open main container '{}' for expert reads: {e}",
-                        path.display()
-                    ))
-                })?)),
-                None => None,
-            }
-        } else {
-            None
-        };
         let max_topk = cfg.n_expert_used.min(cfg.n_expert);
         if max_topk == 0 || max_topk > MAX_TOPK {
             return Err(unsupported("invalid MoE top-k"));
@@ -1461,7 +1576,7 @@ impl DeepSeekV41GpuShared {
         let exp_act_bytes = buffer_size((exp_act_words as u64) * 4);
         let readback_words = cfg
             .n_vocab
-            .max(cfg.n_expert)
+            .max(cfg.n_expert.saturating_add(cfg.n_embd))
             .max(capacity.saturating_add(2))
             .max(4);
         let readback_bytes = readback_size(readback_words);
@@ -1474,25 +1589,40 @@ impl DeepSeekV41GpuShared {
 
         let host_cache_mib = options
             .host_expert_cache_mib
-            .unwrap_or_else(|| default_deepseek_v41_host_expert_cache_mib(slot_bytes));
+            .unwrap_or_else(default_host_expert_budget_mib);
         if host_cache_mib > MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB {
             return Err(unsupported(format!(
                 "host expert cache budget {host_cache_mib} MiB exceeds the supported maximum {MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB} MiB"
             )));
         }
-        let explicit_host = options.host_expert_cache_mib.is_some();
-        let host_cache = if host_cache_mib == 0 {
-            None
-        } else {
-            let budget = mib_to_bytes(host_cache_mib)?;
-            let cache = HostSlotCache::new(budget, slot_bytes, total_keys);
-            if cache.is_none() && explicit_host {
-                return Err(unsupported(format!(
-                    "--host-expert-cache-mib {host_cache_mib} MiB is smaller than one packed expert slot ({:.2} MiB, {slot_bytes} bytes)",
-                    slot_bytes as f64 / MIB as f64
-                )));
+        let host_layers = host_expert_layers(&cfg, &expert_layers);
+        let host_bytes = mib_to_bytes(host_cache_mib)?;
+        let with_host = host_bytes >= HostExperts::min_budget_bytes(&gguf, &host_layers)?.max(1);
+        if !with_host && options.host_expert_cache_mib.is_some_and(|mib| mib > 0) {
+            return Err(unsupported(format!(
+                "--host-expert-cache-mib {host_cache_mib} MiB is smaller than one packed expert slot ({:.2} MiB, {slot_bytes} bytes)",
+                slot_bytes as f64 / MIB as f64
+            )));
+        }
+        // Only the streaming path reads through this handle. With a host tier it
+        // must stay closed: a buffered handle opened while the file is mapped keeps
+        // Windows serialising the tier's unbuffered reads after the mapping is gone.
+        let expert_file = if !with_host
+            && expert_layers
+                .iter()
+                .all(|m| m.gate_file_off.is_some() && m.down_file_off.is_some())
+        {
+            match &options.container_path {
+                Some(path) => Some(Arc::new(File::open(path).map_err(|e| {
+                    gpu_err(format!(
+                        "failed to open main container '{}' for expert reads: {e}",
+                        path.display()
+                    ))
+                })?)),
+                None => None,
             }
-            cache
+        } else {
+            None
         };
         let vram_budget_mib = options
             .vram_budget_mib
@@ -1584,6 +1714,13 @@ impl DeepSeekV41GpuShared {
         for entry in STD_ENTRIES {
             pipes.insert(entry, make_pipe(&device, &std_layout, entry, source, entry));
         }
+        let source = quant_gemv4_source(&["f32", "q8_0", "q5k"]);
+        for entry in GEMV4_ENTRIES {
+            pipes.insert(
+                entry,
+                make_pipe(&device, &std_layout, entry, &source, entry),
+            );
+        }
         let mut raw_pipes = HashMap::new();
         for kind in [
             RawExpertKind::Iq1M,
@@ -1651,6 +1788,26 @@ impl DeepSeekV41GpuShared {
         let layers = dense_plan.layers;
         let output = dense_plan.output;
 
+        // Without a host tier the experts are staged from the mapping. The tier
+        // starts reading at once, so it is created after the dense upload.
+        let gguf = if with_host {
+            release_mapping(&gguf, |tensor| {
+                matches!(
+                    tensor.name.as_str(),
+                    "token_embd.weight" | "engram_token_map" | ENGRAM_TABLE_TENSOR
+                )
+            })?
+        } else {
+            gguf
+        };
+        let host = HostExperts::new(
+            Arc::clone(&gguf),
+            host_layers,
+            cfg.n_expert,
+            host_bytes,
+            true,
+        )?;
+
         let uniform_arena = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-ds41-uniform-arena"),
             size: UNIFORM_ARENA_BYTES,
@@ -1667,6 +1824,29 @@ impl DeepSeekV41GpuShared {
         };
         let dummy = storage_buffer(&device, "loki-ds41-dummy", DUMMY_BYTES);
 
+        // Spare VRAM holds the most used experts, which only the host tier
+        // promotes and only the raw kernels can address.
+        let raw_experts = expert_layers
+            .iter()
+            .all(|meta| meta.gate_kind != RawExpertKind::F32);
+        let vram_slots = if host.is_some() && raw_experts {
+            ((vram_budget - vram_fixed) / slot_bytes).min(total_keys as u64) as usize
+        } else {
+            0
+        };
+        let vram = VramCache::new(
+            &device,
+            vram_slots,
+            slot_bytes,
+            limits
+                .max_buffer_size
+                .min(u64::from(limits.max_storage_buffer_binding_size)),
+        );
+        let vram_cache_bytes = vram_slots as u64 * slot_bytes;
+        let awake = host
+            .as_ref()
+            .and_then(|_| GpuKeepAwake::new(&device, &queue));
+
         let scope_errors = scope.finish();
         if let Some(error) = scope_errors.validation {
             return Err(gpu_err(format!(
@@ -1679,14 +1859,8 @@ impl DeepSeekV41GpuShared {
             )));
         }
 
-        let host_slots = host_cache
-            .as_ref()
-            .map(|c| c.capacity_slots() as u32)
-            .unwrap_or(0);
-        let host_bytes = host_cache
-            .as_ref()
-            .map(|_| slot_bytes * host_slots as u64)
-            .unwrap_or(0);
+        let host_slots = host.as_ref().map_or(0, |host| host.capacity() as u32);
+        let host_bytes = host.as_ref().map_or(0, HostExperts::budget_bytes);
         let expert_format = {
             let mut kinds: Vec<&str> = Vec::new();
             for meta in &expert_layers {
@@ -1699,10 +1873,11 @@ impl DeepSeekV41GpuShared {
                     kinds.push(b);
                 }
             }
-            format!(
-                "host mmap + host-RAM LRU cache; GPU kernels for {}",
-                kinds.join("/")
-            )
+            if host.is_some() {
+                format!("{} evaluated on the CPU or from VRAM", kinds.join("/"))
+            } else {
+                format!("{} streamed to the GPU", kinds.join("/"))
+            }
         };
         let summary = DeepSeekV41GpuSummary {
             backend: "wgpu hybrid".to_string(),
@@ -1721,7 +1896,9 @@ impl DeepSeekV41GpuShared {
             host_expert_cache_slots: host_slots,
             host_expert_cache_bytes: host_bytes,
             host_expert_cache_slot_bytes: slot_bytes,
-            host_expert_cache_enabled: host_cache.is_some(),
+            host_expert_cache_enabled: host.is_some(),
+            vram_expert_cache_slots: vram.slots as u32,
+            vram_expert_cache_bytes: vram_cache_bytes,
             configured_capacity: capacity,
             state_vram_bytes_per_slot: state_bytes_per_slot
                 .saturating_add(ids_bytes)
@@ -1730,7 +1907,7 @@ impl DeepSeekV41GpuShared {
             scratch_vram_bytes_per_slot: scratch_bytes_per_slot,
             vram_budget_mib,
             vram_fixed_bytes: vram_fixed,
-            vram_headroom_bytes: vram_budget.saturating_sub(vram_fixed),
+            vram_headroom_bytes: vram_budget.saturating_sub(vram_fixed + vram_cache_bytes),
             prefill_chunk: 1,
             engram_gather_placement: "host Engram table mmap + hot-row raw cache; GPU Engram projection and stream gate".to_string(),
             gpu_ops: vec![
@@ -1746,7 +1923,12 @@ impl DeepSeekV41GpuShared {
                 "token embedding row dequantization from the main mmap (5120 values/token); tokenizer/chat/sampling".into(),
                 "router sqrt-softplus/top-k selection and renormalized weights from a compact n_expert logit readback (one per layer)".into(),
                 "indexer candidate-block mask and top-k selection from a compact per-position score readback (index-source layers only), with row-ref list upload".into(),
-                "routed-expert host LRU/mmap staging into a per-layer VRAM active buffer (gate_up + down packed slots; optional host-RAM heap cache)".into(),
+                if host.is_some() {
+                    "routed experts that are not cached in VRAM, evaluated from the host-RAM tier"
+                } else {
+                    "routed-expert staging from the container into a per-layer VRAM active buffer"
+                }
+                .into(),
                 "Engram n-gram hash row computation + host table row gather/dequantize (24 rows at layers 1 and 14), then upload".into(),
                 "sampling and final logits readback".into(),
             ],
@@ -1778,7 +1960,9 @@ impl DeepSeekV41GpuShared {
             max_topk,
             exp_tmp_off: exp_tmp_off as u32,
             readback_words,
-            host_cache,
+            host,
+            vram: Mutex::new(vram),
+            awake,
             summary,
             uniform_arena,
             uniform_stride,
@@ -1805,8 +1989,14 @@ impl DeepSeekV41GpuShared {
     }
 
     #[cfg(test)]
-    pub(crate) fn host_cache_stats(&self) -> Option<crate::mimo2::host_cache::HostCacheStats> {
-        self.host_cache.as_ref().map(|c| c.stats())
+    fn host_stats(&self) -> Option<crate::host_experts::HostExpertStats> {
+        self.host.as_ref().map(HostExperts::stats)
+    }
+
+    fn lock_vram(&self) -> std::sync::MutexGuard<'_, VramCache> {
+        self.vram
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn reserve_uniform_region(&self) -> u64 {
@@ -1955,6 +2145,8 @@ struct RunnerGpuBufs {
     exp_act: Arc<wgpu::Buffer>,
     readback: Arc<wgpu::Buffer>,
     raw_bg: Arc<wgpu::BindGroup>,
+    /// Raw-kernel bindings per VRAM cache shard.
+    cache_bgs: Arc<[Arc<wgpu::BindGroup>]>,
 }
 
 enum PipeRef {
@@ -1985,6 +2177,7 @@ struct Batch<'a> {
     exp_act: &'a wgpu::Buffer,
     readback: &'a wgpu::Buffer,
     raw_bg: Arc<wgpu::BindGroup>,
+    cache_bgs: Arc<[Arc<wgpu::BindGroup>]>,
     base: u64,
     uniform: Vec<u8>,
     slots: usize,
@@ -2012,6 +2205,7 @@ impl<'a> Batch<'a> {
             exp_act: &bufs.exp_act,
             readback: &bufs.readback,
             raw_bg: Arc::clone(&bufs.raw_bg),
+            cache_bgs: Arc::clone(&bufs.cache_bgs),
             base,
             uniform: Vec::new(),
             slots: 0,
@@ -2095,6 +2289,7 @@ impl<'a> Batch<'a> {
         &mut self,
         kind: RawExpertKind,
         down: bool,
+        bindings: Arc<wgpu::BindGroup>,
         params: &DevParams,
         grid: (u32, u32, u32),
     ) -> Result<(), EngineError> {
@@ -2112,7 +2307,7 @@ impl<'a> Batch<'a> {
         let offset = (self.base + slot as u64 * self.shared.uniform_stride) as u32;
         self.records.push(Rec {
             pipe: PipeRef::Raw(kind, down),
-            bg: Arc::clone(&self.raw_bg),
+            bg: bindings,
             offset,
             grid,
         });
@@ -2229,8 +2424,12 @@ impl<'a> Batch<'a> {
         p[2] = w_word_off;
         p[3] = x_off;
         p[4] = y_off;
-        let (gx, gy) = row_grid(rows);
-        self.dispatch(PipeRef::Std(w.kind.entry()), &p, &w.buffer, (gx, gy, 1))
+        let (entry, (gx, gy)) = if fits_gemv4(rows, cols, [x_off, y_off]) {
+            (w.kind.gemv4_entry(rows), row_grid(rows / 4))
+        } else {
+            (w.kind.entry(), row_grid(rows))
+        };
+        self.dispatch(PipeRef::Std(entry), &p, &w.buffer, (gx, gy, 1))
     }
 
     fn copy_f32(
@@ -2541,30 +2740,91 @@ impl<'a> Batch<'a> {
         self.ops("combine_moe", &p, grid_div(hidden, 256))
     }
 
-    fn expert_block(
-        &mut self,
-        layer: usize,
-        selected: &[usize],
-        weights: &[f32],
-    ) -> Result<(), EngineError> {
+    /// The shared expert (always active, no routing weight).
+    fn shared_expert(&mut self, layer: usize) -> Result<(), EngineError> {
         let shared = self.shared;
         let cfg = &shared.cfg;
         let sc = &shared.scratch_layout;
         let lw = &shared.layers[layer];
-        let topk = selected.len();
-        if topk == 0 || topk > MAX_TOPK || weights.len() != topk {
-            return Err(gpu_err("invalid routed expert selection for combine"));
+        let (hidden, inter) = (cfg.n_embd, cfg.moe_inter);
+        let limit = cfg.swiglu_clamp_shexp[layer];
+        self.gemv(lw.sh_gate, inter, hidden, 0, sc.xin, sc.gate)?;
+        self.gemv(lw.sh_up, inter, hidden, 0, sc.xin, sc.up)?;
+        self.silu_clamp_mul(inter, sc.gate, sc.up, sc.h, limit)?;
+        self.gemv(lw.sh_down, hidden, inter, 0, sc.h, sc.a)
+    }
+
+    /// `count` experts whose slots within `bindings` are listed in the ids
+    /// buffer from `ids_off`. Results are written from expert output `rank`.
+    fn raw_experts(
+        &mut self,
+        layer: usize,
+        bindings: &Arc<wgpu::BindGroup>,
+        ids_off: u32,
+        rank: usize,
+        count: usize,
+    ) -> Result<(), EngineError> {
+        let shared = self.shared;
+        let cfg = &shared.cfg;
+        let (hidden, inter) = (cfg.n_embd, cfg.moe_inter);
+        let meta = &shared.expert_layers[layer];
+        let act_off = (rank * inter) as u32;
+        let params = DevParams {
+            rows: inter as u32,
+            cols: hidden as u32,
+            in_off: shared.scratch_layout.xin,
+            out_off: act_off,
+            experts_off: ids_off,
+            slot_words: shared.slot_words,
+            layer_base_word: 0,
+            mat_off_words: 0,
+            row_words: meta.gate_row_words,
+            topk: count as u32,
+            p0: cfg.swiglu_clamp_exp[layer].to_bits(),
+            p1: 0,
+            p2: 0,
+            p3: 0,
+            p4: 0,
+            p5: 0,
+        };
+        let groups = |rows: usize| (rows.div_ceil(8).max(1) as u32, 1, count as u32);
+        self.dispatch_raw(
+            meta.gate_kind,
+            false,
+            Arc::clone(bindings),
+            &params,
+            groups(inter),
+        )?;
+        let params = DevParams {
+            rows: hidden as u32,
+            cols: inter as u32,
+            in_off: act_off,
+            out_off: shared.exp_tmp_off + (rank * hidden) as u32,
+            mat_off_words: meta.down_off_words,
+            row_words: meta.down_row_words,
+            p0: 0,
+            ..params
+        };
+        self.dispatch_raw(
+            meta.down_kind,
+            true,
+            Arc::clone(bindings),
+            &params,
+            groups(hidden),
+        )
+    }
+
+    /// The `topk` experts staged in the active buffer.
+    fn staged_experts(&mut self, layer: usize, topk: usize) -> Result<(), EngineError> {
+        let shared = self.shared;
+        let cfg = &shared.cfg;
+        let sc = &shared.scratch_layout;
+        if topk == 0 || topk > MAX_TOPK {
+            return Err(gpu_err("invalid routed expert selection"));
         }
         let hidden = cfg.n_embd;
         let inter = cfg.moe_inter;
         let lim_r = cfg.swiglu_clamp_exp[layer];
-        let lim_s = cfg.swiglu_clamp_shexp[layer];
-        // Shared expert (always active, no routing weight).
-        self.gemv(lw.sh_gate, inter, hidden, 0, sc.xin, sc.gate)?;
-        self.gemv(lw.sh_up, inter, hidden, 0, sc.xin, sc.up)?;
-        self.silu_clamp_mul(inter, sc.gate, sc.up, sc.h, lim_s)?;
-        self.gemv(lw.sh_down, hidden, inter, 0, sc.h, sc.a)?;
-        // Routed experts over the staged per-layer slots.
         let meta = &shared.expert_layers[layer];
         if meta.gate_kind == RawExpertKind::F32 {
             let mut p = [0u32; PARAM_WORDS];
@@ -2598,48 +2858,27 @@ impl<'a> Batch<'a> {
                 exp_pool,
                 (hidden as u32, topk as u32, 1),
             )?;
+            Ok(())
         } else {
-            let params = DevParams {
-                rows: inter as u32,
-                cols: hidden as u32,
-                in_off: sc.xin,
-                out_off: 0,
-                experts_off: ROUTE_WORD_OFF,
-                slot_words: shared.slot_words,
-                layer_base_word: 0,
-                mat_off_words: 0,
-                row_words: meta.gate_row_words,
-                topk: topk as u32,
-                p0: lim_r.to_bits(),
-                p1: 0,
-                p2: 0,
-                p3: 0,
-                p4: 0,
-                p5: 0,
-            };
-            let gx = (inter.div_ceil(8)).max(1) as u32;
-            self.dispatch_raw(meta.gate_kind, false, &params, (gx, 1, topk as u32))?;
-            let pd = DevParams {
-                rows: hidden as u32,
-                cols: inter as u32,
-                in_off: 0,
-                out_off: shared.exp_tmp_off,
-                experts_off: ROUTE_WORD_OFF,
-                slot_words: shared.slot_words,
-                layer_base_word: 0,
-                mat_off_words: meta.down_off_words,
-                row_words: meta.down_row_words,
-                topk: topk as u32,
-                p0: 0,
-                p1: 0,
-                p2: 0,
-                p3: 0,
-                p4: 0,
-                p5: 0,
-            };
-            let dx = (hidden.div_ceil(8)).max(1) as u32;
-            self.dispatch_raw(meta.down_kind, true, &pd, (dx, 1, topk as u32))?;
+            let bindings = Arc::clone(&self.raw_bg);
+            self.raw_experts(layer, &bindings, ROUTE_WORD_OFF, 0, topk)
         }
+    }
+
+    fn pending_experts(&mut self, experts: &PendingExperts) -> Result<(), EngineError> {
+        if experts.staged {
+            self.shared_expert(experts.layer)?;
+            self.staged_experts(experts.layer, experts.weights.len())?;
+        }
+        self.combine_experts(&experts.weights)
+    }
+
+    /// Add the shared expert and the weighted expert outputs to the streams.
+    fn combine_experts(&mut self, weights: &[f32]) -> Result<(), EngineError> {
+        let shared = self.shared;
+        let cfg = &shared.cfg;
+        let sc = &shared.scratch_layout;
+        let hidden = cfg.n_embd;
         self.combine_moe(hidden, weights, shared.exp_tmp_off, sc.a, sc.moe_y)?;
         self.hc_post(
             hidden,
@@ -2801,6 +3040,36 @@ fn read_expert_slice(
     Ok(())
 }
 
+/// Pack a resident expert into the slot layout of the raw kernels.
+fn pack_expert_view(
+    dst: &mut [u8],
+    meta: &ExpertLayerMeta,
+    view: ExpertView<'_>,
+) -> Result<(), EngineError> {
+    let gate_stride = meta.gate_row_words as usize * 4;
+    for (part, off, row_bytes, stride) in [
+        (view.gate, 0, meta.gate_row_bytes, gate_stride),
+        (
+            view.up,
+            meta.up_off_words as usize * 4,
+            meta.gate_row_bytes,
+            gate_stride,
+        ),
+        (
+            view.down,
+            meta.down_off_words as usize * 4,
+            meta.down_row_bytes,
+            meta.down_row_words as usize * 4,
+        ),
+    ] {
+        let target = dst
+            .get_mut(off..)
+            .ok_or_else(|| gpu_err("expert slot truncated"))?;
+        copy_strided_rows(target, part, part.len() / row_bytes, row_bytes, stride)?;
+    }
+    Ok(())
+}
+
 fn pack_expert_slot(
     dst: &mut [u8],
     meta: &ExpertLayerMeta,
@@ -2895,7 +3164,7 @@ fn gpu_state_bytes_at(
     let readback_words = shared
         .cfg
         .n_vocab
-        .max(shared.cfg.n_expert)
+        .max(shared.cfg.n_expert.saturating_add(shared.cfg.n_embd))
         .max(capacity.saturating_add(2))
         .max(4);
     let bytes = buffer_size((st.total_words as u64) * 4)
@@ -2904,6 +3173,23 @@ fn gpu_state_bytes_at(
         .saturating_add(buffer_size((exp_act_words as u64) * 4))
         .saturating_add(readback_size(readback_words));
     usize::try_from(bytes).map_err(|_| gpu_err("per-slot state bytes overflow usize"))
+}
+
+/// Per-runner buffers of the CPU-evaluated experts.
+#[derive(Default)]
+struct HostExec {
+    /// Keys the current pass evaluated on the CPU.
+    computed: Vec<u32>,
+    out: Vec<f32>,
+    scratch: EvalScratch,
+}
+
+/// Expert outputs that the next batch adds to the residual streams.
+struct PendingExperts {
+    layer: usize,
+    weights: Vec<f32>,
+    /// The experts wait in the active buffer and still have to run.
+    staged: bool,
 }
 
 pub struct DeepSeekV41GpuRunner {
@@ -2925,8 +3211,11 @@ pub struct DeepSeekV41GpuRunner {
     exp_act: Arc<wgpu::Buffer>,
     readback: Arc<wgpu::Buffer>,
     raw_bg: Arc<wgpu::BindGroup>,
+    cache_bgs: Arc<[Arc<wgpu::BindGroup>]>,
+    /// Buffers of the streaming path.
     staging: Vec<u8>,
     read_temps: Vec<u8>,
+    host_exec: HostExec,
     logits: Vec<f32>,
     host_emb: Vec<f32>,
     engram_rows: Vec<u64>,
@@ -3049,6 +3338,19 @@ impl DeepSeekV41GpuRunner {
             exp_pool.as_ref(),
             exp_act.as_ref(),
         ));
+        let cache_bgs = shared
+            .lock_vram()
+            .shards
+            .iter()
+            .map(|shard| {
+                Arc::new(shared.make_raw_bind_group(
+                    scratch.as_ref(),
+                    ids.as_ref(),
+                    shard.as_ref(),
+                    exp_act.as_ref(),
+                ))
+            })
+            .collect();
         // Fixed route slot ids [0, 1, ..., topk-1] used by the device-addressed
         // raw/F32 expert kernels (each staged expert lives in its own slot).
         let mut route_ids = vec![0u32; shared.max_topk];
@@ -3071,13 +3373,6 @@ impl DeepSeekV41GpuRunner {
                 "GPU VRAM allocation failed while allocating runner buffers ({error}); lower --ctx-size/--max-slots or use --device cpu"
             )));
         }
-        let staging = vec![0u8; shared.max_topk * shared.slot_bytes as usize];
-        let read_temps = vec![
-            0u8;
-            shared
-                .max_topk
-                .saturating_mul(shared.max_expert_slice_bytes)
-        ];
         let logits = vec![0.0f32; cfg.n_vocab];
         let host_emb = vec![0.0f32; cfg.n_embd];
         let hash_cols = cfg.engram_hash_cols();
@@ -3104,8 +3399,10 @@ impl DeepSeekV41GpuRunner {
             exp_act,
             readback,
             raw_bg,
-            staging,
-            read_temps,
+            cache_bgs,
+            staging: Vec::new(),
+            read_temps: Vec::new(),
+            host_exec: HostExec::default(),
             logits,
             host_emb,
             engram_rows,
@@ -3341,25 +3638,8 @@ impl DeepSeekV41GpuRunner {
         let gate_bytes = shared.gguf.tensor_bytes(&meta.gate_tensor)?;
         let down_bytes = shared.gguf.tensor_bytes(&meta.down_tensor)?;
         let mut staging = std::mem::take(&mut self.staging);
-        let mut miss_ranks: Vec<(usize, usize)> = Vec::with_capacity(topk);
-        for (rank, &expert) in selected.iter().enumerate() {
-            let key = (layer * shared.cfg.n_expert + expert) as u32;
-            if let Some(cache) = &shared.host_cache {
-                let uploaded = cache.with_slot(key, |data| {
-                    shared.queue.write_buffer(
-                        self.exp_pool.as_ref(),
-                        (rank * slot_bytes) as u64,
-                        data,
-                    );
-                });
-                if uploaded.is_some() {
-                    continue;
-                }
-                cache.note_miss();
-            }
-            miss_ranks.push((rank, expert));
-        }
-        if !miss_ranks.is_empty() {
+        let ranked: Vec<(usize, usize)> = selected.iter().copied().enumerate().collect();
+        if !ranked.is_empty() {
             if let Some(file) = &shared.expert_file {
                 let mut temps = std::mem::take(&mut self.read_temps);
                 let max_slice = shared.max_expert_slice_bytes;
@@ -3383,9 +3663,9 @@ impl DeepSeekV41GpuRunner {
                     };
                     read_expert_slice(dst, tmp, meta, expert, file_ref)
                 };
-                if miss_ranks.len() > 1 {
+                if ranked.len() > 1 {
                     use rayon::prelude::*;
-                    let results: Vec<Result<(), EngineError>> = miss_ranks
+                    let results: Vec<Result<(), EngineError>> = ranked
                         .par_iter()
                         .map(|&(rank, expert)| task(rank, expert))
                         .collect();
@@ -3393,11 +3673,11 @@ impl DeepSeekV41GpuRunner {
                         res?;
                     }
                 } else {
-                    let (rank, expert) = miss_ranks[0];
+                    let (rank, expert) = ranked[0];
                     task(rank, expert)?;
                 }
                 self.read_temps = temps;
-            } else if miss_ranks.len() > 1 {
+            } else if ranked.len() > 1 {
                 struct StagingPtr(*mut u8);
                 // SAFETY: every (rank, expert) pair is unique and the staging
                 // buffer is sized for max_topk slots, so the disjoint slices
@@ -3407,7 +3687,7 @@ impl DeepSeekV41GpuRunner {
                 let ptr = StagingPtr(staging.as_mut_ptr());
                 use rayon::prelude::*;
                 let ptr_ref = &ptr;
-                let results: Vec<Result<(), EngineError>> = miss_ranks
+                let results: Vec<Result<(), EngineError>> = ranked
                     .par_iter()
                     .map(|&(rank, expert)| {
                         let dst = unsafe {
@@ -3423,25 +3703,94 @@ impl DeepSeekV41GpuRunner {
                     res?;
                 }
             } else {
-                let (rank, expert) = miss_ranks[0];
+                let (rank, expert) = ranked[0];
                 let dst = &mut staging[rank * slot_bytes..(rank + 1) * slot_bytes];
                 pack_expert_slot(dst, meta, expert, gate_bytes, down_bytes)?;
             }
-            for &(rank, expert) in &miss_ranks {
+            for &(rank, _) in &ranked {
                 let chunk = &staging[rank * slot_bytes..(rank + 1) * slot_bytes];
                 shared.queue.write_buffer(
                     self.exp_pool.as_ref(),
                     (rank * slot_bytes) as u64,
                     chunk,
                 );
-                if let Some(cache) = &shared.host_cache {
-                    let key = (layer * shared.cfg.n_expert + expert) as u32;
-                    cache.insert(key, chunk);
-                }
             }
         }
         self.staging = staging;
         Ok(())
+    }
+
+    /// Evaluate the routed experts of one layer: VRAM-cached experts on the
+    /// GPU, together with the shared expert, and the others on the CPU from the
+    /// host tier meanwhile. Returns the weights of the expert outputs.
+    fn hybrid_experts(
+        &mut self,
+        host: &HostExperts,
+        bufs: &RunnerGpuBufs,
+        layer: usize,
+        selected: &[usize],
+        weights: &[f32],
+        x: &[f32],
+    ) -> Result<Vec<f32>, EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let hidden = shared.cfg.n_embd;
+        let experts: Vec<u32> = selected.iter().map(|&expert| expert as u32).collect();
+        host.touch(layer, &experts);
+        let mut routes = Vec::with_capacity(experts.len());
+        // `(shard, slot, weight)`, grouped by shard below.
+        let mut cached = Vec::with_capacity(experts.len());
+        {
+            // Held until the submit: promotions of other runners may reuse the
+            // slots afterwards.
+            let vram = shared.lock_vram();
+            for (&expert, &weight) in experts.iter().zip(weights) {
+                let key = (layer * shared.cfg.n_expert) as u32 + expert;
+                match vram.locate(key) {
+                    Some((shard, slot)) => cached.push((shard, slot, weight)),
+                    None => {
+                        self.host_exec.computed.push(key);
+                        routes.push(RoutedExpert {
+                            token: 0,
+                            expert,
+                            weight,
+                        });
+                    }
+                }
+            }
+            cached.sort_by_key(|&(shard, ..)| shard);
+            let mut batch = Batch::new(&shared, self.runner_id, bufs);
+            batch.shared_expert(layer)?;
+            if !cached.is_empty() {
+                let slots: Vec<u32> = cached.iter().map(|&(_, slot, _)| slot).collect();
+                shared.queue.write_buffer(
+                    bufs.ids.as_ref(),
+                    u64::from(CACHED_ROUTE_WORD_OFF) * 4,
+                    bytemuck::cast_slice(&slots),
+                );
+            }
+            let mut rank = 0;
+            for group in cached.chunk_by(|a, b| a.0 == b.0) {
+                let bindings = Arc::clone(&batch.cache_bgs[group[0].0]);
+                let ids_off = CACHED_ROUTE_WORD_OFF + rank as u32;
+                batch.raw_experts(layer, &bindings, ids_off, rank, group.len())?;
+                rank += group.len();
+            }
+            batch.submit()?;
+        }
+        let mut weights: Vec<f32> = cached.iter().map(|&(.., weight)| weight).collect();
+        if !routes.is_empty() {
+            let exec = &mut self.host_exec;
+            exec.out.resize(hidden, 0.0);
+            host.evaluate(layer, x, &routes, &mut exec.out, &mut exec.scratch)?;
+            // The CPU sum joins the combine as one more unit-weight expert.
+            shared.queue.write_buffer(
+                bufs.exp_act.as_ref(),
+                (u64::from(shared.exp_tmp_off) + (weights.len() * hidden) as u64) * 4,
+                bytemuck::cast_slice(&exec.out),
+            );
+            weights.push(1.0);
+        }
+        Ok(weights)
     }
 
     fn forward_gpu(
@@ -3463,7 +3812,13 @@ impl DeepSeekV41GpuRunner {
             exp_act: Arc::clone(&self.exp_act),
             readback: Arc::clone(&self.readback),
             raw_bg: Arc::clone(&self.raw_bg),
+            cache_bgs: Arc::clone(&self.cache_bgs),
         };
+        if let Some(host) = &shared.host {
+            host.begin_pass();
+        }
+        self.host_exec.computed.clear();
+        let _awake = shared.awake.as_ref().map(GpuKeepAwake::hold);
         let hidden = cfg.n_embd;
         let hc = cfg.hc_mult;
         let hd = cfg.head_dim;
@@ -3510,7 +3865,7 @@ impl DeepSeekV41GpuRunner {
                 cvals[i] = self.engram_history[i - 1];
             }
         }
-        let mut prev_route: Option<(usize, Vec<usize>, Vec<f32>)> = None;
+        let mut pending: Option<PendingExperts> = None;
 
         for layer in 0..cfg.n_layer {
             let lw = &shared.layers[layer];
@@ -3520,8 +3875,8 @@ impl DeepSeekV41GpuRunner {
             let owns_key = cfg.owns_index_key(layer);
             let engram_idx = cfg.engram_layer_index(layer);
             let mut batch = Batch::new(&shared, runner_id, &bufs);
-            if let Some((pl, sel, w)) = prev_route.take() {
-                batch.expert_block(pl, &sel, &w)?;
+            if let Some(experts) = pending.take() {
+                batch.pending_experts(&experts)?;
             }
             if layer == 0 {
                 batch.copy_f32(2, shared.aux_layout.identity_pre, 0, sc.pre_mix, hc as u32)?;
@@ -3850,10 +4205,15 @@ impl DeepSeekV41GpuRunner {
             )?;
             batch.gemv(lw.router, n_expert, hidden, 0, sc.xin, sc.router)?;
             batch.copy_to_readback(sc.router, 0, n_expert as u32);
+            if shared.host.is_some() {
+                batch.copy_to_readback(sc.xin, n_expert as u32, hidden as u32);
+            }
             batch.submit()?;
-            let router = self.read_f32(&bufs.readback, n_expert)?;
+            let inputs = if shared.host.is_some() { hidden } else { 0 };
+            let routed = self.read_f32(&bufs.readback, n_expert + inputs)?;
+            let (router, x) = routed.split_at(n_expert);
             let mut scores = vec![0.0f32; n_expert];
-            sqrt_softplus_scores(&router, &mut scores);
+            sqrt_softplus_scores(router, &mut scores);
             let bias_start = lw.router_bias as usize;
             let bias = shared
                 .aux_layout
@@ -3862,13 +4222,23 @@ impl DeepSeekV41GpuRunner {
                 .ok_or_else(|| gpu_err("router bias slice out of range"))?;
             let selected = select_experts(&scores, bias, cfg.n_expert_used);
             let weights = route_weights(&scores, &selected, cfg.routed_scale);
-            self.stage_experts(layer, &selected)?;
-            prev_route = Some((layer, selected, weights));
+            let (weights, staged) = if let Some(host) = &shared.host {
+                let weights = self.hybrid_experts(host, &bufs, layer, &selected, &weights, x)?;
+                (weights, false)
+            } else {
+                self.stage_experts(layer, &selected)?;
+                (weights, true)
+            };
+            pending = Some(PendingExperts {
+                layer,
+                weights,
+                staged,
+            });
         }
 
         let mut batch = Batch::new(&shared, runner_id, &bufs);
-        if let Some((pl, sel, w)) = prev_route.take() {
-            batch.expert_block(pl, &sel, &w)?;
+        if let Some(experts) = pending.take() {
+            batch.pending_experts(&experts)?;
         }
         batch.hc_pre_norm(
             hidden,
@@ -3886,6 +4256,15 @@ impl DeepSeekV41GpuRunner {
         batch.submit()?;
         if need_logits {
             self.logits = self.read_f32(&bufs.readback, cfg.n_vocab)?;
+        }
+        if let Some(host) = &shared.host {
+            host.promote(
+                &self.host_exec.computed,
+                &mut CachedExperts {
+                    shared: &shared,
+                    cache: &mut shared.lock_vram(),
+                },
+            )?;
         }
         if !cfg.engram_layers.is_empty() && max_ngram > 1 {
             let hist = self.engram_history;
@@ -3989,56 +4368,8 @@ mod tests {
             exp_act: Arc::clone(&r.exp_act),
             readback: Arc::clone(&r.readback),
             raw_bg: Arc::clone(&r.raw_bg),
+            cache_bgs: Arc::clone(&r.cache_bgs),
         }
-    }
-
-    #[test]
-    fn host_cache_default_is_bounded_by_physical_ram() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let slot = 10_240_000u64;
-        assert_eq!(
-            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(96 * GIB), slot),
-            49_152
-        );
-        assert_eq!(
-            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(64 * GIB), slot),
-            32_768
-        );
-        assert_eq!(
-            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(32 * GIB), slot),
-            16_384
-        );
-        assert_eq!(
-            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(16 * GIB), slot),
-            8_192
-        );
-        assert_eq!(
-            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(512 * GIB), slot),
-            DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB
-        );
-        assert_eq!(
-            default_deepseek_v41_host_expert_cache_mib_for_ram(None, slot),
-            FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB
-        );
-        // Tiny RAM still reserves at least one packed slot.
-        assert_eq!(
-            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(4 * MIB), slot),
-            slot.div_ceil(MIB)
-        );
-        let big_slot = 40 * MIB;
-        assert_eq!(
-            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(4 * MIB), big_slot),
-            40
-        );
-        assert_eq!(
-            default_deepseek_v41_host_expert_cache_mib_for_ram(None, big_slot),
-            FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB
-        );
-        let huge_slot = 10_000 * MIB;
-        assert_eq!(
-            default_deepseek_v41_host_expert_cache_mib_for_ram(None, huge_slot),
-            10_000
-        );
     }
 
     #[test]
@@ -4454,9 +4785,9 @@ mod tests {
     }
 
     #[test]
-    fn gpu_quantized_fixture_matches_cpu_and_host_cache_is_invariant() {
+    fn gpu_quantized_fixture_matches_cpu_with_and_without_host_tier() {
         if !gpu_available() {
-            eprintln!("skipping gpu_quantized_fixture_matches_cpu_and_host_cache_is_invariant: no GPU adapter");
+            eprintln!("skipping gpu_quantized_fixture_matches_cpu_with_and_without_host_tier: no GPU adapter");
             return;
         }
         let gguf = Arc::new(crate::deepseek_v41::test_fixture::gpu_quant_gguf());
@@ -4552,11 +4883,14 @@ mod tests {
             let lc = cpu.forward_token(tok, i).unwrap().to_vec();
             let lg = gpu.forward_token(tok, i).unwrap().to_vec();
             let lgn = gpu_nc.forward_token(tok, i).unwrap().to_vec();
-            assert_eq!(
-                lg.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                lgn.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "host cache changed GPU logits at {i}"
-            );
+            // The tier evaluates experts on the CPU until they are promoted to
+            // VRAM: equal to streaming up to rounding.
+            let tier_diff = lg
+                .iter()
+                .zip(lgn.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(tier_diff < 1e-4, "host tier diff {tier_diff} at {i}");
             let diff = lc
                 .iter()
                 .zip(lg.iter())
@@ -4592,10 +4926,13 @@ mod tests {
             max_diff < 1e-4,
             "quant decode max logit diff {max_diff} (previously measured ~6.1e-5)"
         );
-        // Host cache stats should show hits after the prompt repeat.
-        let stats = shared.host_cache_stats().unwrap();
-        assert!(stats.hits > 0, "host cache had no hits: {stats:?}");
-        assert!(stats.misses > 0);
+        // Experts were served from RAM and the used ones promoted to VRAM.
+        let stats = shared.host_stats().unwrap();
+        assert!(stats.hits > 0, "host tier had no hits: {stats:?}");
+        assert!(shared.summary().vram_expert_cache_slots > 0);
+        assert!(!shared.lock_vram().map.is_empty(), "nothing was promoted");
+        assert!(shared_nocache.host_stats().is_none());
+        assert_eq!(shared_nocache.summary().vram_expert_cache_slots, 0);
         // Rewind replay parity.
         gpu.rewind(2).unwrap();
         cpu.rewind(2).unwrap();
@@ -4902,7 +5239,7 @@ mod tests {
             .saturating_mul(cfg.moe_inter.saturating_add(cfg.n_embd));
         let rb16 = cfg
             .n_vocab
-            .max(cfg.n_expert)
+            .max(cfg.n_expert + cfg.n_embd)
             .max(16usize.saturating_add(2))
             .max(4);
         let expected16 = buffer_size((st16.total_words as u64) * 4)

@@ -458,8 +458,8 @@ fn mimo2_gpu_batched_prefill_chunks_ring_cache_and_options() {
         }
     }
 
-    // Host RAM cache invariance: enabled, eviction-prone, and disabled tiers
-    // produce bit-identical batched outputs.
+    // The host tier evaluates routed experts on the CPU, so it matches GPU
+    // streaming up to rounding and does not depend on what is resident.
     let mut no_host = Mimo2GpuRunner::new_with_options(
         Arc::clone(&gguf),
         cfg.clone(),
@@ -495,10 +495,9 @@ fn mimo2_gpu_batched_prefill_chunks_ring_cache_and_options() {
     assert!(summary.host_expert_cache_slots > 0, "{summary:?}");
     assert!(summary.host_expert_cache_bytes > 0, "{summary:?}");
     let out_first = with_host.prefill_batch(&tokens, 0, true).unwrap().unwrap();
-    assert_eq!(
-        out_first.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        out_nohost.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-    );
+    let diff = max_abs_diff(&out_first, &out_nohost);
+    assert!(diff < 1e-3, "host tier vs streaming diff {diff}");
+    assert_eq!(argmax(&out_first), argmax(&out_nohost));
     let st1 = with_host.expert_cache_stats();
     assert!(st1.host_slots > 0, "{st1:?}");
     assert!(st1.host_resident > 0, "{st1:?}");
@@ -507,7 +506,7 @@ fn mimo2_gpu_batched_prefill_chunks_ring_cache_and_options() {
     let out_second = with_host.prefill_batch(&tokens, 0, true).unwrap().unwrap();
     assert_eq!(
         out_second.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        out_nohost.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        out_first.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
     let st2 = with_host.expert_cache_stats();
     assert!(
@@ -1089,6 +1088,7 @@ fn mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging() {
             cfg.text_layers,
             Mimo2GpuOptions {
                 expert_cache_mib: Some(0),
+                host_expert_cache_mib: Some(0),
                 ..Mimo2GpuOptions::default()
             },
         ),
@@ -1118,6 +1118,7 @@ fn mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging() {
                 max_cache_slots: Some(3),
                 shard_slot_limit: Some(1),
                 prefill_chunk: Some(1),
+                host_expert_cache_mib: Some(0),
                 ..Mimo2GpuOptions::default()
             },
         ),
@@ -1156,6 +1157,7 @@ fn mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging() {
             Mimo2GpuOptions {
                 expert_cache_mib: Some(0),
                 fast_path: MoeFastPath::Auto,
+                host_expert_cache_mib: Some(0),
                 ..Mimo2GpuOptions::default()
             },
         ),
@@ -1172,6 +1174,7 @@ fn mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging() {
             Mimo2GpuOptions {
                 expert_cache_mib: Some(0),
                 fast_path: MoeFastPath::Off,
+                host_expert_cache_mib: Some(0),
                 ..Mimo2GpuOptions::default()
             },
         ),
@@ -1187,6 +1190,47 @@ fn mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging() {
         par_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         ser_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_host_tier_promotes_hot_experts_and_matches_cpu() {
+    use loki_engine::mimo2::{Mimo2GpuOptions, Mimo2GpuRunner};
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    let tokens = [3u32, 7, 11, 13, 17, 19, 23];
+    let Some(mut runner) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                max_cache_slots: Some(3),
+                shard_slot_limit: Some(2),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_host_tier_promotes_hot_experts_and_matches_cpu",
+    ) else {
+        return;
+    };
+    assert!(runner.summary().host_expert_cache_slots > 0);
+    // The first pass starts on the CPU and fills the VRAM slots; the second one
+    // mixes cached experts from both shards with CPU-evaluated ones.
+    for _ in 0..2 {
+        runner.reset();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let got = runner.forward_token(tok, i).unwrap().to_vec();
+            let want = cpu_logits_at(&tokens[..=i], &gguf, &cfg);
+            assert!(max_abs_diff(&got, &want) < 5e-2, "token {i}");
+            assert_eq!(argmax(&got), argmax(&want), "token {i}");
+        }
+    }
+    let st = runner.expert_cache_stats();
+    assert_eq!((st.slots, st.shards), (3, 2));
+    assert_eq!(st.resident, 3, "{st:?}");
+    assert!(st.hits > 0 && st.misses > 0, "{st:?}");
 }
 
 #[cfg(feature = "gpu")]

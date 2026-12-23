@@ -1,7 +1,5 @@
 //! Token sampling: penalties, temperature, top-k, top-p and min-p.
 
-use std::cmp::Ordering;
-
 use serde::{Deserialize, Serialize};
 
 use crate::EngineError;
@@ -125,16 +123,26 @@ fn apply_penalties(logits: &mut [f32], counts: &[u32], params: &SamplingParams) 
     }
 }
 
-fn argmax(logits: &[f32]) -> u32 {
-    let mut best = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        if v > best_v {
-            best_v = v;
-            best = i;
+/// Largest value; NaNs are ignored.
+fn largest(logits: &[f32]) -> f32 {
+    // Lanes let the compiler vectorize the scan, which matters for vocabularies
+    // of 250k tokens.
+    let mut lanes = [f32::NEG_INFINITY; 16];
+    let blocks = logits.chunks_exact(lanes.len());
+    let tail = blocks.remainder();
+    for block in blocks {
+        for (max, &v) in lanes.iter_mut().zip(block) {
+            *max = if v > *max { v } else { *max };
         }
     }
-    best as u32
+    let values = lanes.iter().chain(tail);
+    values.fold(f32::NEG_INFINITY, |max, &v| if v > max { v } else { max })
+}
+
+/// Index of the first largest value; NaNs are ignored.
+fn argmax(logits: &[f32]) -> u32 {
+    let best = largest(logits);
+    logits.iter().position(|&v| v == best).unwrap_or(0) as u32
 }
 
 /// Validate a token-id logit bias map for an engine vocabulary.
@@ -190,12 +198,19 @@ pub fn is_deterministic_greedy(params: &SamplingParams) -> bool {
     params.temperature <= 0.0 || params.top_k == 1
 }
 
+/// Whether the largest unmodified logit alone decides every token.
+pub(crate) fn is_plain_greedy(params: &SamplingParams) -> bool {
+    is_deterministic_greedy(params)
+        && params.repetition_penalty == 1.0
+        && params.frequency_penalty == 0.0
+        && params.presence_penalty == 0.0
+}
+
 /// Replace NaNs with `-inf` and apply repetition/frequency/presence penalties.
 fn sanitize_and_penalize(logits: &mut [f32], counts: &[u32], params: &SamplingParams) {
+    // Unconditional stores let the compiler vectorize this scan.
     for l in logits.iter_mut() {
-        if l.is_nan() {
-            *l = f32::NEG_INFINITY;
-        }
+        *l = if l.is_nan() { f32::NEG_INFINITY } else { *l };
     }
     if !counts.is_empty() {
         apply_penalties(logits, counts, params);
@@ -260,79 +275,199 @@ pub fn sample_from_prepared_logits(
     }
 
     let inv_temp = 1.0 / params.temperature;
-    let mut max_logit = f32::NEG_INFINITY;
-    for &l in logits.iter() {
-        let s = l * inv_temp;
-        if s > max_logit {
-            max_logit = s;
-        }
-    }
+    let max_logit = largest(logits) * inv_temp;
     if !max_logit.is_finite() {
         return Err(EngineError::Inference("all logits are non-finite".into()));
     }
-    let mut sum = 0.0f64;
-    let mut candidates: Vec<(f32, u32)> = Vec::with_capacity(logits.len());
-    for (i, &l) in logits.iter().enumerate() {
-        let e = ((l * inv_temp) - max_logit).exp();
-        if e > 0.0 && e.is_finite() {
-            sum += e as f64;
-            candidates.push((e, i as u32));
-        }
-    }
-    if candidates.is_empty() || sum <= 0.0 {
+    let weights = Weights {
+        logits,
+        inv_temp,
+        max_logit,
+    };
+    let mut band: Vec<Candidate> = Vec::new();
+    let sum = weights.gather(WEIGHT_BANDS[0], f32::INFINITY, &mut band);
+    // The most likely token has a weight of about 1.
+    if band.is_empty() || !sum.is_finite() {
         return Err(EngineError::Inference(
             "softmax produced no valid candidates".into(),
         ));
     }
     let inv_sum = (1.0 / sum) as f32;
-    for c in candidates.iter_mut() {
-        c.0 *= inv_sum;
-    }
-    let max_prob = 1.0f32.min(1.0 / sum as f32);
+    let min_prob = if params.min_p > 0.0 {
+        params.min_p * inv_sum.min(1.0)
+    } else {
+        0.0
+    };
+    let top_k = match params.top_k {
+        0 => usize::MAX,
+        k => k,
+    };
+    let limited = min_prob > 0.0 || top_k < logits.len() || params.top_p < 1.0;
+    let random = rng.next_f32() as f64;
 
-    // min-p filtering relative to the most likely token.
-    if params.min_p > 0.0 {
-        let threshold = params.min_p * max_prob;
-        candidates.retain(|c| c.0 >= threshold);
-    }
-
-    // top-k filtering.
-    if params.top_k > 0 && candidates.len() > params.top_k {
-        let k = params.top_k;
-        candidates.select_nth_unstable_by(k - 1, |a, b| {
-            b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
-        });
-        candidates.truncate(k);
-    }
-    candidates.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
-
-    // top-p (nucleus) filtering: keep the smallest prefix whose cumulative mass >= top_p.
-    let mut keep = candidates.len();
-    if params.top_p < 1.0 {
-        let mut cum = 0.0f32;
-        for (i, c) in candidates.iter().enumerate() {
-            cum += c.0;
-            if cum >= params.top_p {
-                keep = i + 1;
+    // Go through the candidates in order of falling probability, one band after
+    // the other, until a filter says stop. Without filters all candidates count,
+    // and the walk can stop at the chosen one.
+    let mut kept: Vec<(f32, u32)> = Vec::new();
+    let mut mass = 0.0f64;
+    'bands: for (index, &lower) in WEIGHT_BANDS.iter().enumerate() {
+        if index > 0 {
+            let upper = WEIGHT_BANDS[index - 1];
+            if upper * inv_sum < min_prob {
                 break;
+            }
+            band.clear();
+            weights.gather(lower, upper, &mut band);
+        }
+        band.sort_unstable();
+        for candidate in &band {
+            let id = candidate.id();
+            let prob = candidate.weight() * inv_sum;
+            // min-p compares with the most likely token.
+            if prob < min_prob || kept.len() == top_k {
+                break 'bands;
+            }
+            kept.push((prob, id));
+            mass += prob as f64;
+            // top-p keeps the smallest prefix with at least this mass.
+            if params.top_p < 1.0 && mass >= params.top_p as f64 {
+                break 'bands;
+            }
+            if !limited && random < mass {
+                return Ok(id);
             }
         }
     }
-    candidates.truncate(keep.max(1));
-
-    let total: f64 = candidates.iter().map(|c| c.0 as f64).sum();
-    if total <= 0.0 {
-        return Ok(candidates[0].1);
-    }
-    let r = rng.next_f32() as f64 * total;
-    let mut acc = 0.0f64;
-    for &(p, id) in &candidates {
-        acc += p as f64;
-        if r < acc {
+    let threshold = random * mass;
+    let mut reached = 0.0f64;
+    for &(prob, id) in &kept {
+        reached += prob as f64;
+        if threshold < reached {
             return Ok(id);
         }
     }
-    Ok(candidates[candidates.len() - 1].1)
+    let last = kept.last().map(|&(_, id)| id);
+    last.or(band.first().map(|c| c.id()))
+        .ok_or_else(|| EngineError::Inference("no candidate passed the filters".into()))
+}
+
+/// Lower ends of the weight bands that the candidates are gathered in. Weights are
+/// relative to the most likely token, so few candidates are in the first band, and
+/// the filters rarely let the others matter.
+const WEIGHT_BANDS: [f32; 3] = [1e-3, 1e-7, f32::MIN_POSITIVE];
+
+/// A token and its positive weight, ordered by falling weight, then by id.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Candidate(u64);
+
+impl Candidate {
+    fn new(weight: f32, id: u32) -> Self {
+        Self((!weight.to_bits() as u64) << 32 | id as u64)
+    }
+
+    fn weight(self) -> f32 {
+        f32::from_bits(!(self.0 >> 32) as u32)
+    }
+
+    fn id(self) -> u32 {
+        self.0 as u32
+    }
+}
+
+/// Logits that are looked at together, a multiple of the lanes of a sum.
+const WEIGHT_BLOCK: usize = 64;
+
+/// Softmax weights relative to the most likely token.
+struct Weights<'a> {
+    logits: &'a [f32],
+    inv_temp: f32,
+    /// Largest logit times `inv_temp`.
+    max_logit: f32,
+}
+
+impl Weights<'_> {
+    /// Append the tokens with weights from `lower` to below `upper` to `band` and
+    /// return the sum of all weights.
+    fn gather(&self, lower: f32, upper: f32, band: &mut Vec<Candidate>) -> f64 {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2.
+            return unsafe { self.gather_avx2(lower, upper, band) };
+        }
+        self.gather_blocks(lower, upper, band)
+    }
+
+    /// The same operations as `gather_blocks` on wider vectors.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn gather_avx2(&self, lower: f32, upper: f32, band: &mut Vec<Candidate>) -> f64 {
+        self.gather_blocks(lower, upper, band)
+    }
+
+    #[inline(always)]
+    fn gather_blocks(&self, lower: f32, upper: f32, band: &mut Vec<Candidate>) -> f64 {
+        let mut total = 0.0f64;
+        let mut weights = [0.0f32; WEIGHT_BLOCK];
+        for (index, block) in self.logits.chunks(WEIGHT_BLOCK).enumerate() {
+            let weights = &mut weights[..block.len()];
+            for (weight, &logit) in weights.iter_mut().zip(block) {
+                *weight = exp_nonpositive(logit * self.inv_temp - self.max_logit);
+            }
+            total += sum_f32(weights);
+            let hits = weights
+                .iter()
+                .fold(0u32, |n, &w| n + ((w >= lower) as u32 & (w < upper) as u32));
+            if hits == 0 {
+                continue;
+            }
+            for (at, &weight) in weights.iter().enumerate() {
+                if weight >= lower && weight < upper {
+                    band.push(Candidate::new(weight, (index * WEIGHT_BLOCK + at) as u32));
+                }
+            }
+        }
+        total
+    }
+}
+
+/// Sum of at most `WEIGHT_BLOCK` values.
+#[inline(always)]
+fn sum_f32(values: &[f32]) -> f64 {
+    let mut lanes = [0.0f32; 8];
+    let blocks = values.chunks_exact(lanes.len());
+    let tail: f32 = blocks.remainder().iter().sum();
+    for block in blocks {
+        for (lane, &v) in lanes.iter_mut().zip(block) {
+            *lane += v;
+        }
+    }
+    lanes.iter().map(|&v| v as f64).sum::<f64>() + tail as f64
+}
+
+/// `exp(x)` for `x <= 0` to within 2 ulp, 0 below -87 and for NaN. Unlike the
+/// function of the standard library it can be vectorized.
+#[inline(always)]
+fn exp_nonpositive(x: f32) -> f32 {
+    const LOWEST: f32 = -87.0;
+    // Adding this rounds to an integer, which the low bits then hold.
+    const ROUND: f32 = 12_582_912.0;
+    let clamped = if x > LOWEST { x } else { LOWEST };
+    let shifted = clamped * std::f32::consts::LOG2_E + ROUND;
+    let n = shifted - ROUND;
+    let r = clamped - n * 0.693_359_4 + n * 2.121_944_4e-4;
+    let mut y = 1.987_569_1e-4;
+    y = y * r + 1.398_2e-3;
+    y = y * r + 8.333_452e-3;
+    y = y * r + 4.166_579_6e-2;
+    y = y * r + 1.666_666_5e-1;
+    y = y * r + 0.5;
+    y = y * r * r + r + 1.0;
+    let scale = f32::from_bits(shifted.to_bits().wrapping_add(127) << 23);
+    if x > LOWEST {
+        y * scale
+    } else {
+        0.0
+    }
 }
 
 /// Apply penalties and sample one token from `logits`.
@@ -379,12 +514,7 @@ pub fn log_softmax_top(
     if chosen_idx >= logits.len() {
         return Err(EngineError::InvalidToken(chosen));
     }
-    let mut max_logit = f32::NEG_INFINITY;
-    for &l in logits {
-        if l.is_finite() && l > max_logit {
-            max_logit = l;
-        }
-    }
+    let max_logit = largest(logits);
     if !max_logit.is_finite() {
         return Err(EngineError::Inference(
             "logprobs require at least one finite logit".into(),
@@ -400,28 +530,34 @@ pub fn log_softmax_top(
     // `top` holds (logit, token_id) sorted best-first: higher logit, then
     // smaller id for deterministic tie ordering.
     let mut top: Vec<(f32, u32)> = Vec::with_capacity(n);
-    let mut sum_exp = 0.0f64;
-    for (i, &l) in logits.iter().enumerate() {
-        if !l.is_finite() {
+    for (index, block) in logits.chunks(WEIGHT_BLOCK).enumerate() {
+        let worst = if top.len() == n {
+            top.last().map_or(f32::INFINITY, |&(l, _)| l)
+        } else {
+            f32::NEG_INFINITY
+        };
+        // Equal logits rank by id, so later ones never replace earlier ones.
+        if block.iter().fold(0, |hits, &l| hits + (l > worst) as u32) == 0 {
             continue;
         }
-        sum_exp += ((l - max_logit) as f64).exp();
-        if n == 0 {
-            continue;
-        }
-        let id = i as u32;
-        if top.len() == n {
-            let (worst_logit, worst_id) = *top.last().expect("non-empty top");
-            if l < worst_logit || (l == worst_logit && id >= worst_id) {
+        for (at, &l) in block.iter().enumerate() {
+            let full = top.len() == n;
+            if !l.is_finite() || full && top.last().is_none_or(|&(worst, _)| l <= worst) {
                 continue;
             }
-        }
-        let pos = top.partition_point(|&(tl, tid)| tl > l || (tl == l && tid < id));
-        top.insert(pos, (l, id));
-        if top.len() > n {
-            top.pop();
+            if full {
+                top.pop();
+            }
+            let pos = top.partition_point(|&(tl, _)| tl >= l);
+            top.insert(pos, (l, (index * WEIGHT_BLOCK + at) as u32));
         }
     }
+    let weights = Weights {
+        logits,
+        inv_temp: 1.0,
+        max_logit,
+    };
+    let sum_exp = weights.gather(f32::INFINITY, f32::INFINITY, &mut Vec::new());
     if !(sum_exp > 0.0) || !sum_exp.is_finite() {
         return Err(EngineError::Inference(
             "logprobs normalization failed (non-finite sum)".into(),
@@ -488,6 +624,94 @@ mod tests {
             assert_eq!(a, b);
             assert!(a == 2 || a == 3);
         }
+    }
+
+    /// The filters one after the other on the sorted softmax of all tokens.
+    fn sample_by_sorting(logits: &[f32], params: &SamplingParams, random: f64) -> u32 {
+        let scaled = |l: f32| (l / params.temperature) as f64;
+        let max = logits.iter().map(|&l| scaled(l)).fold(f64::MIN, f64::max);
+        let sum: f64 = logits.iter().map(|&l| (scaled(l) - max).exp()).sum();
+        let mut all: Vec<(f64, u32)> = logits
+            .iter()
+            .zip(0..)
+            .map(|(&l, id)| ((scaled(l) - max).exp() / sum, id))
+            .collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        all.retain(|c| c.0 >= params.min_p as f64 / sum);
+        if params.top_k > 0 {
+            all.truncate(params.top_k);
+        }
+        let mut mass = 0.0;
+        let nucleus = all.iter().position(|c| {
+            mass += c.0;
+            params.top_p < 1.0 && mass >= params.top_p as f64
+        });
+        all.truncate(nucleus.map_or(all.len(), |last| last + 1));
+        let mut left = random * all.iter().map(|c| c.0).sum::<f64>();
+        let hit = all.iter().find(|c| {
+            left -= c.0;
+            left < 0.0
+        });
+        hit.unwrap_or(&all[all.len() - 1]).1
+    }
+
+    #[test]
+    fn sampling_matches_filters_on_the_sorted_softmax() {
+        let mut noise = Rng::new(3);
+        // Few likely tokens above many unlikely ones, some of them masked.
+        let mut logits: Vec<f32> = (0..5000).map(|_| 9.0 * noise.next_f32()).collect();
+        for (i, l) in logits.iter_mut().enumerate() {
+            match i % 97 {
+                0 => *l += 9.0,
+                5 => *l = f32::NEG_INFINITY,
+                _ => {}
+            }
+        }
+        let filters = [
+            (0, 1.0, 0.0),
+            (40, 0.95, 0.0),
+            (0, 0.9, 0.0),
+            (0, 1.0, 0.05),
+            (300, 1.0, 1e-5),
+            (0, 0.9999, 0.0),
+            (7, 0.5, 0.2),
+        ];
+        for (top_k, top_p, min_p) in filters {
+            for temperature in [0.3, 0.8, 1.0, 4.0] {
+                let params = SamplingParams {
+                    temperature,
+                    top_k,
+                    top_p,
+                    min_p,
+                    ..SamplingParams::default()
+                };
+                let (mut rng, mut same_rng) = (Rng::new(9), Rng::new(9));
+                for _ in 0..50 {
+                    let random = same_rng.next_f32() as f64;
+                    assert_eq!(
+                        sample_token(&mut logits, &[], &params, &mut rng).unwrap(),
+                        sample_by_sorting(&logits, &params, random),
+                        "{params:?} at {random}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exp_nonpositive_is_accurate() {
+        for i in 0..=87_000 {
+            let x = i as f32 * -1e-3;
+            let (got, want) = (exp_nonpositive(x) as f64, (x as f64).exp());
+            assert!(
+                x <= -87.0 || (got / want - 1.0).abs() < 2.5e-7,
+                "{x}: {got} {want}"
+            );
+        }
+        assert_eq!(exp_nonpositive(0.0), 1.0);
+        assert_eq!(exp_nonpositive(-200.0), 0.0);
+        assert_eq!(exp_nonpositive(f32::NEG_INFINITY), 0.0);
+        assert_eq!(exp_nonpositive(f32::NAN), 0.0);
     }
 
     #[test]

@@ -1,0 +1,1002 @@
+//! Dense part of the MiniMax-M3 forward pass on the GPU.
+//!
+//! Projections, norms, routers, shared experts and the output head read the same
+//! weights for every token, so they are kept in VRAM. The MSA block selection and
+//! attention stay on the CPU next to the K/V cache, and so do the routed experts
+//! next to their RAM tier. Every layer therefore takes two round trips: the
+//! attention inputs come back after [`DensePass::project`], the expert inputs and
+//! router scores after [`DensePass::feed_forward`]. The residual stream never
+//! leaves the GPU.
+
+use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use loki_gguf::{GgmlType, GgufFile};
+
+use crate::gpu::{
+    adapter_name_matches_filter, create_gpu_device, gemv4_width, list_adapters, quant_gemv4_source,
+    GEMV4_LANES,
+};
+use crate::gpu_awake::{Awake, GpuKeepAwake};
+use crate::minimaxm3::config::MinimaxM3Config;
+use crate::minimaxm3::runner::{Projections, PREFILL_CHUNK};
+use crate::planner::{DEFAULT_VRAM_BUDGET_MIB, MIB};
+use crate::EngineError;
+
+/// Distance between parameter blocks; every adapter supports this alignment.
+const PARAMS_STRIDE: usize = 256;
+/// Marks an unused operand of an elementwise step.
+const NONE: u32 = u32::MAX;
+const UPLOAD_CHUNK: usize = 4 << 20;
+const UPLOAD_THREADS: usize = 16;
+
+fn gpu_err(message: impl std::fmt::Display) -> EngineError {
+    EngineError::Inference(format!("minimaxm3 gpu: {message}"))
+}
+
+fn unsupported(message: impl std::fmt::Display) -> EngineError {
+    EngineError::UnsupportedFeature(format!("minimaxm3 gpu: {message}"))
+}
+
+/// Name of the shader decoder for a weight type.
+fn decoder(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::F32 => "f32",
+        GgmlType::Q8_0 => "q8_0",
+        GgmlType::Q3_K => "q3k",
+        GgmlType::Q4_K => "q4k",
+        GgmlType::Q5_K => "q5k",
+        GgmlType::Q6_K => "q6k",
+        _ => return None,
+    })
+}
+
+struct Matrix {
+    rows: u32,
+    cols: u32,
+    pipeline: usize,
+    bindings: wgpu::BindGroup,
+}
+
+enum FeedForward {
+    Dense {
+        gate: usize,
+        up: usize,
+        down: usize,
+    },
+    Sparse {
+        router: usize,
+        /// Gate, up and down of the shared expert.
+        shared: [usize; 3],
+    },
+}
+
+struct LayerWeights {
+    /// Query, key, value, indexer query and indexer key projections.
+    projections: [usize; 5],
+    output: usize,
+    ffn: FeedForward,
+}
+
+struct Dispatch {
+    pipeline: usize,
+    /// Matrix whose bind group is used; `None` for the elementwise steps.
+    matrix: Option<usize>,
+    params: u32,
+    groups: u32,
+}
+
+#[derive(Default)]
+struct LayerPlan {
+    project: Vec<Dispatch>,
+    feed_forward: Vec<Dispatch>,
+    /// Router of the next layer on this layer's residual, to predict its experts.
+    predict: Vec<Dispatch>,
+}
+
+/// Scratch offsets in floats, for a fixed number of tokens. Regions that are read
+/// back together are adjacent.
+#[derive(Clone, Copy, Default)]
+struct Regions {
+    x: usize,
+    normed: usize,
+    projections: [usize; 5],
+    attention: usize,
+    added: usize,
+    ffn_input: usize,
+    router: usize,
+    predicted: usize,
+    gate: usize,
+    up: usize,
+    ffn_output: usize,
+    routed: usize,
+    logits: usize,
+    total: usize,
+}
+
+impl Regions {
+    fn new(cfg: &MinimaxM3Config, tokens: usize) -> Self {
+        let mut total = 0;
+        let mut take = |width: usize| {
+            let at = total;
+            total += width * tokens;
+            at
+        };
+        let (hidden, ff) = (cfg.n_embd, cfg.n_ff.max(cfg.n_ff_expert));
+        let mut regions = Self {
+            x: take(hidden),
+            normed: take(hidden),
+            projections: projection_widths(cfg).map(&mut take),
+            attention: take(cfg.q_dim()),
+            added: take(hidden),
+            ffn_input: take(hidden),
+            router: take(cfg.n_expert),
+            predicted: take(cfg.n_expert),
+            gate: take(ff),
+            up: take(ff),
+            ffn_output: take(hidden),
+            routed: take(hidden),
+            ..Self::default()
+        };
+        regions.logits = total;
+        regions.total = total + cfg.n_vocab;
+        regions
+    }
+}
+
+fn projection_widths(cfg: &MinimaxM3Config) -> [usize; 5] {
+    [
+        cfg.q_dim(),
+        cfg.kv_dim(),
+        cfg.kv_dim(),
+        cfg.indexer_q_dim(),
+        cfg.indexer_head_dim,
+    ]
+}
+
+/// Dispatches of a whole forward pass; they only depend on the token count.
+struct Plan {
+    tokens: usize,
+    regions: Regions,
+    layers: Vec<LayerPlan>,
+    head: Vec<Dispatch>,
+}
+
+/// Inputs of the routed experts of a chunk, one row per token.
+#[derive(Default)]
+pub(crate) struct ExpertInputs {
+    pub(crate) x: Vec<f32>,
+    pub(crate) router: Vec<f32>,
+    /// Predicted router scores of the next layer, if they were requested.
+    pub(crate) predicted: Vec<f32>,
+}
+
+/// The dense weights in VRAM and everything needed to run them.
+pub(crate) struct DenseGpu {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    adapter: String,
+    cfg: MinimaxM3Config,
+    pipelines: Vec<wgpu::ComputePipeline>,
+    matrices: Vec<Matrix>,
+    layers: Vec<LayerWeights>,
+    head: usize,
+    op_bindings: wgpu::BindGroup,
+    params: wgpu::Buffer,
+    scratch: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    weight_bytes: u64,
+    awake: Option<GpuKeepAwake>,
+    /// Plan of the last pass; the lock is held while a pass runs.
+    plan: Mutex<Option<Plan>>,
+}
+
+/// Pipelines of `minimaxm3_ops.wgsl`; they come first in `DenseGpu::pipelines`.
+const OPS: [&str; 3] = ["rms_norm", "residual", "swiglu"];
+const RMS_NORM: usize = 0;
+const RESIDUAL: usize = 1;
+const SWIGLU: usize = 2;
+
+/// Dispatches per layer that do not depend on the token count, rounded up.
+const FIXED_OPS: usize = 8;
+/// Matrix products per layer and token.
+const MATRIX_OPS: usize = 11;
+
+fn params_bytes(cfg: &MinimaxM3Config) -> usize {
+    ((MATRIX_OPS * PREFILL_CHUNK + FIXED_OPS) * cfg.n_layer + FIXED_OPS) * PARAMS_STRIDE
+}
+
+fn readback_floats(cfg: &MinimaxM3Config) -> usize {
+    let projections: usize = projection_widths(cfg).iter().sum();
+    let inputs = cfg.n_embd + 2 * cfg.n_expert;
+    (projections.max(inputs) * PREFILL_CHUNK).max(cfg.n_vocab)
+}
+
+/// Whether the tensor stays in VRAM (routed experts and the embedding do not).
+fn is_dense_matrix(name: &str) -> bool {
+    name == "output.weight"
+        || (name.starts_with("blk.")
+            && !name.contains("_exps.")
+            && !name.contains("norm.")
+            && name.ends_with(".weight"))
+}
+
+struct Loader<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    gguf: &'a GgufFile,
+    layout: &'a wgpu::BindGroupLayout,
+    params: &'a wgpu::Buffer,
+    scratch: &'a wgpu::Buffer,
+    /// Matrix kernels in use, in pipeline order after [`OPS`].
+    kernels: Vec<(&'static str, usize)>,
+    matrices: Vec<Matrix>,
+    bytes: u64,
+}
+
+fn bindings(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    params: &wgpu::Buffer,
+    weights: &wgpu::Buffer,
+    scratch: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("loki-minimaxm3"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: params,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(32),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: weights.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: scratch.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+impl Loader<'_> {
+    /// Upload a matrix and return its index.
+    fn matrix(&mut self, name: &str, rows: usize, cols: usize) -> Result<usize, EngineError> {
+        let info = self
+            .gguf
+            .tensor(name)
+            .ok_or_else(|| EngineError::MissingTensor(name.to_string()))?;
+        if info.dims != [cols as u64, rows as u64] {
+            return Err(gpu_err(format!(
+                "tensor '{name}' has shape {:?}, expected [{cols}, {rows}]",
+                info.dims
+            )));
+        }
+        let kind = decoder(info.ty)
+            .ok_or_else(|| unsupported(format!("tensor '{name}' uses {:?} weights", info.ty)))?;
+        let row_bytes = cols / info.ty.block_size() * info.ty.type_size();
+        let block = info.ty.block_size().max(64);
+        if rows % 4 != 0 || cols % block != 0 || row_bytes % 4 != 0 || rows / 4 > 65_535 {
+            return Err(unsupported(format!(
+                "tensor '{name}' ({rows}x{cols} {:?}) does not fit the matrix kernels",
+                info.ty
+            )));
+        }
+        let bytes = self.gguf.tensor_bytes(name)?;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(name),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: true,
+        });
+        copy_parallel(bytes, &mut buffer.slice(..).get_mapped_range_mut());
+        buffer.unmap();
+        // Releases the staging memory of the previous uploads.
+        self.queue.submit(None);
+        self.device.poll(wgpu::Maintain::Poll);
+        self.bytes += bytes.len() as u64;
+        let kernel = (kind, GEMV4_LANES[gemv4_width(rows)]);
+        let at = match self.kernels.iter().position(|&known| known == kernel) {
+            Some(at) => at,
+            None => {
+                self.kernels.push(kernel);
+                self.kernels.len() - 1
+            }
+        };
+        self.matrices.push(Matrix {
+            rows: rows as u32,
+            cols: cols as u32,
+            pipeline: OPS.len() + at,
+            bindings: bindings(self.device, self.layout, self.params, &buffer, self.scratch),
+        });
+        Ok(self.matrices.len() - 1)
+    }
+}
+
+/// Copy with several threads, so that page faults of the mapped file overlap.
+fn copy_parallel(src: &[u8], dst: &mut [u8]) {
+    let threads = src.len().div_ceil(UPLOAD_CHUNK).min(UPLOAD_THREADS);
+    let jobs = Mutex::new(dst.chunks_mut(UPLOAD_CHUNK).zip(src.chunks(UPLOAD_CHUNK)));
+    let work = || loop {
+        let job = jobs.lock().unwrap_or_else(|p| p.into_inner()).next();
+        let Some((dst, src)) = job else { return };
+        dst.copy_from_slice(src);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(work);
+        }
+        work();
+    });
+}
+
+/// Captures wgpu errors, which would otherwise abort the process.
+struct ErrorScope<'a>(Option<&'a wgpu::Device>);
+
+impl<'a> ErrorScope<'a> {
+    fn new(device: &'a wgpu::Device) -> Self {
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        Self(Some(device))
+    }
+
+    fn close(&mut self) -> Option<wgpu::Error> {
+        let device = self.0.take()?;
+        let memory = pollster::block_on(device.pop_error_scope());
+        let validation = pollster::block_on(device.pop_error_scope());
+        memory.or(validation)
+    }
+
+    fn finish(mut self) -> Result<(), EngineError> {
+        match self.close() {
+            Some(error) => Err(gpu_err(error)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ErrorScope<'_> {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+/// Whether an adapter is present and the dense weights fit the VRAM budget.
+pub(crate) fn usable(gguf: &GgufFile, cfg: &MinimaxM3Config, vram_budget_mib: Option<u64>) -> bool {
+    let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+    let filter = std::env::var("LOKI_GPU_ADAPTER").unwrap_or_default();
+    DenseGpu::required_bytes(gguf, cfg) <= budget_mib.saturating_mul(MIB)
+        && list_adapters()
+            .iter()
+            .any(|adapter| adapter_name_matches_filter(&adapter.name, &filter))
+}
+
+impl DenseGpu {
+    /// VRAM needed for the dense weights and the working buffers.
+    fn required_bytes(gguf: &GgufFile, cfg: &MinimaxM3Config) -> u64 {
+        let weights: u64 = gguf
+            .tensors()
+            .iter()
+            .filter(|tensor| is_dense_matrix(&tensor.name))
+            .map(|tensor| tensor.byte_len)
+            .sum();
+        let floats = Regions::new(cfg, PREFILL_CHUNK).total + readback_floats(cfg);
+        weights + (floats * 4 + params_bytes(cfg)) as u64
+    }
+
+    /// Upload the dense weights if they fit the VRAM budget.
+    pub(crate) fn new(
+        gguf: &GgufFile,
+        cfg: &MinimaxM3Config,
+        vram_budget_mib: Option<u64>,
+    ) -> Result<Self, EngineError> {
+        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+        let required = Self::required_bytes(gguf, cfg);
+        if required > budget_mib.saturating_mul(MIB) {
+            return Err(unsupported(format!(
+                "the dense weights need {} MiB of VRAM, more than the budget of {budget_mib} MiB",
+                required.div_ceil(MIB)
+            )));
+        }
+        for width in projection_widths(cfg).into_iter().chain([
+            cfg.n_embd,
+            cfg.n_ff,
+            cfg.n_ff_expert,
+            cfg.n_expert,
+        ]) {
+            if width % 4 != 0 {
+                return Err(unsupported(format!("width {width} is not a multiple of 4")));
+            }
+        }
+        let (adapter, device, queue) = create_gpu_device().map_err(gpu_err)?;
+        let scope = ErrorScope::new(&device);
+        let gpu = Self::load(gguf, cfg, adapter.name, &device, &queue);
+        scope.finish()?;
+        gpu
+    }
+
+    fn load(
+        gguf: &GgufFile,
+        cfg: &MinimaxM3Config,
+        adapter: String,
+        device: &Arc<wgpu::Device>,
+        queue: &Arc<wgpu::Queue>,
+    ) -> Result<Self, EngineError> {
+        let storage = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("loki-minimaxm3"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(32),
+                    },
+                    count: None,
+                },
+                storage(1),
+                storage(2),
+            ],
+        });
+        let buffer = |label: &str, bytes: usize, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let params = buffer(
+            "loki-minimaxm3-params",
+            params_bytes(cfg),
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let scratch = buffer(
+            "loki-minimaxm3-scratch",
+            Regions::new(cfg, PREFILL_CHUNK).total * 4,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        let readback = buffer(
+            "loki-minimaxm3-readback",
+            readback_floats(cfg) * 4,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+
+        // Attention and FFN norm of every layer, then the output norm.
+        let mut norms = Vec::with_capacity((2 * cfg.n_layer + 1) * cfg.n_embd);
+        for layer in 0..cfg.n_layer {
+            for part in ["attn_norm", "ffn_norm"] {
+                norms.extend(gguf.tensor_f32(&format!("blk.{layer}.{part}.weight"))?);
+            }
+        }
+        norms.extend(gguf.tensor_f32("output_norm.weight")?);
+        if norms.len() != (2 * cfg.n_layer + 1) * cfg.n_embd {
+            return Err(gpu_err("unexpected norm weight length"));
+        }
+        let norms_buffer = buffer(
+            "loki-minimaxm3-norms",
+            norms.len() * 4,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        queue.write_buffer(&norms_buffer, 0, bytemuck::cast_slice(&norms));
+
+        let mut loader = Loader {
+            device,
+            queue,
+            gguf,
+            layout: &layout,
+            params: &params,
+            scratch: &scratch,
+            kernels: Vec::new(),
+            matrices: Vec::new(),
+            bytes: 0,
+        };
+        let hidden = cfg.n_embd;
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for layer in 0..cfg.n_layer {
+            let mut load = |name: &str, rows: usize, cols: usize| {
+                loader.matrix(&format!("blk.{layer}.{name}.weight"), rows, cols)
+            };
+            let [q, k, v, idx_q, idx_k] = projection_widths(cfg);
+            layers.push(LayerWeights {
+                projections: [
+                    load("attn_q", q, hidden)?,
+                    load("attn_k", k, hidden)?,
+                    load("attn_v", v, hidden)?,
+                    load("indexer.q_proj", idx_q, hidden)?,
+                    load("indexer.k_proj", idx_k, hidden)?,
+                ],
+                output: load("attn_output", hidden, q)?,
+                ffn: if cfg.is_dense_layer(layer) {
+                    FeedForward::Dense {
+                        gate: load("ffn_gate", cfg.n_ff, hidden)?,
+                        up: load("ffn_up", cfg.n_ff, hidden)?,
+                        down: load("ffn_down", hidden, cfg.n_ff)?,
+                    }
+                } else {
+                    FeedForward::Sparse {
+                        router: load("ffn_gate_inp", cfg.n_expert, hidden)?,
+                        shared: [
+                            load("ffn_gate_shexp", cfg.n_ff_expert, hidden)?,
+                            load("ffn_up_shexp", cfg.n_ff_expert, hidden)?,
+                            load("ffn_down_shexp", hidden, cfg.n_ff_expert)?,
+                        ],
+                    }
+                },
+            });
+        }
+        let head = loader.matrix("output.weight", cfg.n_vocab, hidden)?;
+        let Loader {
+            kernels,
+            matrices,
+            bytes: weight_bytes,
+            ..
+        } = loader;
+
+        let module = |label: &str, source: String| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            })
+        };
+        let ops = module(
+            "loki-minimaxm3-ops",
+            include_str!("../shaders/minimaxm3_ops.wgsl").to_string(),
+        );
+        let mut kinds: Vec<&str> = kernels.iter().map(|&(kind, _)| kind).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        let gemv = module("loki-minimaxm3-gemv", quant_gemv4_source(&kinds));
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("loki-minimaxm3"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = |module: &wgpu::ShaderModule, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module,
+                entry_point: entry,
+                compilation_options: Default::default(),
+            })
+        };
+        let mut pipelines: Vec<_> = OPS.iter().map(|entry| pipeline(&ops, entry)).collect();
+        for (kind, lanes) in kernels {
+            pipelines.push(pipeline(&gemv, &format!("gemv4_{kind}_{lanes}")));
+        }
+        Ok(Self {
+            op_bindings: bindings(device, &layout, &params, &norms_buffer, &scratch),
+            awake: GpuKeepAwake::new(device, queue),
+            device: Arc::clone(device),
+            queue: Arc::clone(queue),
+            adapter,
+            cfg: cfg.clone(),
+            pipelines,
+            matrices,
+            layers,
+            head,
+            params,
+            scratch,
+            readback,
+            weight_bytes,
+            plan: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    pub(crate) fn weight_bytes(&self) -> u64 {
+        self.weight_bytes
+    }
+
+    /// Start a forward pass on the embedded tokens `x`.
+    pub(crate) fn begin(&self, x: &[f32]) -> Result<DensePass<'_>, EngineError> {
+        let tokens = x.len() / self.cfg.n_embd;
+        if tokens == 0 || tokens > PREFILL_CHUNK || x.len() != tokens * self.cfg.n_embd {
+            return Err(gpu_err(format!("invalid chunk of {} values", x.len())));
+        }
+        let awake = self.awake.as_ref().map(GpuKeepAwake::hold);
+        let mut plan = self.plan.lock().unwrap_or_else(|p| p.into_inner());
+        let scope = ErrorScope::new(&self.device);
+        if plan.as_ref().is_none_or(|plan| plan.tokens != tokens) {
+            let mut planner = Planner {
+                gpu: self,
+                tokens,
+                regions: Regions::new(&self.cfg, tokens),
+                params: Vec::new(),
+            };
+            *plan = Some(planner.plan());
+            self.queue.write_buffer(&self.params, 0, &planner.params);
+        }
+        let pass = DensePass {
+            gpu: self,
+            scope,
+            plan,
+            _awake: awake,
+        };
+        pass.upload(pass.plan().regions.x, x);
+        Ok(pass)
+    }
+}
+
+/// Builds the dispatches and parameter blocks of a [`Plan`].
+struct Planner<'a> {
+    gpu: &'a DenseGpu,
+    tokens: usize,
+    regions: Regions,
+    params: Vec<u8>,
+}
+
+/// Operands of an elementwise step, as scratch offsets in floats.
+#[derive(Default)]
+struct Operands {
+    x: usize,
+    a: usize,
+    b: Option<usize>,
+    y: usize,
+    /// Row of the norm weights.
+    norm: usize,
+}
+
+impl Planner<'_> {
+    fn params(&mut self, words: [u32; 8]) -> u32 {
+        let at = self.params.len();
+        self.params.extend_from_slice(bytemuck::cast_slice(&words));
+        self.params.resize(at + PARAMS_STRIDE, 0);
+        at as u32
+    }
+
+    /// `y = matrix * x` for `tokens` rows.
+    fn product(
+        &mut self,
+        out: &mut Vec<Dispatch>,
+        matrix: usize,
+        x: usize,
+        y: usize,
+        tokens: usize,
+    ) {
+        let weights = &self.gpu.matrices[matrix];
+        for token in 0..tokens as u32 {
+            let params = self.params([
+                weights.rows,
+                weights.cols,
+                0,
+                x as u32 + token * weights.cols,
+                y as u32 + token * weights.rows,
+                0,
+                0,
+                0,
+            ]);
+            out.push(Dispatch {
+                pipeline: weights.pipeline,
+                matrix: Some(matrix),
+                params,
+                groups: weights.rows / 4,
+            });
+        }
+    }
+
+    fn step(
+        &mut self,
+        out: &mut Vec<Dispatch>,
+        op: usize,
+        width: usize,
+        tokens: usize,
+        at: Operands,
+    ) {
+        let vec4 = |floats: usize| (floats / 4) as u32;
+        let params = self.params([
+            vec4(width),
+            tokens as u32,
+            vec4(at.x),
+            vec4(at.a),
+            at.b.map_or(NONE, vec4),
+            vec4(at.y),
+            vec4(at.norm * self.gpu.cfg.n_embd),
+            self.gpu.cfg.rms_eps.to_bits(),
+        ]);
+        out.push(Dispatch {
+            pipeline: op,
+            matrix: None,
+            params,
+            groups: if op == RMS_NORM {
+                tokens as u32
+            } else {
+                vec4(width * tokens).div_ceil(64)
+            },
+        });
+    }
+
+    /// `ffn_output = down(swiglu(gate(input), up(input)))`.
+    fn feed_forward(&mut self, out: &mut Vec<Dispatch>, [gate, up, down]: [usize; 3]) {
+        let (at, tokens) = (self.regions, self.tokens);
+        let width = self.gpu.matrices[gate].rows as usize;
+        self.product(out, gate, at.ffn_input, at.gate, tokens);
+        self.product(out, up, at.ffn_input, at.up, tokens);
+        let operands = Operands {
+            a: at.gate,
+            b: Some(at.up),
+            y: at.gate,
+            ..Operands::default()
+        };
+        self.step(out, SWIGLU, width, tokens, operands);
+        self.product(out, down, at.gate, at.ffn_output, tokens);
+    }
+
+    /// Add the feed-forward output of `layer` to the residual stream.
+    fn finish_layer(&mut self, out: &mut Vec<Dispatch>, layer: usize) {
+        let at = self.regions;
+        let sparse = matches!(self.gpu.layers[layer].ffn, FeedForward::Sparse { .. });
+        let operands = Operands {
+            x: at.x,
+            a: at.ffn_output,
+            b: sparse.then_some(at.routed),
+            ..Operands::default()
+        };
+        self.step(out, RESIDUAL, self.gpu.cfg.n_embd, self.tokens, operands);
+    }
+
+    fn norm(&mut self, out: &mut Vec<Dispatch>, x: usize, y: usize, norm: usize, tokens: usize) {
+        let operands = Operands {
+            x,
+            y,
+            norm,
+            ..Operands::default()
+        };
+        self.step(out, RMS_NORM, self.gpu.cfg.n_embd, tokens, operands);
+    }
+
+    fn plan(&mut self) -> Plan {
+        let (gpu, at, tokens) = (self.gpu, self.regions, self.tokens);
+        let hidden = gpu.cfg.n_embd;
+        let mut layers = Vec::with_capacity(gpu.layers.len());
+        for (layer, weights) in gpu.layers.iter().enumerate() {
+            let mut plan = LayerPlan::default();
+            let out = &mut plan.project;
+            if layer > 0 {
+                self.finish_layer(out, layer - 1);
+            }
+            self.norm(out, at.x, at.normed, 2 * layer, tokens);
+            for (matrix, y) in weights.projections.into_iter().zip(at.projections) {
+                self.product(out, matrix, at.normed, y, tokens);
+            }
+
+            let out = &mut plan.feed_forward;
+            self.product(out, weights.output, at.attention, at.added, tokens);
+            let operands = Operands {
+                x: at.x,
+                a: at.added,
+                ..Operands::default()
+            };
+            self.step(out, RESIDUAL, hidden, tokens, operands);
+            self.norm(out, at.x, at.ffn_input, 2 * layer + 1, tokens);
+            match weights.ffn {
+                FeedForward::Dense { gate, up, down } => self.feed_forward(out, [gate, up, down]),
+                FeedForward::Sparse { router, shared } => {
+                    self.product(out, router, at.ffn_input, at.router, tokens);
+                    self.feed_forward(out, shared);
+                }
+            }
+
+            if let Some(LayerWeights {
+                ffn: FeedForward::Sparse { router, .. },
+                ..
+            }) = gpu.layers.get(layer + 1)
+            {
+                // `added` is already part of the residual and free again.
+                let out = &mut plan.predict;
+                self.norm(out, at.x, at.added, 2 * layer + 3, tokens);
+                self.product(out, *router, at.added, at.predicted, tokens);
+            }
+            layers.push(plan);
+        }
+        let mut head = Vec::new();
+        self.finish_layer(&mut head, gpu.layers.len() - 1);
+        let last = at.x + (tokens - 1) * hidden;
+        self.norm(&mut head, last, at.normed, 2 * gpu.layers.len(), 1);
+        self.product(&mut head, gpu.head, at.normed, at.logits, 1);
+        Plan {
+            tokens,
+            regions: at,
+            layers,
+            head,
+        }
+    }
+}
+
+/// One forward pass. Its methods must be called layer by layer.
+pub(crate) struct DensePass<'a> {
+    gpu: &'a DenseGpu,
+    scope: ErrorScope<'a>,
+    plan: MutexGuard<'a, Option<Plan>>,
+    _awake: Option<Awake<'a>>,
+}
+
+impl DensePass<'_> {
+    fn plan(&self) -> &Plan {
+        self.plan.as_ref().expect("the pass has a plan")
+    }
+
+    fn upload(&self, at: usize, values: &[f32]) {
+        self.gpu.queue.write_buffer(
+            &self.gpu.scratch,
+            at as u64 * 4,
+            bytemuck::cast_slice(values),
+        );
+    }
+
+    /// Submit the dispatches, and copy the floats `read` for [`Self::read`].
+    fn submit(&self, lists: &[&[Dispatch]], read: Range<usize>) -> wgpu::SubmissionIndex {
+        let gpu = self.gpu;
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            let mut current = usize::MAX;
+            for dispatch in lists.iter().copied().flatten() {
+                if dispatch.pipeline != current {
+                    pass.set_pipeline(&gpu.pipelines[dispatch.pipeline]);
+                    current = dispatch.pipeline;
+                }
+                let bindings = match dispatch.matrix {
+                    Some(matrix) => &gpu.matrices[matrix].bindings,
+                    None => &gpu.op_bindings,
+                };
+                pass.set_bind_group(0, bindings, &[dispatch.params]);
+                pass.dispatch_workgroups(dispatch.groups, 1, 1);
+            }
+        }
+        if !read.is_empty() {
+            encoder.copy_buffer_to_buffer(
+                &gpu.scratch,
+                read.start as u64 * 4,
+                &gpu.readback,
+                0,
+                read.len() as u64 * 4,
+            );
+        }
+        gpu.queue.submit(Some(encoder.finish()))
+    }
+
+    /// Wait for `submission` and hand over the first `len` floats of the readback.
+    fn read(
+        &self,
+        submission: wgpu::SubmissionIndex,
+        len: usize,
+        consume: impl FnOnce(&[f32]),
+    ) -> Result<(), EngineError> {
+        let slice = self.gpu.readback.slice(..len as u64 * 4);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        self.gpu
+            .device
+            .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
+        receiver
+            .recv()
+            .map_err(|_| gpu_err("readback callback dropped"))?
+            .map_err(|error| gpu_err(format!("readback failed: {error}")))?;
+        consume(bytemuck::cast_slice(&slice.get_mapped_range()));
+        self.gpu.readback.unmap();
+        Ok(())
+    }
+
+    /// Attention inputs of `layer`; finishes the layer before it.
+    pub(crate) fn project(
+        &mut self,
+        layer: usize,
+        out: &mut Projections,
+    ) -> Result<(), EngineError> {
+        let plan = self.plan();
+        let start = plan.regions.projections[0];
+        let submission = self.submit(
+            &[&plan.layers[layer].project],
+            start..plan.regions.attention,
+        );
+        let len = plan.regions.attention - start;
+        self.read(submission, len, |mut values| {
+            for part in [
+                &mut out.q,
+                &mut out.k,
+                &mut out.v,
+                &mut out.idx_q,
+                &mut out.idx_k,
+            ] {
+                let (head, tail) = values.split_at(part.len());
+                part.copy_from_slice(head);
+                values = tail;
+            }
+        })
+    }
+
+    /// Add the attention output of a dense layer and run its feed-forward block.
+    pub(crate) fn dense_feed_forward(&mut self, layer: usize, attention: &[f32]) {
+        let plan = self.plan();
+        self.upload(plan.regions.attention, attention);
+        self.submit(&[&plan.layers[layer].feed_forward], 0..0);
+    }
+
+    /// Add the attention output of a sparse layer and run its shared expert.
+    /// Returns the inputs of the routed experts, whose output must be handed to
+    /// [`Self::add_routed`]. With `predict`, also scores the next layer's experts.
+    pub(crate) fn feed_forward(
+        &mut self,
+        layer: usize,
+        attention: &[f32],
+        predict: bool,
+        out: &mut ExpertInputs,
+    ) -> Result<(), EngineError> {
+        let plan = self.plan();
+        let at = plan.regions;
+        self.upload(at.attention, attention);
+        let predict: &[Dispatch] = if predict {
+            &plan.layers[layer].predict
+        } else {
+            &[]
+        };
+        let end = if predict.is_empty() {
+            at.predicted
+        } else {
+            at.gate
+        };
+        let submission = self.submit(
+            &[&plan.layers[layer].feed_forward, predict],
+            at.ffn_input..end,
+        );
+        self.read(submission, end - at.ffn_input, |values| {
+            let (x, scores) = values.split_at(at.router - at.ffn_input);
+            let (router, predicted) = scores.split_at(at.predicted - at.router);
+            out.x.clear();
+            out.x.extend_from_slice(x);
+            out.router.clear();
+            out.router.extend_from_slice(router);
+            out.predicted.clear();
+            out.predicted.extend_from_slice(predicted);
+        })
+    }
+
+    /// Weighted sum of the routed experts of the last sparse layer.
+    pub(crate) fn add_routed(&mut self, routed: &[f32]) {
+        self.upload(self.plan().regions.routed, routed);
+    }
+
+    /// Logits of the last token, after all layers.
+    pub(crate) fn logits(&mut self, out: &mut Vec<f32>) -> Result<(), EngineError> {
+        let plan = self.plan();
+        let (start, len) = (plan.regions.logits, self.gpu.cfg.n_vocab);
+        let submission = self.submit(&[&plan.head], start..start + len);
+        self.read(submission, len, |values| {
+            out.clear();
+            out.extend_from_slice(values);
+        })
+    }
+
+    /// End the pass and report errors of its commands.
+    pub(crate) fn finish(self) -> Result<(), EngineError> {
+        self.scope.finish()
+    }
+}

@@ -13,8 +13,8 @@ head. The existing CPU runner (`--device cpu`, `--gpu-layers 0`,
 bit-compatible with the previous release ([`DEEPSEEK_V41_CPU.md`](DEEPSEEK_V41_CPU.md)).
 
 This is an explicit **hybrid** runner, not a full-GPU claim: routed expert weights
-stay in the host mmap / host-RAM LRU cache and are staged per layer into a VRAM
-active buffer, the Engram table is gathered on the host from the companion mmap +
+are kept in a host-RAM tier and evaluated there by the CPU, the most used ones in a
+VRAM cache and evaluated on the GPU, the Engram table is gathered on the host from the companion mmap +
 hot-row cache, router top-k selection and indexer candidate/top-k selection run on
 the host from compact GPU readbacks, and the token embedding row is dequantized on
 the CPU (one 5120-value row per token).
@@ -53,11 +53,12 @@ The layout is computed from the checkpoint at load and reported in
 | VRAM - per-slot state | f32 window rings (`40 x 128 x 512`), compressed KV caches (capacity/ratio+1 rows), index-key caches, compressor partial groups; ids + expert intermediate + readback buffers | exact formula in `state_bytes_at(capacity)`; reported as `state_vram_bytes_per_slot`, scales with capacity |
 | VRAM - scratch | Reusable activation scratch arena (stack, xin, q/kv/attention/output, MoE/shared/Engram scratch, logits) | reported as `scratch_vram_bytes_per_slot` |
 | VRAM - active expert slots | `top_k` (6) complete packed expert slots (`gate_up` + `down`) for the current layer, slot size 10,240,000 bytes (exact uniform max across layers) | 61,440,000 bytes (**~58.6 MiB**); reported as `active_expert_bytes` |
-| Host RAM / mmap | Routed expert weights (all 384 experts x 40 layers); explicit host-RAM LRU heap cache of packed expert slots with a RAM-aware automatic default: **min(57,344 MiB, physical RAM / 2)**, never below one packed slot, conservative **8,192 MiB** fallback when physical RAM cannot be queried (on the 96 GiB reference workstation this resolved to **4,904 slots / 47,890 MiB**); `0` disables the heap tier and uses mmap demand paging | 141 GiB container expert bytes; explicit override configurable `0..=1,048,576` MiB (opt-in above the safe RAM fraction) |
+| Host RAM | Routed experts in checkpoint row layout, evaluated by the CPU (`host_experts.rs`). Default budget: available RAM minus one sixth of the installed RAM (at least 8 GiB), 8,691 of 15,360 experts / 69.73 GiB on the idle 96 GB machine; `0` streams every expert to the GPU | 141 GiB container expert bytes; override `0..=1,048,576` MiB |
+| VRAM - expert cache | Most used experts, evaluated on the GPU | 810 slots / 7.72 GiB at the default 14,336 MiB budget |
 | Host RAM / mmap | Engram table companion (110.6 GB mmap; IQ4_NL rows) | 110.6 GB; hot-row raw cache default 2048 MiB (`--engram-cache-mib`, eager seeding capped at 131,072 rows as on CPU) |
 
 - **VRAM budget (preflight before allocation):** `--vram-budget-mib` (default
-  **12,288 MiB**) must cover all dense weights + aux table + raw expert lookup
+  **14,336 MiB**) must cover all dense weights + aux table + raw expert lookup
   tables + dummy buffer + 32 MiB uniform arena + `slots x (state + scratch + ids +
   expert intermediate + readback + active experts)`. Every size is computed from
   GGUF metadata and `DeepSeekV41GpuConfig` before the adapter/device is requested
@@ -118,16 +119,16 @@ The layout is computed from the checkpoint at load and reported in
   or `--expert-cache-mib M` (`LOKI_EXPERT_CACHE_MIB`) override the host-RAM expert
   LRU budget. When both are present, `--host-expert-cache-mib` takes precedence;
   on the CPU path `--expert-cache-mib` is still the recorded-only budget (default
-  57,344 MiB). On the GPU path, omitting both uses the RAM-aware default
-  `min(57,344 MiB, physical RAM / 2)` (at least one packed slot; 8,192 MiB when
-  RAM is unknown); `0` disables the host heap cache and reads expert slices
-  directly from the container on demand. Explicit positive values up to
+  57,344 MiB). On the GPU path, omitting both uses the available RAM minus one
+  sixth of the installed RAM (at least 8 GiB; 8,192 MiB in total when the RAM is
+  unknown); `0` disables the tier and reads expert slices directly from the
+  container on demand. Explicit positive values up to
   1,048,576 MiB are accepted as an opt-in override of the safe fraction and must
   fit at least one packed expert slot. The shared flag is accepted only for MiMo2
   and DeepSeek-V4.1 GPU (per-architecture validation rejects it on CPU or other
   architectures); `--moe-host-cache-mib` remains the separate CPU/standard-MoE
   expert-tier flag.
-- `--vram-budget-mib B` (positive; default 12,288 MiB; preflight-checked from
+- `--vram-budget-mib B` (positive; default 14,336 MiB; preflight-checked from
   metadata before device creation, then per-allocation errors are caught by
   wgpu error scopes).
 - `--engram-table`, `--no-engram`, `--engram-cache-mib`, `--prefill-chunk`,
@@ -191,17 +192,13 @@ The layout is computed from the checkpoint at load and reported in
   and <= ~1e-7 on the tiny F32 fixture (test bound `< 1e-6`), with argmax identical
   across all tested positions including the real checkpoint; direct Q8_0 and Q5_K
   GEMV parity is also asserted against `matvec_view`.
-- **Host cache / container reads:** the host heap cache stores complete packed
-  expert slots (the exact VRAM slot byte layout, 4-byte-padded rows for raw
-  quant). Hits stream directly from the cache slot into `wgpu::Queue::write_buffer`
-  (no intermediate staging copy). Misses are filled in parallel with positioned
-  `seek_read`/`read_at` from the main container when the virtual GGUF exposes a
-  file-backed backing-0 tensor range (the real two-container path), falling back
-  to parallel mmap packing for synthetic/in-memory fixtures; unaligned IQ2 down
-  rows are row-repacked. Slot allocation writes the complete payload into spare
-  capacity and only then publishes the vector length (no uninitialized-byte
-  `set_len`; shared by MiMo2/DeepSeek). The host cache is a pure performance tier:
-  tests assert cache-enabled and cache-disabled runs produce bit-identical logits.
+- **Host tier / container reads:** the tier keeps experts in RAM and evaluates them
+  on the CPU; missing experts are read from the main container with parallel
+  unbuffered reads. The container's memory mapping is released after loading (only
+  the embedding and token-map tensors are copied; the Engram companion stays mapped).
+  CPU and GPU evaluation differ by rounding and this model amplifies such
+  differences, so greedy text can differ between runs. With `0` the experts are
+  streamed as before and runs are bit-identical.
 - **Indexer dispatch grid:** `indexer_scores` uses a 2D workgroup grid
   (`row = (wg.x + wg.y * 65535) * 8 + warp`), so positions beyond the 65,535
   x-workgroup limit (tested at 524,289 positions / `(65535, 2)` dispatch) never
@@ -213,6 +210,11 @@ The layout is computed from the checkpoint at load and reported in
   rejected at load with a clear message rather than guessed.
 
 ## Measured performance
+
+**Current (2026-12-23): 7.5–9.1 tok/s decode** with default settings, against 2.2
+tok/s for commit `e4030b1` on the same prompt; see
+[`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md). The rest of this section records
+older versions.
 
 Machine: Windows 11, Ryzen 9 7950X, 96 GiB DDR5, NVIDIA GeForce RTX 4080 16 GB
 (Vulkan), release build, one slot, context capacity 64, `--engram-cache-mib 0`
@@ -298,12 +300,12 @@ The measured cost breakdown (release, warm and cold) is:
     bound `< 1e-6`, identical argmax over prompt + decode), deterministic reset,
     rewind replay, chunked prefill bit-identity, and `state_bytes_at(16)` recomputes
     capacity-specific scratch (differs from configured capacity 32).
-  - `gpu_quantized_fixture_matches_cpu_and_host_cache_is_invariant`: block-aligned
+  - `gpu_quantized_fixture_matches_cpu_with_and_without_host_tier`: block-aligned
     quantized fixture (`Q5_K`/`Q8_0` dense, `IQ1_M`/`IQ2_XXS`/`IQ2_XS` routed
     experts, F32 vectors, Engram) parity vs CPU (measured max diff ~6.1e-5, test
     bound `< 1e-4`, argmax identical), direct Q8_0 and Q5_K GEMV parity vs
-    `matvec_view`, cache-enabled vs cache-disabled bit-identical logits, host
-    cache hit/miss counters, rewind replay.
+    `matvec_view`, the same parity with experts evaluated from the RAM tier and
+    after promotion to VRAM, rewind replay.
   - `gpu_runner_rollback_and_multislot_safety`: injected runner allocation failure
     returns a clean `EngineError` with balanced device error scopes and the next
     runner succeeds; injected readback failure resets the slot to position 0 and a
@@ -316,8 +318,8 @@ The measured cost breakdown (release, warm and cold) is:
     error naming dense/aux/raw-tables/dummy/uniform/slot components, exact
     `vram_fixed_bytes` boundary (`fixed-1` rejected, ceiling MiB accepted),
     oversized capacity, oversized host cache, explicit below-one-slot host cache
-    and zero capacity errors; `host_cache_default_is_bounded_by_physical_ram`
-    covers the RAM-aware default/cap/fallback/one-slot floor.
+    and zero capacity errors. The automatic RAM budget is tested in
+    `host_experts.rs`.
   - `adapter_name_matches_filter` / `deepseek_auto_cpu_fallback_validates_gpu_only_options`
     cover the shared PRIMARY adapter filter and rejection of GPU-only flags on an
     Auto→CPU fallback; config tests reject zero/negative/non-finite SwiGLU clamps
@@ -343,16 +345,8 @@ The measured cost breakdown (release, warm and cold) is:
 
 ## Remaining limits / TODOs
 
-- **No GPU-resident expert cache / prefetch overlap:** the VRAM headroom is
-  reported but unused; adding a VRAM slot LRU (copy-on-hit from cache slot to the
-  active buffer, skipping host staging/upload for hits) and a background
-  previous-route prefetcher into the host cache are the next performance wins.
-- **Host staging cost:** first-touch host-cache slot allocation and the
-  `write_buffer` copy are serialized with GPU work; pinned/asynchronous upload
-  paths (mapped staging rings, overlapped positioned reads) are not implemented.
-- **GPU compute efficiency:** scalar GGML block decode loops and ~2000 dispatches
-  / ~49 syncs per token dominate GPU wait (~145 ms); vectorized/repacked dense and
-  raw expert kernels and kernel fusion remain open.
+- **Expert loading:** routes are not predicted ahead of time, so the CPU waits for
+  experts that are neither in RAM nor in VRAM.
 - **Batched prompt prefill:** prefill is token-sequential (chunked only for
   bookkeeping; chunk sizes are bit-identical). Deduplicated expert grouping and
   batched dense GEMMs are not implemented.

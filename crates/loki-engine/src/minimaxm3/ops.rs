@@ -3,9 +3,15 @@
 //! (MiniMax Sparse Attention) block selection plus sparse attention.
 
 use std::cmp::Ordering;
+use std::sync::Mutex;
 
+use half::f16;
+use loki_gguf::quant::{simd_backend, SimdBackend};
+
+use crate::forward::SendPtr;
 use crate::minimaxm3::config::{MinimaxM3Config, MOE_NORM_MIN_SUM, SWIGLU_ALPHA, SWIGLU_LIMIT};
 use crate::minimaxm3::state::MsaLayerState;
+use crate::par::parallel_for;
 use crate::EngineError;
 
 #[inline]
@@ -92,10 +98,12 @@ pub fn partial_rope_inplace(
     }
     debug_assert!(inv_freq.len() >= half);
     let pos = pos as f32;
+    let rotation: Vec<(f32, f32)> = inv_freq[..half]
+        .iter()
+        .map(|&freq| (pos * freq).sin_cos())
+        .collect();
     for head in x.chunks_exact_mut(head_dim) {
-        for j in 0..half {
-            let angle = pos * inv_freq[j];
-            let (sin, cos) = angle.sin_cos();
+        for (j, &(sin, cos)) in rotation.iter().enumerate() {
             let a = head[j];
             let b = head[j + half];
             head[j] = a * cos - b * sin;
@@ -180,90 +188,238 @@ pub fn route_moe(
     Ok(())
 }
 
+/// Dot product with eight independent sums, so the compiler can vectorize it.
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum = 0.0f32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        sum += x * y;
+    let (a8, a_tail) = a.as_chunks::<8>();
+    let (b8, b_tail) = b.as_chunks::<8>();
+    let mut sums = [0.0f32; 8];
+    for (x, y) in a8.iter().zip(b8) {
+        for lane in 0..8 {
+            sums[lane] += x[lane] * y[lane];
+        }
     }
-    sum
+    let tail: f32 = a_tail.iter().zip(b_tail).map(|(x, y)| x * y).sum();
+    sums.iter().sum::<f32>() + tail
 }
 
-/// MSA indexer block selection.
+/// Append `scale * dot(query, key)` for `rows` f16 keys that start `stride`
+/// values apart.
+fn score_keys(
+    query: &[f32],
+    keys: &[f16],
+    stride: usize,
+    rows: usize,
+    scale: f32,
+    out: &mut Vec<f32>,
+) {
+    assert!(rows == 0 || (rows - 1) * stride + query.len() <= keys.len());
+    #[cfg(target_arch = "x86_64")]
+    if f16_simd() {
+        // SAFETY: the features were detected and the assertion bounds all rows.
+        unsafe { score_keys_avx2(query, keys, stride, rows, scale, out) };
+        return;
+    }
+    for row in 0..rows {
+        let key = &keys[row * stride..row * stride + query.len()];
+        let sum: f32 = query.iter().zip(key).map(|(q, k)| q * k.to_f32()).sum();
+        out.push(sum * scale);
+    }
+}
+
+/// `out += sum of weights[i] * values[i * stride..]`.
+fn mix_values(weights: &[f32], values: &[f16], stride: usize, out: &mut [f32]) {
+    assert!(weights.is_empty() || (weights.len() - 1) * stride + out.len() <= values.len());
+    #[cfg(target_arch = "x86_64")]
+    if f16_simd() {
+        // SAFETY: the features were detected and the assertion bounds all rows.
+        unsafe { mix_values_avx2(weights, values, stride, out) };
+        return;
+    }
+    for (row, &weight) in weights.iter().enumerate() {
+        for (sum, value) in out.iter_mut().zip(&values[row * stride..]) {
+            *sum += weight * value.to_f32();
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn f16_simd() -> bool {
+    simd_backend() != SimdBackend::Scalar
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("f16c")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn score_keys_avx2(
+    query: &[f32],
+    keys: &[f16],
+    stride: usize,
+    rows: usize,
+    scale: f32,
+    out: &mut Vec<f32>,
+) {
+    use std::arch::x86_64::*;
+    let n = query.len();
+    let main = n / 32 * 32;
+    for row in 0..rows {
+        let key = keys.as_ptr().add(row * stride);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut i = 0;
+        while i < main {
+            for (lane, sum) in acc.iter_mut().enumerate() {
+                let at = i + lane * 8;
+                let k = _mm256_cvtph_ps(_mm_loadu_si128(key.add(at).cast()));
+                *sum = _mm256_fmadd_ps(k, _mm256_loadu_ps(query.as_ptr().add(at)), *sum);
+            }
+            i += 32;
+        }
+        let sum = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+        let mut lanes = [0.0f32; 8];
+        _mm256_storeu_ps(lanes.as_mut_ptr(), sum);
+        let mut total: f32 = lanes.iter().sum();
+        while i < n {
+            total += (*key.add(i)).to_f32() * query[i];
+            i += 1;
+        }
+        out.push(total * scale);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn mix_values_avx2(weights: &[f32], values: &[f16], stride: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    let main = n / 64 * 64;
+    let mut i = 0;
+    while i < main {
+        // 64 output values stay in registers while all rows are added.
+        let mut acc = [_mm256_setzero_ps(); 8];
+        for (lane, sum) in acc.iter_mut().enumerate() {
+            *sum = _mm256_loadu_ps(out.as_ptr().add(i + lane * 8));
+        }
+        for (row, &weight) in weights.iter().enumerate() {
+            let value = values.as_ptr().add(row * stride + i);
+            let w = _mm256_set1_ps(weight);
+            for (lane, sum) in acc.iter_mut().enumerate() {
+                let v = _mm256_cvtph_ps(_mm_loadu_si128(value.add(lane * 8).cast()));
+                *sum = _mm256_fmadd_ps(w, v, *sum);
+            }
+        }
+        for (lane, sum) in acc.iter().enumerate() {
+            _mm256_storeu_ps(out.as_mut_ptr().add(i + lane * 8), *sum);
+        }
+        i += 64;
+    }
+    if i < n {
+        for (row, &weight) in weights.iter().enumerate() {
+            for d in i..n {
+                out[d] += weight * (*values.as_ptr().add(row * stride + d)).to_f32();
+            }
+        }
+    }
+}
+
+/// MSA indexer block selection for consecutive query positions.
 ///
+/// `iq` is `[tokens][heads][indexer_head_dim]` with the first token at
+/// `start_pos`; `out_blocks` receives `tokens * heads` ascending block lists.
 /// For each indexer head (one per KV head), score every existing block of
-/// `block_size` tokens by the maximum dot product between the query vector
-/// `iq[head]` and the visible indexer keys `t <= q_pos` in that block. The
-/// newest `local_blocks` existing blocks are forced (`+inf`). Select the
-/// top-`min(top_k_blocks, existing_blocks)` blocks (descending score, ties
-/// toward the higher block index) and return them per head in ascending block
-/// order.
+/// `block_size` tokens by the maximum dot product between the query vector and
+/// the visible indexer keys `t <= position` in that block. The newest
+/// `local_blocks` existing blocks are forced (`+inf`). The
+/// top-`min(top_k_blocks, existing_blocks)` blocks are selected (descending
+/// score, ties toward the higher block index).
 pub fn select_blocks(
     iq: &[f32],
     idx_k: &[f32],
-    q_pos: usize,
+    start_pos: usize,
     cfg: &MinimaxM3Config,
     out_blocks: &mut [Vec<usize>],
 ) -> Result<(), EngineError> {
     let heads = cfg.indexer_heads;
     let idim = cfg.indexer_head_dim;
-    if iq.len() != heads * idim || out_blocks.len() != heads {
+    let row = heads * idim;
+    if row == 0 || iq.is_empty() || iq.len() % row != 0 || out_blocks.len() * idim != iq.len() {
         return Err(EngineError::Inference(format!(
             "minimaxm3 select_blocks: expected {heads} indexer heads of dimension {idim}"
         )));
     }
-    if idim == 0 || idx_k.len() % idim != 0 {
+    if idx_k.len() % idim != 0 {
         return Err(EngineError::Inference(
             "minimaxm3 select_blocks: bad indexer key cache shape".into(),
         ));
     }
     let positions = idx_k.len() / idim;
-    if q_pos >= positions {
+    let last = start_pos + iq.len() / row - 1;
+    if last >= positions {
         return Err(EngineError::Inference(format!(
-            "minimaxm3 select_blocks: query position {q_pos} exceeds cached positions {positions}"
+            "minimaxm3 select_blocks: query position {last} exceeds cached positions {positions}"
         )));
     }
-    let block_size = cfg.indexer_block_size;
-    let num_blocks = q_pos / block_size + 1;
-    let q_block = q_pos / block_size;
-    let topk = cfg.indexer_top_k.min(num_blocks);
-    let mut block_scores = vec![f32::NEG_INFINITY; num_blocks];
-    let mut order: Vec<usize> = Vec::with_capacity(num_blocks);
-    for h in 0..heads {
-        block_scores.fill(f32::NEG_INFINITY);
-        let qh = &iq[h * idim..(h + 1) * idim];
-        for (b, score_slot) in block_scores.iter_mut().enumerate() {
-            let start = b * block_size;
-            let end = (start + block_size).min(q_pos + 1);
-            let mut best = f32::NEG_INFINITY;
-            for t in start..end {
-                let key = &idx_k[t * idim..(t + 1) * idim];
-                let s = dot(qh, key);
-                if !s.is_nan() && s > best {
-                    best = s;
-                }
-            }
-            *score_slot = best;
+    let query = |task: usize| &iq[task * idim..(task + 1) * idim];
+    if last / cfg.indexer_block_size < cfg.indexer_top_k {
+        // Every block is visible, so there is nothing to score.
+        for (task, selected) in out_blocks.iter_mut().enumerate() {
+            select_head_blocks(query(task), idx_k, start_pos + task / heads, cfg, selected);
         }
-        for local in 0..cfg.indexer_local_blocks {
-            if q_block >= local {
-                block_scores[q_block - local] = f32::INFINITY;
-            }
-        }
-        order.clear();
-        order.extend(0..num_blocks);
-        order.sort_by(|&a, &b| {
-            block_scores[b]
-                .partial_cmp(&block_scores[a])
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| b.cmp(&a))
-        });
-        let selected = &mut out_blocks[h];
-        selected.clear();
-        selected.extend_from_slice(&order[..topk]);
-        selected.sort_unstable();
+        return Ok(());
     }
+    let lists: Vec<Mutex<&mut Vec<usize>>> = out_blocks.iter_mut().map(Mutex::new).collect();
+    parallel_for(lists.len(), |task| {
+        let mut selected = lists[task].lock().unwrap_or_else(|p| p.into_inner());
+        select_head_blocks(
+            query(task),
+            idx_k,
+            start_pos + task / heads,
+            cfg,
+            &mut selected,
+        );
+    });
     Ok(())
+}
+
+fn select_head_blocks(
+    query: &[f32],
+    idx_k: &[f32],
+    q_pos: usize,
+    cfg: &MinimaxM3Config,
+    selected: &mut Vec<usize>,
+) {
+    let idim = cfg.indexer_head_dim;
+    let block_size = cfg.indexer_block_size;
+    let q_block = q_pos / block_size;
+    let num_blocks = q_block + 1;
+    selected.clear();
+    selected.extend(0..num_blocks);
+    if cfg.indexer_top_k >= num_blocks {
+        return;
+    }
+    let mut block_scores = vec![f32::NEG_INFINITY; num_blocks];
+    for (b, score) in block_scores.iter_mut().enumerate() {
+        if b + cfg.indexer_local_blocks > q_block {
+            *score = f32::INFINITY;
+            continue;
+        }
+        let keys = &idx_k[b * block_size * idim..(b + 1) * block_size * idim];
+        for key in keys.chunks_exact(idim) {
+            let s = dot(query, key);
+            if !s.is_nan() && s > *score {
+                *score = s;
+            }
+        }
+    }
+    selected.sort_by(|&a, &b| {
+        block_scores[b]
+            .partial_cmp(&block_scores[a])
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.cmp(&a))
+    });
+    selected.truncate(cfg.indexer_top_k);
+    selected.sort_unstable();
 }
 
 fn softmax_row(scores: &mut [f32]) {
@@ -296,16 +452,16 @@ fn softmax_row(scores: &mut [f32]) {
     }
 }
 
-/// MSA sparse GQA attention for one query position.
+/// MSA sparse GQA attention for consecutive query positions.
 ///
-/// `q` is laid out `[n_head][head_dim]`; `blocks` holds the selected blocks
-/// per KV head (ascending). Query head `m` reads KV head `m / group` where
-/// `group = n_head / n_head_kv`. Only keys `t <= q_pos` in selected blocks
-/// are attended; the f16 K/V cache rows are reused across the query heads of
-/// each KV head.
+/// `q` and `out` are `[tokens][n_head][head_dim]` with the first token at
+/// `start_pos`; `blocks` holds `tokens * n_head_kv` selected block lists
+/// (ascending). Query head `m` reads KV head `m / group` where
+/// `group = n_head / n_head_kv`. Only keys `t <= position` in selected blocks
+/// are attended.
 pub fn msa_attention(
     q: &[f32],
-    q_pos: usize,
+    start_pos: usize,
     layer_state: &MsaLayerState,
     blocks: &[Vec<usize>],
     cfg: &MinimaxM3Config,
@@ -314,74 +470,81 @@ pub fn msa_attention(
     let hd = cfg.head_dim;
     let n_head = cfg.n_head;
     let n_kv = cfg.n_head_kv;
-    let block_size = cfg.indexer_block_size;
-    if q.len() != n_head * hd || out.len() != n_head * hd {
+    let row = n_head * hd;
+    if q.is_empty() || q.len() % row != 0 || out.len() != q.len() {
         return Err(EngineError::Inference(
             "minimaxm3 msa_attention: query/output shape mismatch".into(),
         ));
     }
-    if blocks.len() != n_kv {
+    let tokens = q.len() / row;
+    if blocks.len() != tokens * n_kv {
         return Err(EngineError::Inference(format!(
-            "minimaxm3 msa_attention: expected {n_kv} block lists, got {}",
+            "minimaxm3 msa_attention: expected {} block lists, got {}",
+            tokens * n_kv,
             blocks.len()
         )));
     }
-    if q_pos >= layer_state.capacity {
+    let last = start_pos + tokens - 1;
+    if last >= layer_state.capacity {
         return Err(EngineError::Inference(format!(
-            "minimaxm3 msa_attention: position {q_pos} exceeds state capacity {}",
+            "minimaxm3 msa_attention: position {last} exceeds state capacity {}",
             layer_state.capacity
         )));
     }
     let group = n_head / n_kv;
-    let scale = 1.0 / (hd as f32).sqrt();
-    let mut allowed: Vec<usize> = Vec::new();
-    let mut scores: Vec<f32> = Vec::new();
-    for hkv in 0..n_kv {
-        allowed.clear();
-        for &b in &blocks[hkv] {
-            let start = b * block_size;
-            if start > q_pos {
-                continue;
-            }
-            let end = (start + block_size).min(q_pos + 1);
-            allowed.extend(start..end);
-        }
-        if allowed.is_empty() {
-            for m in 0..group {
-                let base = (hkv * group + m) * hd;
-                out[base..base + hd].fill(0.0);
-            }
-            continue;
-        }
-        // Gather f16 keys once per KV head.
-        let mut keys: Vec<f32> = Vec::with_capacity(allowed.len() * hd);
-        for &t in &allowed {
-            let row = layer_state.k_at(t, hkv, cfg);
-            keys.extend(row.iter().map(|v| v.to_f32()));
-        }
-        for m in 0..group {
-            let qh = &q[(hkv * group + m) * hd..(hkv * group + m + 1) * hd];
-            scores.clear();
-            for (j, _) in allowed.iter().enumerate() {
-                let krow = &keys[j * hd..(j + 1) * hd];
-                scores.push(dot(qh, krow) * scale);
-            }
-            softmax_row(&mut scores);
-            let out_h = &mut out[(hkv * group + m) * hd..(hkv * group + m + 1) * hd];
-            out_h.fill(0.0);
-            for (j, &t) in allowed.iter().enumerate() {
-                let w = scores[j];
-                if w == 0.0 {
-                    continue;
-                }
-                let vrow = layer_state.v_at(t, hkv, cfg);
-                for d in 0..hd {
-                    out_h[d] += w * vrow[d].to_f32();
-                }
-            }
-        }
-    }
+    let out_ptr = SendPtr(out.as_mut_ptr());
+    parallel_for(tokens * n_head, |task| {
+        let (token, head) = (task / n_head, task % n_head);
+        let kv_head = head / group;
+        // SAFETY: every task owns the output of its own query head.
+        let out = unsafe { std::slice::from_raw_parts_mut(out_ptr.get().add(task * hd), hd) };
+        attend_head(
+            &q[task * hd..(task + 1) * hd],
+            start_pos + token,
+            kv_head,
+            layer_state,
+            &blocks[token * n_kv + kv_head],
+            cfg,
+            out,
+        );
+    });
     Ok(())
+}
+
+fn attend_head(
+    query: &[f32],
+    q_pos: usize,
+    kv_head: usize,
+    layer_state: &MsaLayerState,
+    blocks: &[usize],
+    cfg: &MinimaxM3Config,
+    out: &mut [f32],
+) {
+    let hd = cfg.head_dim;
+    let stride = cfg.n_head_kv * hd;
+    let scale = 1.0 / (hd as f32).sqrt();
+    // First position and length of every visible block.
+    let runs = || {
+        blocks.iter().filter_map(|&block| {
+            let start = block * cfg.indexer_block_size;
+            let end = (start + cfg.indexer_block_size).min(q_pos + 1);
+            (start < end).then(|| (start, end - start))
+        })
+    };
+    let mut scores: Vec<f32> = Vec::with_capacity(runs().map(|(_, rows)| rows).sum());
+    for (start, rows) in runs() {
+        let keys = &layer_state.k[start * stride + kv_head * hd..];
+        score_keys(query, keys, stride, rows, scale, &mut scores);
+    }
+    softmax_row(&mut scores);
+    out.fill(0.0);
+    let mut weights = scores.as_slice();
+    for (start, rows) in runs() {
+        let (run, rest) = weights.split_at(rows);
+        weights = rest;
+        let values = &layer_state.v[start * stride + kv_head * hd..];
+        mix_values(run, values, stride, out);
+    }
 }
 
 #[cfg(test)]
@@ -675,5 +838,97 @@ mod tests {
         msa_attention(&q, q_pos, &altered, &blocks, &cfg, &mut out2).unwrap();
         assert_eq!(&out[..hd], &out2[..hd]);
         assert_ne!(&out[2 * hd..3 * hd], &out2[2 * hd..3 * hd]);
+    }
+
+    #[test]
+    fn f16_row_kernels_match_scalar_reference() {
+        let value = |i: usize| ((i * 7919 % 1009) as f32 - 504.0) / 300.0;
+        for n in [3usize, 32, 64, 100, 128] {
+            let (stride, rows) = (n + 5, 9);
+            let table: Vec<f16> = (0..rows * stride)
+                .map(|i| f16::from_f32(value(i)))
+                .collect();
+            let query: Vec<f32> = (0..n).map(|i| value(i * 3 + 1)).collect();
+            let mut scores = Vec::new();
+            score_keys(&query, &table, stride, rows, 0.5, &mut scores);
+            let mut mixed = vec![0.25f32; n];
+            mix_values(&scores, &table, stride, &mut mixed);
+            assert_eq!(scores.len(), rows);
+            for row in 0..rows {
+                let want: f64 = (0..n)
+                    .map(|i| f64::from(query[i]) * f64::from(table[row * stride + i].to_f32()))
+                    .sum::<f64>()
+                    * 0.5;
+                assert!(
+                    (f64::from(scores[row]) - want).abs() < 1e-4,
+                    "n {n} row {row}"
+                );
+            }
+            for i in 0..n {
+                let want: f64 = 0.25
+                    + (0..rows)
+                        .map(|row| {
+                            f64::from(scores[row]) * f64::from(table[row * stride + i].to_f32())
+                        })
+                        .sum::<f64>();
+                assert!((f64::from(mixed[i]) - want).abs() < 1e-3, "n {n} value {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn batched_selection_and_attention_equal_single_positions() {
+        let cfg = synthetic_config();
+        let (tokens, start) = (6usize, 14usize);
+        let end = start + tokens;
+        let value = |i: usize| ((i * 6151 % 2003) as f32 - 1001.0) / 700.0;
+        let mut state = MsaLayerState::new(&cfg, end).unwrap();
+        for (i, slot) in state.k.iter_mut().enumerate() {
+            *slot = f16::from_f32(value(i));
+        }
+        for (i, slot) in state.v.iter_mut().enumerate() {
+            *slot = f16::from_f32(value(i + 17));
+        }
+        let idim = cfg.indexer_head_dim;
+        let idx_k: Vec<f32> = (0..end * idim).map(|i| value(i + 5)).collect();
+        let iq_row = cfg.indexer_heads * idim;
+        let q_row = cfg.n_head * cfg.head_dim;
+        let iq: Vec<f32> = (0..tokens * iq_row).map(|i| value(i + 11)).collect();
+        let q: Vec<f32> = (0..tokens * q_row).map(|i| value(i + 23)).collect();
+        assert!(
+            end / cfg.indexer_block_size > cfg.indexer_top_k,
+            "the fixture must reach sparse selection"
+        );
+        let mut blocks = vec![Vec::new(); tokens * cfg.indexer_heads];
+        select_blocks(&iq, &idx_k, start, &cfg, &mut blocks).unwrap();
+        let mut out = vec![0.0f32; tokens * q_row];
+        msa_attention(&q, start, &state, &blocks, &cfg, &mut out).unwrap();
+        for t in 0..tokens {
+            let pos = start + t;
+            let mut one = vec![Vec::new(); cfg.indexer_heads];
+            select_blocks(
+                &iq[t * iq_row..(t + 1) * iq_row],
+                &idx_k[..(pos + 1) * idim],
+                pos,
+                &cfg,
+                &mut one,
+            )
+            .unwrap();
+            assert_eq!(
+                one[..],
+                blocks[t * cfg.indexer_heads..(t + 1) * cfg.indexer_heads]
+            );
+            let mut single = vec![0.0f32; q_row];
+            msa_attention(
+                &q[t * q_row..(t + 1) * q_row],
+                pos,
+                &state,
+                &one,
+                &cfg,
+                &mut single,
+            )
+            .unwrap();
+            assert_eq!(single[..], out[t * q_row..(t + 1) * q_row]);
+        }
     }
 }

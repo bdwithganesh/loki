@@ -1384,6 +1384,32 @@ fn glm5_quantized_gpu_and_hybrid_parity_and_cache_eviction() {
     let logits = gpu.forward_token(tokens[0], 0).unwrap().to_vec();
     assert!(max_abs_diff(&logits, &expected[0]) < 5e-2);
     drop(gpu);
+    // Without the host tier every expert runs on the GPU, so what the shared
+    // VRAM cache holds must not change a single bit.
+    let shared_streaming = Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        2,
+        6,
+        Glm5NextGpuOptions {
+            expert_cache_mib: Some(12),
+            host_expert_cache_mib: Some(0),
+            ..Glm5NextGpuOptions::default()
+        },
+    )
+    .unwrap();
+    let mut slot_a = Glm5NextGpuRunner::from_shared(Arc::clone(&shared_streaming), 16).unwrap();
+    let mut slot_b = Glm5NextGpuRunner::from_shared(Arc::clone(&shared_streaming), 16).unwrap();
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let a = slot_a.forward_token(tok, pos).unwrap().to_vec();
+        let b = slot_b.forward_token(tok, pos).unwrap().to_vec();
+        assert!(max_abs_diff(&a, &expected[pos]) < 5e-2);
+        assert_eq!(a, b, "two shared-cache slots diverged at pos {pos}");
+    }
+    drop(slot_a);
+    drop(slot_b);
+    drop(shared_streaming);
     // Two slots sharing one shared context (cache/lock invariance) plus host
     // cache hits and concurrent wrapped-arena submissions.
     let shared_multi = Glm5NextGpuShared::new(
@@ -1422,7 +1448,13 @@ fn glm5_quantized_gpu_and_hybrid_parity_and_cache_eviction() {
         let a = slot_a.forward_token(tok, pos).unwrap().to_vec();
         let b = slot_b.forward_token(tok, pos).unwrap().to_vec();
         assert!(max_abs_diff(&a, &expected[pos]) < 5e-2);
-        assert_eq!(a, b, "two shared-cache slots diverged at pos {pos}");
+        // The first slot warms the caches, so the second evaluates other
+        // experts on the GPU instead of the CPU: equal up to rounding.
+        let diff = max_abs_diff(&a, &b);
+        assert!(
+            diff < 1e-4,
+            "two shared-cache slots diverged at pos {pos}: {diff}"
+        );
     }
     let stats = slot_a.expert_cache_stats();
     assert!(stats.uploads > 0, "expected VRAM cache uploads: {stats:?}");

@@ -160,6 +160,18 @@ impl EngramTable {
                 "deepseek_v41 engram table byte length mismatch".into(),
             ));
         }
+        // The table lives in a file of its own. Holding only that mapping lets the
+        // model file be read without its mapping (see `release_mapping`).
+        let table_file = gguf.tensor_backing_range(TABLE_TENSOR).map(|range| range.0);
+        let shares_file = gguf.tensors().iter().any(|tensor| {
+            tensor.name != TABLE_TENSOR
+                && gguf.tensor_backing_range(&tensor.name).map(|range| range.0) == table_file
+        });
+        let table_gguf = if shares_file {
+            Arc::clone(&gguf)
+        } else {
+            Arc::new(gguf.detached(|tensor| tensor.name == TABLE_TENSOR)?)
+        };
         let capacity_rows = cache_capacity_rows(cache_bytes, row_bytes, rows);
         let mut cache = RowCache::new(capacity_rows, row_bytes)?;
         if let Some((path, hp)) = hot_profile {
@@ -206,7 +218,7 @@ impl EngramTable {
             }
         }
         Ok(Self {
-            gguf,
+            gguf: table_gguf,
             rows: rows as u64,
             row_bytes,
             ty,

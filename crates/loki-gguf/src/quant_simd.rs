@@ -89,20 +89,15 @@ fn backend_cpu_supported(backend: SimdBackend) -> bool {
 
 /// Whether automatic AVX-512 dispatch should use the AVX2+FMA kernel for `ty`.
 ///
-/// These nine types measured equal or slightly slower on AVX-512 on Zen 4
-/// (double-pumped 512-bit execution and LUT/mask overhead): five low-bit quant
-/// formats plus four element-wise formats. Forced `LOKI_SIMD=avx512` bypasses
-/// this list and uses AVX-512 for all 34 types.
+/// These types measured equal or slightly slower on AVX-512 on Zen 4
+/// (double-pumped 512-bit execution and LUT/mask overhead): NVFP4 plus four
+/// element-wise formats. IQ3_XXS joins them only on CPUs without VBMI, which
+/// its fast kernel needs. Forced `LOKI_SIMD=avx512`
+/// bypasses this list and uses AVX-512 for all 34 types.
 fn auto_avx512_uses_avx2(ty: GgmlType) -> bool {
     match ty {
-        GgmlType::NVFP4
-        | GgmlType::IQ2_XXS
-        | GgmlType::IQ2_XS
-        | GgmlType::IQ3_XXS
-        | GgmlType::IQ1_M
-        | GgmlType::BF16
-        | GgmlType::I16
-        | GgmlType::I32 => true,
+        GgmlType::NVFP4 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => true,
+        GgmlType::IQ3_XXS => !std::arch::is_x86_feature_detected!("avx512vbmi"),
         // AVX2 F16 needs F16C; if it is absent stay on AVX-512 (`vcvtph2ps`).
         GgmlType::F16 => std::arch::is_x86_feature_detected!("f16c"),
         _ => false,
@@ -2601,14 +2596,19 @@ mod tests {
         use SimdBackend::*;
         let fallback = [
             GgmlType::NVFP4,
-            GgmlType::IQ2_XXS,
-            GgmlType::IQ2_XS,
-            GgmlType::IQ3_XXS,
-            GgmlType::IQ1_M,
             GgmlType::BF16,
             GgmlType::I16,
             GgmlType::I32,
         ];
+        let iq3_xxs_auto = if std::arch::is_x86_feature_detected!("avx512vbmi") {
+            Avx512
+        } else {
+            Avx2
+        };
+        assert_eq!(
+            preferred_backend_for(SimdMode::Avx512Auto, GgmlType::IQ3_XXS),
+            iq3_xxs_auto
+        );
         for ty in fallback {
             assert_eq!(
                 preferred_backend_for(SimdMode::Avx512Auto, ty),
@@ -2635,6 +2635,9 @@ mod tests {
             Avx512
         );
         let avx512_types = [
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
             GgmlType::Q4_K,
             GgmlType::Q6_K,
             GgmlType::Q8_0,

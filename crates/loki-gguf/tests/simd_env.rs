@@ -124,15 +124,9 @@ fn cpu_caps() -> (bool, bool, bool) {
 
 fn auto_avx512_uses_avx2(ty: GgmlType, f16c: bool) -> bool {
     match ty {
-        GgmlType::NVFP4
-        | GgmlType::IQ2_XXS
-        | GgmlType::IQ2_XS
-        | GgmlType::IQ3_XXS
-        | GgmlType::IQ1_M
-        | GgmlType::BF16
-        | GgmlType::I16
-        | GgmlType::I32 => true,
+        GgmlType::NVFP4 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => true,
         GgmlType::F16 => f16c,
+        GgmlType::IQ3_XXS => !std::arch::is_x86_feature_detected!("avx512vbmi"),
         _ => false,
     }
 }

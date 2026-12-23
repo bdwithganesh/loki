@@ -120,8 +120,8 @@ uses a metadata-only PyTorch view (no storage decompression or tensor gathers). 
   `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`,
   `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16`/`BF16`/`I8`/`I16`/`I32` (all 34 types are
   implementable on AVX-512, with F16 native via `vcvtph2ps`; AVX2 F16 remains F16C-gated). In
-  automatic mode, nine types that measured neutral/slower with 512-bit kernels on Zen 4
-  (`NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_M`, `F16`, `BF16`, `I16`, `I32`) dispatch to
+  automatic mode, types that measured neutral/slower with 512-bit kernels on Zen 4
+  (`NVFP4`, `F16`, `BF16`, `I16`, `I32`; `IQ3_XXS` without VBMI) dispatch to
   AVX2+FMA, while `LOKI_SIMD=avx512` forces AVX-512 for all 34 (`simd_backend_for(ty)` reports the
   concrete choice). AVX-512 bit-exact dequantize-row wideners (`Q4_0`/`Q5_0`/`Q8_0`/`Q4_K`/`Q6_K`,
   1.49–2.31× microbench) serve the batched row-reuse path, which also has an AVX-512 f32 batch-dot
@@ -304,8 +304,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `40ccd0c` binary: prefill ~3.65× faster (165.30 → 45.34 ms for 147 tokens), decode ~2.69× faster
   (74.39 → 27.66 ms for 64 tokens), 16 greedy tokens identical (synthetic fixture only).
 - **Fast CPU/hybrid decode:** decode matvecs are row-parallel above 128 KiB on a dedicated
-  low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1`
-  workers, override with `LOKI_THREADS`), which spins briefly between jobs and parks on a timer when
+  low-latency persistent worker pool (`engine/src/par.rs`; caller + workers, one thread per physical core, at least 12 and at most 16 (fewer if there are fewer logical CPUs);
+  override with `LOKI_THREADS`), which spins briefly between jobs and parks on a timer when
   idle. Independent Q/K/V and gate/up projections share one parallel region (`matvec_many`). AVX2/FMA
   dot kernels cover all block-quantized types plus `F32`/`F16` (F16C)/`BF16`/`I8`/`I16`/`I32` (only
   `I64`/`F64` remain scalar) and use 4 independent accumulators (broken FMA dependency chains),
@@ -314,7 +314,13 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   per layer-step using F16C (`_mm256_cvtph_ps`, scalar fallback) and reuses the f32 rows across the
   GQA query-head group. Measured ~4× faster CPU decode and ~4.4–4.8× faster hybrid decode with
   identical greedy outputs (details below); full-GPU decode code paths are unchanged.
-- **Speculative decoding (opt-in: `--speculative off|auto|prompt|draft`):** deterministic greedy
+- **Next-token prediction (`--speculative default|mtp`):** Qwen4-35B-A3B on the GPU guesses the
+  token after next with the model's own draft block and forwards both in one pass. This is on by
+  default and works for every request, including sampling, penalties, `logit_bias`, logprobs and JSON
+  constraints: the sampler sees the same logits in the same order, so output is identical to
+  `--speculative off`. `--draft-max` (default 6) limits the tokens per pass, of which those after the
+  first are copied from repeated text. For all other models `default` means `off`.
+- **Speculative decoding for greedy requests (opt-in: `--speculative auto|prompt|draft`):** deterministic greedy
   requests (`temperature <= 0` or `top_k == 1`) draft tokens ahead and verify them with the target in
   one batched forward pass. A draft is accepted only when it equals the target's greedy token under
   the exact same logits and penalties, so output text/tokens, streaming chunks, stop tokens/strings,
@@ -335,7 +341,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
     error: ...`), so token ids always map identically. After verification the accepted drafts and the
     correction/bonus token are fed into the draft KV cache and rejected draft rows are rewound;
     draft-mode requests serialize on the single draft slot.
-  - `auto`: prompt-lookup, or the draft model when `--draft-model` is set. **Default is `off`**
+  - `auto`: next-token prediction if the model supports it, the draft model when `--draft-model` is
+    set, or prompt-lookup. **These drafters are off by default**
     because even one unproductive probe costs measurable time on short non-repetitive prompts
     (measurements below); enable with `--speculative auto` / `LOKI_SPECULATIVE=auto`. Speculation is
     automatically disabled for JSON-constrained requests (`response_format`), which always run the
@@ -555,7 +562,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   [docs/MIMO2_CPU.md](MIMO2_CPU.md) / [docs/MIMO2_GPU.md](MIMO2_GPU.md)), `glm5-next` (GLM-5.3-Flash, CPU and
   wgpu hybrid GPU/prefix-hybrid backend, split GGUF shard sets; see the GLM5-next note below and
   [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md) / [docs/GLM5_GPU.md](GLM5_GPU.md)),
-  `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets; see the
+  `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU and GPU-hybrid backend, split GGUF shard sets; see the
   MiniMax-M3 note below and [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)), `deepseek_v41`
   (DeepSeek-V4.1-Flash-1214 from legacy v3 `.ninfer` main + Engram companion containers, CPU
   (DeepSeek-V4.1-Flash-1214 from legacy v3 `.ninfer` main + Engram companion containers, CPU
@@ -617,7 +624,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   top-level value completes (`length` if the token budget truncates before completion). Structured
   requests cannot be combined with `tools`, non-empty `stop`, or `max_tokens: 0` (all `400`); the
   reasoning parser is disabled while constrained. Both non-stream and SSE streaming are supported.
-  Constrained requests ignore speculative decoding (they take the masked non-speculative loop, so
+  Constrained requests ignore the prompt-lookup and draft-model drafters (they take the masked non-speculative loop, so
   `--speculative prompt|auto|draft` still works transparently and produces the same output as
   `--speculative off`, with `speculative_rounds: 0`).
 - **OpenAI logprobs + `logit_bias`:** `/v1/chat/completions` accepts `logprobs: true` with optional
@@ -641,7 +648,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `400 invalid_request_error`. The engine's `GenerateRequest.logit_bias` validation likewise
   rejects non-finite/out-of-range values and duplicate token ids (which could otherwise stack past
   ±100).
-  Speculative decoding is disabled when `logit_bias` is non-empty or logprobs are requested.
+  The prompt-lookup and draft-model drafters are disabled when `logit_bias` is non-empty or
+  logprobs are requested; next-token prediction is not.
   Streaming logprob entries are attached to content/reasoning chunks (or emitted in a dedicated
   logprobs-only chunk when token text is swallowed by tool markup) without changing content text.
 - **Sampling:** temperature, top-k, top-p, min-p, repetition / frequency / presence penalties,
@@ -729,9 +737,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   ids 248,046 + 248,044. `--device cpu` keeps the CPU path (backend label `cpu (qwen4exp)`);
   `--device auto` selects the wgpu hybrid runner when an adapter is visible and falls back to
   CPU otherwise. `--kv-type int8`, paged KV, `--prompt-cache-dir`/snapshots,
-  speculative/draft options, MoE expert format/fast-path and non-default GPU weight-format
-  flags, partial GPU offload (`--gpu-layers N` with `1 <= N < 40`), MTP/nextn execution and
-  vision remain deferred and rejected with clear `UnsupportedFeature` errors. `loki info`/
+  separate draft models, speculative decoding on the CPU, MoE expert format/fast-path and
+  non-default GPU weight-format flags, partial GPU offload (`--gpu-layers N` with `1 <= N < 40`)
+  and vision remain deferred and rejected with clear `UnsupportedFeature` errors. `loki info`/
   `loki tokenize` validate on CPU and clear GPU-only flags; the hybrid layout is reported by
   `run`/`serve` `/props`. Verification results, measured CPU throughput and the documented
   near-tie divergence are in [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md); the hybrid GPU coverage
@@ -825,9 +833,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format auto|raw`,
   `--moe-fast-path auto|off`) runs
   embeddings, QKV/attention/RoPE/KV/dense FFN/output head in WGSL on raw Q8_0/F32 weights and
-  routed raw Q3_K gate/up + Q4_K/Q5_K down experts through a sharded VRAM LRU cache + explicit
-  host-RAM packed-expert LRU cache (default min(32 GiB, physical RAM / 8), threaded read-ahead; misses fall back to
-  chunked parallel host mmap staging), with batched chunked prompt prefill (16-token default,
+  routed raw Q3_K gate/up + Q4_K/Q5_K down experts through a sharded VRAM cache +
+  a host-RAM expert tier that the CPU evaluates (default: available RAM minus a reserve, see
+  [DECODE_PERFORMANCE.md](DECODE_PERFORMANCE.md)), with batched chunked prompt prefill (16-token default,
   `prefill_chunk` 1..=32), GPU top-k router selection (`mimo2_route.wgsl`) and fused RoPE+KV
   store; synthetic GPU parity is 2.68e-7 (tiny F32) / 4.47e-8 (quantized) max abs
   logits, batched prefill matches sequential within 1.49e-8 (and CPU 2.98e-8; hybrid batch
@@ -878,8 +886,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `--moe-host-cache-mib` alias), `--moe-expert-format auto|raw` and `--moe-fast-path auto|off`:
   raw `Q8_0`/`F32`/`Q3_K`/`Q4_K`/`Q6_K`/`IQ3_XXS`/`IQ4_XS` dense/per-head/head kernels, all
   mHC/KDA/MLA/indexer/MoE/router/combine ops and per-slot state on the GPU (exact
-  `SlotState::layer_byte_size` layout), VRAM expert LRU + host-RAM LRU with threaded prefetch,
-  mmap cold fallback, GPU route selection with top-8 index readback per MoE layer, reported in
+  `SlotState::layer_byte_size` layout), VRAM expert cache + host-RAM expert tier evaluated by the CPU, GPU route selection with top-8 index readback per MoE layer, reported in
   `ModelInfo.glm5_next.gpu`, serve `/props` `glm5_next`, and the `gpu (glm5-next gpu: ...)` /
   `hybrid (glm5-next ...)` labels; `ModelInfo.offload` is `None` for `glm5-next` (matching
   Muse/DeepSeek); `--device auto` falls back to the CPU runner only when no adapter is available
@@ -940,9 +947,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   per-layer SwiGLU clamp, shared expert, Engram projection/gate and the output head. Router
   softmax/top-k and indexer candidate/top-k selection stay on the host from compact readbacks,
   the Engram table is gathered on the host (companion mmap + hot-row cache) and routed experts
-  are staged per layer from the host mmap/LRU heap cache (RAM-aware default
-  min(57,344 MiB, physical RAM/2), 8,192 MiB fallback, explicit opt-in override;
-  positioned container reads on misses) into a per-runner VRAM active buffer.
+  are kept in a host-RAM tier and evaluated by the CPU, the most used ones in VRAM (default:
+  available RAM minus a reserve; `0` streams all of them to the GPU).
   `ModelInfo` adds `deepseek_v41_gpu` (`DeepSeekV41GpuSummary`: adapter/API, dense/state/scratch/active
   bytes, host cache slots/bytes, budget headroom, prefill chunk, GPU/CPU op lists) and the
   backend label starts with `gpu (deepseek_v41 hybrid:`; `kv_type` stays `f32` and
@@ -950,7 +956,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   capacity (state + capacity-specific scratch + ids + expert intermediate + readback).
   VRAM budget is preflight-checked from metadata before device/buffer allocation and includes
   dense + aux + raw tables + dummy + arena + slots; shared and per-runner allocations run under
-  RAII wgpu validation/OOM scopes. Options: `--vram-budget-mib` (default 12,288),
+  RAII wgpu validation/OOM scopes. Options: `--vram-budget-mib` (default 14,336),
   `--host-expert-cache-mib`/`--expert-cache-mib` (RAM-aware default; 0 disables, max 1 TiB;
   explicit budgets below one packed slot rejected), `--gpu-layers 1..39` rejected (no partial
   tail), deferred speculative/paged/snapshot/int8 and GPU MoE-cache/packed-format/non-default
@@ -989,7 +995,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   limits are in [docs/DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md); GPU coverage, real measured
   cold/warm numbers and remaining limits are in
   [docs/DEEPSEEK_V41_GPU.md](DEEPSEEK_V41_GPU.md).
-- **MiniMax-M3.1-Flash (`minimaxm31_sakura`) CPU backend:** strict validation of the 25
+- **MiniMax-M3.1-Flash (`minimaxm31_sakura`) CPU backend + GPU hybrid:** strict validation of the 25
   `minimax-m3.*` keys (unknown keys rejected) and the 1188-tensor layout of the real 5-shard
   Q3_K_M checkpoint (F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1; tokenizer `minimax-m2`
   + NFC, bos 200019 / eos 200020 / pad 200000 / vocab 200064, embedded 11,629-byte chat
@@ -1000,8 +1006,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `exp_probs_b.bias`, unbiased normalized weights scaled 2.0, one shared expert), untied Q6_K
   200064-token output head, f16 K/V + f32 indexer per-slot state (153,600 B/token; default 8192
   context = 1,258,291,200 B), 32768-token per-slot context cap and 64 GiB state cap, and a
-  shared raw routed-expert LRU cache controlled by `--moe-expert-cache-mib` (default 32 GiB,
-  `0` disables, bit-exact invariant, `ExpertCacheStats`). The CPU runner is backend
+  shared routed-expert RAM tier controlled by `--moe-expert-cache-mib` (default: available RAM
+  minus a reserve, `0` disables, bit-exact on the CPU, `ExpertCacheStats`). With `--device auto|gpu`
+  the dense weights run on the GPU (`gpu (minimaxm3 hybrid: ...)`); otherwise the backend is
   `cpu (minimaxm3)` with `kv_type="f16"`, a `minimaxm3` summary in `ModelInfo`/`/props`, and
   `Engine::kv_cache_bytes_at` state accounting. Tokenizer pre-tokenizer `minimax-m2` is two
   sequential regex stages with NFC; chat rendering runs the embedded MiniMax template in
@@ -1009,7 +1016,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   method callbacks and tool-call argument normalization; `ThinkParser` handles
   `<mm:think>`/`</mm:think>` and stray closing markers; serve `/v1/chat/completions` and
   `/v1/messages` switch to the MiniMax XML tool-call parser for this architecture (streaming and
-  non-streaming). Deferred and rejected clearly: GPU/hybrid, DSpark drafting/speculation,
+  non-streaming). Deferred and rejected clearly: partial GPU layer offload, DSpark drafting/speculation,
   persistent prompt-cache snapshots, slot snapshots, paged KV, int8 KV, GPU MoE options, vision
   `mmproj` (inspect-only not-loadable) and DSpark safetensors (inspect-only). Details, parity
   tolerances and measured throughput are in [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md).
@@ -1067,7 +1074,7 @@ the current verification status (only the Windows portable ZIP is built and smok
 .\target\release\loki.exe bench smollm2-135m-instruct --max-tokens 64
 .\target\release\loki.exe --speculative auto bench qwen2.5-0.5b-instruct --device gpu --messages '[{"role":"user","content":"Repeat exactly: ..."}]' --max-tokens 64 --temperature 0
 
-# Speculative decoding for greedy requests (opt-in; default is off)
+# Speculative decoding for greedy requests (opt-in; Qwen4 on the GPU predicts tokens by default)
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --speculative auto --prompt "Repeat exactly: ..." --max-tokens 64 --temperature 0
 # Draft GGUF model (must share the target's tokenizer vocabulary; SmolLM2 drafting for itself)
 .\target\release\loki.exe run smollm2-135m-instruct --device gpu --speculative draft --draft-model smollm2-135m-instruct --prompt "The capital of France is" --max-tokens 32 --temperature 0
@@ -1129,7 +1136,7 @@ Custom files can be downloaded with
 .\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
 # optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N|auto
 #           --kv-type f16|int8     --vram-budget-mib 12288
-#           --speculative off|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
+#           --speculative default|off|mtp|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 #           --prompt-cache-dir DIR --slot-save-path DIR
 #           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
 #           --moe-expert-cache-mib MIB   (pool-only; upload ring budgeted additionally; 0 disables GPU MoE; default uses remaining VRAM budget)
@@ -1236,7 +1243,7 @@ takes `logprobs: true` with `top_logprobs: 0..=20`, while `/v1/completions` take
 (no leading zeros except `"0"`; duplicate/aliased ids are rejected) to finite biases in
 `[-100, 100]`; malformed/non-canonical keys/values, out-of-range token ids, invalid
 `top_logprobs`/`logprobs`, and `top_logprobs` without `logprobs: true` return
-`400 invalid_request_error`. Speculation is disabled for requests with logprobs or non-empty
+`400 invalid_request_error`. `--speculative prompt|auto|draft` has no effect on requests with logprobs or non-empty
 `logit_bias`.
 
 ## Workspace
@@ -2244,8 +2251,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   suffix remains token-by-token.
   CPU batching amortizes dequantization but uses scalar `dequantize_row` per weight row (a few MB
   extra scratch per dense slot, plus f32 attention KV gather buffers). CPU decode uses a dedicated
-  low-latency pool defaulting to `min(logical CPUs, 12)` threads total (override with `LOKI_THREADS`;
-  no `--threads` CLI flag); its workers spin briefly between jobs and park on a 5 ms timer when idle,
+  low-latency pool (one thread per physical core, at least 12 and at most 16 (fewer if there are fewer logical CPUs);
+  override with `LOKI_THREADS`,
+  no `--threads` CLI flag). Its workers spin briefly between jobs and park on a 5 ms timer when idle,
   and Rayon remains the pool for batched prefill (`RAYON_NUM_THREADS`). Attention dot/softmax loops
   are scalar (f16→f32 conversion is F16C-accelerated where available). Q8_0 GPU upload requires
   every uploaded matrix width to be a multiple of 32 (all
@@ -2325,7 +2333,7 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   (`logprobs: true`, `top_logprobs: 0..=20`) and `/v1/completions` (legacy `logprobs: 0..=20`);
   Anthropic `/v1/messages` and llama.cpp `/completion` have no logprobs (llama.cpp still rejects
   non-zero `logit_bias`). `logit_bias` values are limited to `[-100, 100]`, token ids must be in
-  the vocabulary, and speculation is disabled when logprobs are requested or `logit_bias` is
+  the vocabulary, and `--speculative prompt|auto|draft` has no effect when logprobs are requested or `logit_bias` is
   non-empty. Chat streaming attaches entries to content/reasoning deltas or emits a dedicated
   logprobs-only chunk for swallowed text (e.g. stripped tool markup); with tools, non-stream
   `logprobs.content` still contains entries for all generated tokens even when tool markup is
@@ -2361,7 +2369,7 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**1078 unit/integration tests + 2 loki-io doctests = 1080 passing test cases; 2 ignored
+Unit tests (**1102 passing unit/integration tests and doctests; 2 ignored
 helpers; RTX 4080 zero GPU adapter skips; 174 GPU/env no-adapter skip lines with real-model env vars
 unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next CPU/GPU + DeepSeek-V4.1 CPU/GPU + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11

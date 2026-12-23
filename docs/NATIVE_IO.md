@@ -358,9 +358,8 @@ the RTX 4080 and checks bit-exact outputs.
   2. only if more workers are requested, the SMT siblings of those cores,
   3. the caller's physical core's other logical CPU last; the caller's current
      logical CPU is never assigned.
-  On a 16-core/32-thread Ryzen 9 7950X the default 11 workers therefore land on
-  11 distinct physical cores spread across both CCDs, leaving the caller's
-  core free; `LOKI_THREADS=32` uses all other 31 logical CPUs without
+  On a 16-core/32-thread Ryzen 9 7950X the default 15 workers therefore land on
+  the 15 other physical cores, leaving the caller's core free; `LOKI_THREADS=32` uses all other 31 logical CPUs without
   duplicates.
 * Each worker calls `SetThreadAffinityMask(GetCurrentThread(), 1 << cpu)`
   inside its thread; failure or a non-Windows platform is a silent no-op.
@@ -574,7 +573,7 @@ bench 93.9 -> 119.8 tok/s median, 10.65 -> 8.35 ms/token; 6-slot eviction server
 ### 4.4 CPU affinity (`par.rs`)
 
 Release `loki.exe bench` with `LOKI_THREAD_AFFINITY=0` vs `1`, alternating
-pairs on the same machine/process build, default `LOKI_THREADS` (12 total =
+pairs on the same machine/process build, the default `LOKI_THREADS` of that version (12 total =
 caller + 11 workers):
 
 * **Dense `qwen2.5-0.5b-instruct` Q4_K_M CPU** (`--max-tokens 64 --ctx-size 512 --runs 5`,

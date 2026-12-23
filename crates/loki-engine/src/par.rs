@@ -376,10 +376,69 @@ unsafe fn trampoline<F: Fn(usize) + Sync>(data: *const (), idx: usize) {
     func(idx);
 }
 
+/// Default pool size for `logical` processors on `physical` cores: 12 threads
+/// saturate most desktop memory systems, and up to 16 still help when each has a
+/// core of its own. Wider pools mostly compete with background load.
+fn default_threads(logical: usize, physical: Option<usize>) -> usize {
+    physical.unwrap_or(0).min(16).max(12).min(logical)
+}
+
+/// Physical processor cores, if the platform reports them.
+#[cfg(windows)]
+fn physical_cores() -> Option<usize> {
+    /// `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` with its union as plain words.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ProcessorInformation {
+        mask: usize,
+        relationship: u32,
+        details: [u64; 2],
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformation(
+            buffer: *mut ProcessorInformation,
+            bytes: *mut u32,
+        ) -> i32;
+    }
+    let size = std::mem::size_of::<ProcessorInformation>();
+    let mut bytes = 0u32;
+    // SAFETY: with a length of zero the call only reports the required length.
+    unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &mut bytes) };
+    let mut entries = vec![ProcessorInformation::default(); (bytes as usize).div_ceil(size)];
+    let mut bytes = u32::try_from(entries.len() * size).ok()?;
+    // SAFETY: `bytes` is the length of the buffer, whose entries have the layout
+    // of the documented structure and are valid for any bit pattern.
+    let ok = unsafe { GetLogicalProcessorInformation(entries.as_mut_ptr(), &mut bytes) };
+    let cores = entries
+        .iter()
+        .take(bytes as usize / size)
+        .filter(|entry| entry.relationship == RELATION_PROCESSOR_CORE)
+        .count();
+    (ok != 0 && cores > 0).then_some(cores)
+}
+
+/// Physical processor cores, if the platform reports them.
+#[cfg(target_os = "linux")]
+fn physical_cores() -> Option<usize> {
+    let mut cores = std::collections::HashSet::new();
+    for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        let siblings = entry.path().join("topology/thread_siblings_list");
+        if let Ok(siblings) = std::fs::read_to_string(siblings) {
+            cores.insert(siblings);
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn physical_cores() -> Option<usize> {
+    None
+}
+
+/// Pool size: `LOKI_THREADS`, or [`default_threads`].
 fn requested_threads() -> usize {
-    // Default avoids oversubscribing very wide machines (and background load)
-    // while still saturating memory bandwidth/compute for decode. Override with
-    // LOKI_THREADS.
     let avail = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -387,7 +446,7 @@ fn requested_threads() -> usize {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| avail.min(12));
+        .unwrap_or_else(|| default_threads(avail, physical_cores()));
     requested.clamp(1, avail)
 }
 
@@ -540,6 +599,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_pool_grows_only_with_physical_cores() {
+        assert_eq!(default_threads(32, Some(16)), 16);
+        assert_eq!(default_threads(128, Some(64)), 16);
+        assert_eq!(default_threads(24, Some(12)), 12);
+        assert_eq!(default_threads(16, Some(8)), 12);
+        assert_eq!(default_threads(4, Some(2)), 4);
+        assert_eq!(default_threads(32, None), 12);
+        // A restricted process may see fewer processors than the machine has.
+        assert_ne!(physical_cores(), Some(0));
+    }
     use std::sync::atomic::AtomicUsize;
 
     #[test]

@@ -37,7 +37,7 @@ pub use gpu::gpu_available;
 pub use runner::DeepSeekV41Runner;
 pub use state::SlotState;
 
-/// Maximum accepted host-RAM routed-expert LRU budget (1 TiB).
+/// Maximum accepted host-RAM routed-expert budget (1 TiB).
 pub const MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 1_048_576;
 
 /// Structured GPU/hybrid layout reported in `ModelInfo.deepseek_v41_gpu`
@@ -62,6 +62,9 @@ pub struct DeepSeekV41GpuSummary {
     pub host_expert_cache_bytes: u64,
     pub host_expert_cache_slot_bytes: u64,
     pub host_expert_cache_enabled: bool,
+    /// Routed experts kept in spare VRAM.
+    pub vram_expert_cache_slots: u32,
+    pub vram_expert_cache_bytes: u64,
     pub configured_capacity: usize,
     pub state_vram_bytes_per_slot: u64,
     pub scratch_vram_bytes_per_slot: u64,

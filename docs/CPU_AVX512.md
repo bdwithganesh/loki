@@ -38,9 +38,9 @@ The dispatch mode is resolved lazily once per process and cached in an atomic:
    - Changing `LOKI_SIMD` after the first SIMD call has no effect (parsed once per process).
 3. **Auto vs forced AVX-512:** automatic AVX-512 mode (CPU supports AVX-512 and `LOKI_SIMD` is
    unset/invalid) keeps AVX-512 for the hot quantized types (`Q4_K`, `Q6_K`, `Q8_0`, `Q5_K`,
-   `Q4_0`, `IQ4_NL`, etc.) but dispatches nine types that measured equal or slower with 512-bit
-   kernels on Zen 4 to AVX2+FMA instead: **`NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_M`,
-   `BF16`, `I16`, `I32`, and `F16`** (F16 only when F16C is available; otherwise it stays on
+   `Q4_0`, `IQ4_NL`, etc.) but dispatches types that measured equal or slower with 512-bit
+   kernels on Zen 4 to AVX2+FMA instead: **`NVFP4`, `BF16`, `I16`, `I32`, `F16`**, and `IQ3_XXS`
+   on CPUs without `avx512vbmi` (F16 only when F16C is available; otherwise it stays on
    AVX-512 `vcvtph2ps`). `LOKI_SIMD=avx512` bypasses this list and forces AVX-512 for every type;
    `simd_backend_for(ty)` reports the concrete per-type backend (or `Scalar` when no SIMD kernel
    applies). `simd_backend()` reports `Avx512` in both auto and forced AVX-512 modes.
@@ -101,7 +101,8 @@ Files changed:
   bit-identical to the scalar dequantizer, matching the existing AVX2 guarantee. Used by the dense
   batched prefill / speculative row-reuse path via `dequantize_row_simd`.
 
-No VNNI/BF16-dot/VBMI/GNFI instructions are required or used; keeping the required feature set to
+VBMI is used by the fast `IQ3_XXS` kernel when the CPU has it; VNNI, BF16-dot and GFNI are not
+used, and none of them is required; keeping the required feature set to
 `avx512f+bw+dq+vl (+avx2+fma)` makes the backend available on all AVX-512 server/desktop CPUs since
 Skylake-X/Zen 4 while preserving fp32 accumulation semantics.
 
@@ -133,13 +134,13 @@ Skylake-X/Zen 4 while preserving fp32 accumulation semantics.
 | `TQ2_0` | 256 | 66 | avx512 | 16 vectors of 16 2-bit codes (2 chunks × 4 shifts × 2 halves) |
 | `TQ1_0` | 256 | 54 | avx512 | 240 values in 15 512-bit ternary vectors; 16-value scalar tail |
 | `PTQ1_0` | 128 | 28 | avx512 | 80 values in 5 512-bit ternary vectors, 40 in 256-bit, 8 scalar tail |
-| `IQ2_XXS` | 256 | 66 | **avx2** | 16-value paired grids/signs × 16, grid+sign LUTs, 16 values/vector |
-| `IQ2_XS` | 256 | 74 | **avx2** | same paired-grid layout with 9-bit grid indexes |
+| `IQ2_XXS` | 256 | 66 | avx512 | 16-value paired grids/signs × 16, grid+sign LUTs, 16 values/vector |
+| `IQ2_XS` | 256 | 74 | avx512 | same paired-grid layout with 9-bit grid indexes |
 | `IQ2_S` | 256 | 82 | avx512 | paired-grid layout with 10-bit indexes from qh bits |
-| `IQ3_XXS` | 256 | 98 | **avx2** | paired 64-bit grids from two 4-byte table entries |
+| `IQ3_XXS` | 256 | 98 | avx512 with VBMI, else **avx2** | paired 64-bit grids from two 4-byte table entries |
 | `IQ3_S` | 256 | 110 | avx512 | paired grids + sign byte table, 9-bit indexes |
 | `IQ1_S` | 256 | 50 | avx512 | paired signed grids + per-group `±0.125` delta |
-| `IQ1_M` | 256 | 56 | **avx2** | paired signed grids + per-half delta mask, packed f16 scale |
+| `IQ1_M` | 256 | 56 | avx512 | paired signed grids + per-half delta mask, packed f16 scale |
 | `F32` | 1 | 4 | avx512 | 64 floats/loop via four `zmm` FMAs + masked 16-lane remainder |
 | `F16` | 1 | 2 | **avx2** (non-F16C host: avx512) | 64 values/loop via `vcvtph2ps` (16 at a time) + masked remainder |
 | `BF16` | 1 | 2 | **avx2** | 64 values/loop via `vpmovzxwd` + `vpslld 16` + masked remainder |
@@ -343,10 +344,11 @@ kernel carries the full `avx512f/bw/dq/vl+avx2/fma` target-feature set to match 
 - VNNI (`vpdpbusd`) and BF16 dot-product instructions are not used: activation vectors are f32 and
   quantized inputs are decoded on the fly, so fp32 FMA maintains the existing numeric contract and
   tolerance behavior. No FP8/FP4 arithmetic acceleration is claimed.
-- Seven types measure below 1.00× in the microbench (`NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`,
+- The microbench above predates the current `IQ1_M`, `IQ2_XXS`, `IQ2_XS` and `IQ3_XXS` kernels, which
+  automatic mode now runs with AVX-512 (`IQ3_XXS` only with VBMI).
+- Seven types measured below 1.00× in that microbench (`NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`,
   `IQ1_M`, `BF16`, `I32`); `IQ1_S`/`F16` are neutral at 1.00× and `I16` 1.01×. Automatic mode
-  routes the nine neutral/slower types (`NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_M`, `F16`,
-  `BF16`, `I16`, `I32`) to AVX2 for per-type best performance; `LOKI_SIMD=avx512` forces AVX-512
+  routes the remaining neutral/slower types (`NVFP4`, `F16`, `BF16`, `I16`, `I32`) to AVX2 for per-type best performance; `LOKI_SIMD=avx512` forces AVX-512
   for all 34 (useful for benchmarking/tests), and `LOKI_SIMD=avx2` downgrades everything.
 - No real large-model MoE checkpoint is available; MoE numbers are synthetic only. Dense
   real-model numbers are Qwen2.5-0.5B Q4_K_M on a shared machine with trial ranges reported.

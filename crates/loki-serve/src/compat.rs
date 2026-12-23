@@ -14,8 +14,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream::{self, StreamExt};
 use loki_engine::{
-    EngineError, FinishReason, GenerationOutput, GenerationStats, SamplingParams, SpeculativeMode,
-    StreamEvent,
+    EngineError, FinishReason, GenerationOutput, GenerationStats, SamplingParams, StreamEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -94,7 +93,7 @@ pub async fn props(State(state): State<AppState>) -> Response {
         .model_info()
         .map(|i| i.speculative.clone())
         .unwrap_or_else(|| state.config().speculative.as_str().to_string());
-    let spec_enabled = mode != "off";
+    let spec_enabled = !matches!(mode.as_str(), "off" | "default");
     let draft_model = state
         .model_info()
         .and_then(|i| i.draft_model.clone())
@@ -368,7 +367,7 @@ pub async fn slots(State(state): State<AppState>) -> Response {
                 "n_prompt_tokens": 0,
                 "n_prompt_tokens_cache": 0,
                 "n_predicted": 0,
-                "speculative": state.config().speculative != SpeculativeMode::Off,
+                "speculative": state.config().speculative.is_requested(),
                 "retained": false,
             })
         })

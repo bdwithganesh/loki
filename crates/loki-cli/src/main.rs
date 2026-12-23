@@ -43,7 +43,7 @@ struct Cli {
         default_value = "f16"
     )]
     gpu_weights: CliGpuWeights,
-    /// GPU layer offload: N layers on the GPU (standard dense models: last N + head; muse-glimmer: GPU prefix 0..N + CPU tail); 0 = CPU only. Omit for all layers on standard models; on muse-glimmer omitted/'all'/'auto' all run the VRAM planner (full GPU when it fits, else the largest prefix fitting --vram-budget-mib). 'auto' picks the most layers fitting --vram-budget-mib.
+    /// GPU layer offload: N layers on the GPU (standard dense models: last N + head; muse-glimmer: GPU prefix 0..N + CPU tail); 0 = CPU only. MiniMax-M3 keeps all dense weights on the GPU or, with 0, none. Omit for all layers on standard models; on muse-glimmer omitted/'all'/'auto' all run the VRAM planner (full GPU when it fits, else the largest prefix fitting --vram-budget-mib). 'auto' picks the most layers fitting --vram-budget-mib.
     #[arg(
         long = "gpu-layers",
         global = true,
@@ -61,7 +61,7 @@ struct Cli {
         default_value = "f16"
     )]
     kv_type: CliKvType,
-    /// VRAM budget in MiB used by the automatic GPU layer planner (default 12288; muse-glimmer default 14336 on 16 GB cards; override for your GPU/VRAM budget).
+    /// VRAM budget in MiB used by the automatic GPU layer planner (default 12288; qwen4exp and muse-glimmer: 15360 on 16 GB cards; override for your GPU/VRAM budget).
     #[arg(
         long = "vram-budget-mib",
         global = true,
@@ -135,7 +135,7 @@ struct Cli {
         value_name = "KIB"
     )]
     kv_page_kib: Option<u32>,
-    /// MoE expert-cache budget in MiB: GPU MoE pool-only budget (0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch; the mapped upload ring of min(pool slots,8) slots is budgeted additionally within --vram-budget-mib), glm5-next GPU routed-expert VRAM LRU budget (0 streams every expert; omitted fills leftover VRAM up to 8 GiB), or the CPU MiniMax-M3 shared raw routed-expert LRU cache budget (0 disables the cache; default 32 GiB).
+    /// MoE expert-cache budget in MiB: GPU MoE pool-only budget (0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch; the mapped upload ring of min(pool slots,8) slots is budgeted additionally within --vram-budget-mib), glm5-next GPU routed-expert VRAM LRU budget (0 streams every expert; omitted fills leftover VRAM up to 8 GiB), or the RAM budget of the MiniMax-M3 routed experts (0 reads them from the mapped file; omitted uses the memory that is available minus a reserve).
     #[arg(
         long = "moe-expert-cache-mib",
         global = true,
@@ -144,11 +144,11 @@ struct Cli {
         value_name = "MIB"
     )]
     moe_expert_cache_mib: Option<u64>,
-    /// Host-RAM routed-expert LRU cache budget in MiB for the `mimo2`, `deepseek_v41` and
-    /// `glm5-next` GPU backends. Omitted derives a safe default from physical RAM (`mimo2` and
-    /// `glm5-next`: min(32 GiB, RAM/8); `deepseek_v41`: min(57344 MiB, RAM/2); both fall back to
-    /// 8192 MiB when RAM is unknown); `Some(0)` disables the host heap tier; explicit positive
-    /// values (up to 1 TiB) are an opt-in override and must fit at least one packed expert slot.
+    /// Host-RAM budget in MiB for the routed experts of the `mimo2`, `deepseek_v41` and
+    /// `glm5-next` GPU backends. Experts outside VRAM are evaluated on the CPU from this tier.
+    /// Omitted uses the memory that is available at load time minus a reserve of 1/6 of RAM (at
+    /// least 8 GiB); 0 disables the tier and streams every expert to the GPU; positive values (up
+    /// to 1 TiB) must fit at least one expert.
     #[arg(
         long = "host-expert-cache-mib",
         global = true,
@@ -184,7 +184,7 @@ struct Cli {
         default_value = "auto"
     )]
     moe_fast_path: CliMoeFastPath,
-    /// Speculative decoding for greedy requests: auto (prompt-lookup, or the draft model when --draft-model is set), off, prompt (prompt-lookup n-gram drafter), or draft (draft GGUF model, requires --draft-model).
+    /// Speculative decoding, which never changes the output. default: mtp if the model supports it, else off; mtp: the model's own next-token prediction (Qwen4 on the GPU, all requests). For greedy requests: prompt (prompt-lookup n-gram drafter), draft (draft GGUF model, requires --draft-model), auto (mtp, the draft model when --draft-model is set, or prompt).
     #[arg(
         long,
         global = true,
@@ -233,7 +233,7 @@ struct Cli {
         value_name = "MIB"
     )]
     engram_cache_mib: u64,
-    /// DeepSeek-V4.1 routed-expert cache budget in MiB. CPU backend: recorded/reported (default 57344 MiB; experts are read via direct mmap demand paging). wgpu hybrid backend: optional override for the host-RAM expert LRU budget (same as --host-expert-cache-mib, which takes precedence; 0 disables it; omitted uses the RAM-aware default).
+    /// DeepSeek-V4.1 routed-expert cache budget in MiB. CPU backend: recorded/reported (default 57344 MiB; experts are read via direct mmap demand paging). wgpu hybrid backend: optional override for the host-RAM expert budget (same as --host-expert-cache-mib, which takes precedence; 0 disables it; omitted uses the available memory).
     #[arg(
         long = "expert-cache-mib",
         global = true,
@@ -425,9 +425,6 @@ struct RuntimeFlags {
     device: Device,
     gpu_weights: GpuWeightFormat,
     gpu_layers: GpuLayers,
-    /// True when `--gpu-layers` / `LOKI_GPU_LAYERS` was supplied explicitly
-    /// (as opposed to the implicit all-layers default).
-    gpu_layers_explicit: bool,
     kv_type: KvCacheType,
     vram_budget_mib: Option<u64>,
     kv_page_dir: Option<PathBuf>,
@@ -555,19 +552,23 @@ enum CliDevice {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 enum CliSpeculative {
     #[default]
+    Default,
     Off,
     Auto,
     Prompt,
     Draft,
+    Mtp,
 }
 
 impl From<CliSpeculative> for SpeculativeMode {
     fn from(value: CliSpeculative) -> Self {
         match value {
+            CliSpeculative::Default => SpeculativeMode::Default,
             CliSpeculative::Off => SpeculativeMode::Off,
             CliSpeculative::Auto => SpeculativeMode::Auto,
             CliSpeculative::Prompt => SpeculativeMode::Prompt,
             CliSpeculative::Draft => SpeculativeMode::Draft,
+            CliSpeculative::Mtp => SpeculativeMode::Mtp,
         }
     }
 }
@@ -603,7 +604,7 @@ fn resolve_spec(
     }
     let mode: SpeculativeMode = mode.into();
     let draft_model = match (mode, draft_model) {
-        (SpeculativeMode::Off, _) => None,
+        (SpeculativeMode::Default | SpeculativeMode::Off | SpeculativeMode::Mtp, _) => None,
         (SpeculativeMode::Prompt, Some(_)) => bail!(
             "--draft-model cannot be combined with --speculative prompt; use --speculative auto or draft"
         ),
@@ -1092,43 +1093,7 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
-fn cpu_only_arch_name(arch: Option<&str>) -> Option<&str> {
-    match arch {
-        Some(arch @ "minimaxm31_sakura") => Some(arch),
-        _ => None,
-    }
-}
-
-fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLayers) -> Result<()> {
-    if explicit && layers != GpuLayers::Fixed(0) {
-        if let Some(arch) = cpu_only_arch_name(arch) {
-            bail!(
-                "{arch} uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Reject explicit GPU-layer requests for CPU-only architectures
-/// (`minimaxm31_sakura`) at the CLI boundary, where the implicit all-layers default is
-/// distinguishable from a flag. `qwen4exp`, `mimo2`, `muse-glimmer`, `deepseek_v41` and
-/// `glm5-next` implement GPU/hybrid backends, so their explicit GPU-layer requests reach
-/// `Engine::load` for validation.
-fn reject_explicit_gpu_layers_for_cpu_only(
-    path: &Path,
-    layers: GpuLayers,
-    explicit: bool,
-) -> Result<()> {
-    if !explicit || layers == GpuLayers::Fixed(0) {
-        return Ok(());
-    }
-    let arch = loki::formats::architecture_of(path);
-    explicit_gpu_layers_guard(arch.as_deref(), explicit, layers)
-}
-
 fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool) -> Result<Engine> {
-    reject_explicit_gpu_layers_for_cpu_only(path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     if announce {
         eprintln!("Loading {} ...", path.display());
     }
@@ -1343,7 +1308,6 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 
 async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    reject_explicit_gpu_layers_for_cpu_only(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     let deepseek = rt.deepseek_extras_for(&path);
     let config = ServerConfig {
         host: args.host,
@@ -1617,7 +1581,6 @@ fn cmd_convert(args: ConvertArgs, models_dir: &Path, rt: RuntimeFlags) -> Result
 fn cpu_validation_runtime(mut rt: RuntimeFlags) -> RuntimeFlags {
     rt.device = Device::Cpu;
     rt.gpu_layers = GpuLayers::Fixed(0);
-    rt.gpu_layers_explicit = false;
     rt.gpu_weights = GpuWeightFormat::F16;
     rt.vram_budget_mib = None;
     rt.moe_expert_cache_mib = None;
@@ -1640,7 +1603,6 @@ fn cpu_validation_runtime(mut rt: RuntimeFlags) -> RuntimeFlags {
 
 fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    reject_explicit_gpu_layers_for_cpu_only(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     // Load with a 1-token cache just to validate weights; report the default
     // capacity (min(context_length, 8192)) that `run`/`serve` use.
     let kv_type = rt.kv_type;
@@ -1658,7 +1620,6 @@ fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 
 fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    reject_explicit_gpu_layers_for_cpu_only(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     let cpu_rt = cpu_validation_runtime(rt);
     let engine = load_model(&path, Some(1), cpu_rt, false)?;
     let text = match args.text {
@@ -2023,7 +1984,6 @@ async fn main() -> Result<()> {
         device: cli.device.into(),
         gpu_weights: cli.gpu_weights.into(),
         gpu_layers: cli.gpu_layers.unwrap_or(GpuLayers::All),
-        gpu_layers_explicit: cli.gpu_layers.is_some(),
         kv_type: cli.kv_type.into(),
         vram_budget_mib: cli.vram_budget_mib,
         kv_page_dir: cli.kv_page_dir,
@@ -2280,8 +2240,13 @@ mod tests {
         assert_eq!(cli.draft_model.as_deref(), Some("smollm2-135m-instruct"));
         assert_eq!(cli.draft_max, DEFAULT_DRAFT_MAX);
 
+        for (flag, mode) in [("off", SpeculativeMode::Off), ("mtp", SpeculativeMode::Mtp)] {
+            let cli = Cli::try_parse_from(["loki", "--speculative", flag, "run", "m"]).unwrap();
+            assert_eq!(SpeculativeMode::from(cli.speculative), mode);
+        }
+
         let cli = Cli::try_parse_from(["loki", "run", "m"]).unwrap();
-        assert_eq!(cli.speculative, CliSpeculative::Off);
+        assert_eq!(cli.speculative, CliSpeculative::Default);
         assert_eq!(cli.draft_max, DEFAULT_DRAFT_MAX);
         assert!(cli.draft_model.is_none());
 
@@ -2298,6 +2263,15 @@ mod tests {
         // Draft max must be in 1..=SPEC_MAX_DRAFTS.
         assert!(resolve_spec(CliSpeculative::Off, None, 0, dir).is_err());
         assert!(resolve_spec(CliSpeculative::Off, None, SPEC_MAX_DRAFTS + 1, dir).is_err());
+        // The modes without a draft model ignore one (no resolution attempted).
+        for (flag, mode) in [
+            (CliSpeculative::Default, SpeculativeMode::Default),
+            (CliSpeculative::Mtp, SpeculativeMode::Mtp),
+        ] {
+            let spec = resolve_spec(flag, Some("missing.gguf"), 5, dir).unwrap();
+            assert_eq!(spec.mode, mode);
+            assert!(spec.draft_model.is_none());
+        }
         // Off ignores a draft model path (no resolution attempted).
         let spec = resolve_spec(CliSpeculative::Off, Some("missing.gguf"), 5, dir).unwrap();
         assert_eq!(spec.mode, SpeculativeMode::Off);
@@ -2588,54 +2562,10 @@ mod tests {
     }
 
     #[test]
-    fn explicit_gpu_layers_guard_rejects_cpu_only_architectures() {
-        for arch in ["minimaxm31_sakura"] {
-            for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
-                let err = explicit_gpu_layers_guard(Some(arch), true, layers)
-                    .expect_err("explicit GPU layer request must be rejected");
-                assert!(err.to_string().contains(arch), "{err}");
-            }
-            assert!(explicit_gpu_layers_guard(Some(arch), true, GpuLayers::Fixed(0)).is_ok());
-            assert!(explicit_gpu_layers_guard(Some(arch), false, GpuLayers::All).is_ok());
-            assert_eq!(cpu_only_arch_name(Some(arch)), Some(arch));
-        }
-        for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
-            assert!(explicit_gpu_layers_guard(Some("mimo2"), true, layers).is_ok());
-        }
-        // qwen4exp, mimo2, muse-glimmer, deepseek_v41 and glm5-next have
-        // GPU/hybrid runners, so explicit GPU layers pass the CLI guard and are
-        // validated by the engine.
-        for arch in [
-            "qwen4exp",
-            "mimo2",
-            "muse-glimmer",
-            "deepseek_v41",
-            "glm5-next",
-        ] {
-            for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
-                assert!(explicit_gpu_layers_guard(Some(arch), true, layers).is_ok());
-            }
-        }
-        assert!(explicit_gpu_layers_guard(Some("llama"), true, GpuLayers::All).is_ok());
-        assert!(explicit_gpu_layers_guard(None, true, GpuLayers::Auto).is_ok());
-        for arch in ["minimaxm31_sakura"] {
-            assert_eq!(cpu_only_arch_name(Some(arch)), Some(arch));
-        }
-        assert_eq!(cpu_only_arch_name(Some("deepseek_v41")), None);
-        assert_eq!(cpu_only_arch_name(Some("qwen4exp")), None);
-        assert_eq!(cpu_only_arch_name(Some("mimo2")), None);
-        assert_eq!(cpu_only_arch_name(Some("muse-glimmer")), None);
-        assert_eq!(cpu_only_arch_name(Some("glm5-next")), None);
-        assert_eq!(cpu_only_arch_name(Some("llama")), None);
-        assert_eq!(cpu_only_arch_name(None), None);
-    }
-
-    #[test]
     fn cpu_validation_runtime_clears_gpu_only_flags() {
         let mut rt = test_runtime_flags();
         rt.device = Device::Gpu;
         rt.gpu_layers = GpuLayers::All;
-        rt.gpu_layers_explicit = true;
         rt.vram_budget_mib = Some(8000);
         rt.moe_expert_cache_mib = Some(4096);
         rt.moe_expert_format = MoeExpertFormat::Raw;
@@ -2646,7 +2576,6 @@ mod tests {
         let cpu = cpu_validation_runtime(rt);
         assert_eq!(cpu.device, Device::Cpu);
         assert_eq!(cpu.gpu_layers, GpuLayers::Fixed(0));
-        assert!(!cpu.gpu_layers_explicit);
         assert_eq!(cpu.vram_budget_mib, None);
         assert_eq!(cpu.moe_expert_cache_mib, None);
         assert_eq!(cpu.host_expert_cache_mib, None);
@@ -2664,7 +2593,6 @@ mod tests {
             device: Device::Cpu,
             gpu_weights: GpuWeightFormat::F16,
             gpu_layers: GpuLayers::Fixed(0),
-            gpu_layers_explicit: false,
             kv_type: KvCacheType::F16,
             vram_budget_mib: None,
             kv_page_dir: None,

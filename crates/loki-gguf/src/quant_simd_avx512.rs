@@ -206,14 +206,6 @@ unsafe fn iq1_grid_dot16(
     _mm512_fmadd_ps(val, _mm512_loadu_ps(xp.add(xoff)), acc)
 }
 
-/// Per-lane IQ1_M delta vector: lanes 0..8 use `d0`, lanes 8..16 use `d1`.
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
-unsafe fn iq1m_delta16(d0: f32, d1: f32) -> __m512 {
-    let hi_bits: u16 = (if d0 < 0.0 { 0x00FF } else { 0 }) | (if d1 < 0.0 { 0xFF00 } else { 0 });
-    _mm512_mask_blend_ps(hi_bits, _mm512_set1_ps(0.125), _mm512_set1_ps(-0.125))
-}
-
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
 unsafe fn dot_q8_0(row: &[u8], x: &[f32]) -> f32 {
     let mut a0 = _mm512_setzero_ps();
@@ -1378,82 +1370,166 @@ unsafe fn dot_i32(row: &[u8], x: &[f32]) -> f32 {
     sum4_512(a0, a1, a2, a3)
 }
 
+/// IQ1_M weights before scaling, as signed bytes in units of 1/8: grid entry
+/// `idx & 2047`, shifted by -1/8 when bit 11 of the index is set, else by +1/8.
+static IQ1M_VALUES: [u64; 4096] = {
+    let mut values = [0u64; 4096];
+    let mut i = 0;
+    while i < 4096 {
+        let grid = IQ1S_GRID[i & 2047].to_le_bytes();
+        let delta = if i & 2048 != 0 { -1 } else { 1 };
+        let mut bytes = [0u8; 8];
+        let mut k = 0;
+        while k < 8 {
+            bytes[k] = (8 * (grid[k] as i8) + delta) as u8;
+            k += 1;
+        }
+        values[i] = u64::from_le_bytes(bytes);
+        i += 1;
+    }
+    values
+};
+
+/// Bit 7 of every byte set to the parity of its low seven bits (which `bits`
+/// must be limited to): the implied eighth sign of the IQ2/IQ3 formats.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn with_parity_sign(bits: __m256i) -> __m256i {
+    let p = _mm256_xor_si256(bits, _mm256_srli_epi32::<4>(bits));
+    let p = _mm256_xor_si256(p, _mm256_srli_epi32::<2>(p));
+    let p = _mm256_xor_si256(p, _mm256_srli_epi32::<1>(p));
+    let parity = _mm256_slli_epi32::<7>(_mm256_and_si256(p, _mm256_set1_epi8(1)));
+    _mm256_or_si256(bits, parity)
+}
+
+/// The four 7-bit sign masks in the low 28 bits of every word, as one byte of
+/// eight signs per 8-value group.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn packed_signs(aux: __m256i) -> __m256i {
+    let field = |shifted: __m256i, mask: i32| _mm256_and_si256(shifted, _mm256_set1_epi32(mask));
+    with_parity_sign(_mm256_or_si256(
+        _mm256_or_si256(field(aux, 0x7f), field(_mm256_slli_epi32::<1>(aux), 0x7f00)),
+        _mm256_or_si256(
+            field(_mm256_slli_epi32::<2>(aux), 0x7f_0000),
+            field(_mm256_slli_epi32::<3>(aux), 0x7f00_0000),
+        ),
+    ))
+}
+
+/// Dot product of 16 signed byte weights with `x[..16]`, before scaling.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn dot16_i8(weights: __m128i, x: *const f32) -> __m512 {
+    _mm512_mul_ps(
+        _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(weights)),
+        _mm512_loadu_ps(x),
+    )
+}
+
+/// Two 8-byte grid entries, negated where `signs` is set.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn signed_grid16(grid: &[u64], lo: usize, hi: usize, signs: u16) -> __m128i {
+    let entries = _mm_set_epi64x(grid[hi] as i64, grid[lo] as i64);
+    _mm_mask_sub_epi8(entries, signs, _mm_setzero_si128(), entries)
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
 unsafe fn dot_iq2_xxs(row: &[u8], x: &[f32]) -> f32 {
-    let mut a0 = _mm512_setzero_ps();
-    let mut a1 = _mm512_setzero_ps();
-    let mut a2 = _mm512_setzero_ps();
-    let mut a3 = _mm512_setzero_ps();
+    let mut acc = [_mm512_setzero_ps(); 4];
+    // Words alternate between four grid indices and their signs and scale.
+    let split = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
     for (blk, xb) in row.chunks_exact(66).zip(x.chunks_exact(256)) {
-        let d = f16_le(blk, 0);
-        let qs = blk.as_ptr().add(2);
         let xp = xb.as_ptr();
+        let words = _mm512_loadu_si512(blk.as_ptr().add(2) as *const __m512i);
+        let words = _mm512_permutexvar_epi32(split, words);
+        let aux = _mm512_extracti64x4_epi64::<1>(words);
+        let mut idx = [0u8; 32];
+        _mm256_storeu_si256(
+            idx.as_mut_ptr() as *mut __m256i,
+            _mm512_castsi512_si256(words),
+        );
+        let mut signs = [0u16; 16];
+        _mm256_storeu_si256(signs.as_mut_ptr() as *mut __m256i, packed_signs(aux));
+        // d * (0.5 + scale) * 0.25
+        let mut scales = [0f32; 8];
+        let scale = _mm256_cvtepi32_ps(_mm256_srli_epi32::<28>(aux));
+        let d = _mm256_set1_ps(f16_le(blk, 0) * 0.25);
+        _mm256_storeu_ps(
+            scales.as_mut_ptr(),
+            _mm256_mul_ps(_mm256_add_ps(scale, _mm256_set1_ps(0.5)), d),
+        );
         for ib in 0..8usize {
-            let w0 = load_u32(qs.add(ib * 8));
-            let w1 = load_u32(qs.add(ib * 8 + 4));
-            let scale = _mm512_set1_ps(d * (0.5 + (w1 >> 28) as f32) * 0.25);
-            let g0 = IQ2XXS_GRID[(w0 & 0xFF) as usize];
-            let g1 = IQ2XXS_GRID[((w0 >> 8) & 0xFF) as usize];
-            let g2 = IQ2XXS_GRID[((w0 >> 16) & 0xFF) as usize];
-            let g3 = IQ2XXS_GRID[((w0 >> 24) & 0xFF) as usize];
-            let s0 = KSIGNS_IQ2XS[((w1 >> 0) & 127) as usize] as u16;
-            let s1 = KSIGNS_IQ2XS[((w1 >> 7) & 127) as usize] as u16;
-            let s2 = KSIGNS_IQ2XS[((w1 >> 14) & 127) as usize] as u16;
-            let s3 = KSIGNS_IQ2XS[((w1 >> 21) & 127) as usize] as u16;
-            let grids01 = _mm_set_epi64x(g1 as i64, g0 as i64);
-            let grids23 = _mm_set_epi64x(g3 as i64, g2 as i64);
-            let m01 = s0 | (s1 << 8);
-            let m23 = s2 | (s3 << 8);
-            let base = ib * 32;
-            if ib & 1 == 0 {
-                a0 = iq_grid_dot16(grids01, m01, scale, xp, base, a0);
-                a1 = iq_grid_dot16(grids23, m23, scale, xp, base + 16, a1);
-            } else {
-                a2 = iq_grid_dot16(grids01, m01, scale, xp, base, a2);
-                a3 = iq_grid_dot16(grids23, m23, scale, xp, base + 16, a3);
-            }
+            let half = |h: usize| {
+                let at = 4 * ib + 2 * h;
+                signed_grid16(
+                    &IQ2XXS_GRID,
+                    idx[at] as usize,
+                    idx[at + 1] as usize,
+                    signs[2 * ib + h],
+                )
+            };
+            let sum = _mm512_fmadd_ps(
+                _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(half(1))),
+                _mm512_loadu_ps(xp.add(32 * ib + 16)),
+                dot16_i8(half(0), xp.add(32 * ib)),
+            );
+            acc[ib & 3] = _mm512_fmadd_ps(sum, _mm512_set1_ps(scales[ib]), acc[ib & 3]);
         }
     }
-    sum4_512(a0, a1, a2, a3)
+    sum4_512(acc[0], acc[1], acc[2], acc[3])
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
 unsafe fn dot_iq2_xs(row: &[u8], x: &[f32]) -> f32 {
-    let mut a0 = _mm512_setzero_ps();
-    let mut a1 = _mm512_setzero_ps();
-    let mut a2 = _mm512_setzero_ps();
-    let mut a3 = _mm512_setzero_ps();
+    let mut acc = [_mm512_setzero_ps(); 4];
     for (blk, xb) in row.chunks_exact(74).zip(x.chunks_exact(256)) {
-        let d = f16_le(blk, 0);
-        let qs = blk.as_ptr().add(2);
-        let scales = &blk[66..74];
         let xp = xb.as_ptr();
-        for ib in 0..8usize {
-            let sc = scales[ib];
-            let db0 = _mm512_set1_ps(d * (0.5 + (sc & 0xF) as f32) * 0.25);
-            let db1 = _mm512_set1_ps(d * (0.5 + (sc >> 4) as f32) * 0.25);
-            let mut g = [0u64; 4];
-            let mut sn = [0u16; 4];
-            for l in 0..4usize {
-                let w = load_u16(qs.add((4 * ib + l) * 2));
-                g[l] = IQ2XS_GRID[(w & 511) as usize];
-                sn[l] = KSIGNS_IQ2XS[(w >> 9) as usize] as u16;
-            }
-            let grids01 = _mm_set_epi64x(g[1] as i64, g[0] as i64);
-            let grids23 = _mm_set_epi64x(g[3] as i64, g[2] as i64);
-            let m01 = sn[0] | (sn[1] << 8);
-            let m23 = sn[2] | (sn[3] << 8);
-            let base = ib * 32;
-            if ib & 1 == 0 {
-                a0 = iq_grid_dot16(grids01, m01, db0, xp, base, a0);
-                a1 = iq_grid_dot16(grids23, m23, db1, xp, base + 16, a1);
-            } else {
-                a2 = iq_grid_dot16(grids01, m01, db0, xp, base, a2);
-                a3 = iq_grid_dot16(grids23, m23, db1, xp, base + 16, a3);
-            }
+        // Nine bits of grid index and seven signs per 8-value group.
+        let words = _mm512_loadu_si512(blk.as_ptr().add(2) as *const __m512i);
+        let mut idx = [0u16; 32];
+        _mm512_storeu_si512(
+            idx.as_mut_ptr() as *mut __m512i,
+            _mm512_and_si512(words, _mm512_set1_epi16(511)),
+        );
+        let mut signs = [0u16; 16];
+        _mm256_storeu_si256(
+            signs.as_mut_ptr() as *mut __m256i,
+            with_parity_sign(_mm512_cvtepi16_epi8(_mm512_srli_epi16::<9>(words))),
+        );
+        // d * (0.5 + scale) * 0.25, one 4-bit scale per 16 values
+        let packed = _mm_loadl_epi64(blk.as_ptr().add(66) as *const __m128i);
+        let low = _mm_set1_epi8(0x0f);
+        let nibbles = _mm_unpacklo_epi8(
+            _mm_and_si128(packed, low),
+            _mm_and_si128(_mm_srli_epi16::<4>(packed), low),
+        );
+        let d = f16_le(blk, 0) * 0.25;
+        let mut scales = [0f32; 16];
+        _mm512_storeu_ps(
+            scales.as_mut_ptr(),
+            _mm512_fmadd_ps(
+                _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(nibbles)),
+                _mm512_set1_ps(d),
+                _mm512_set1_ps(0.5 * d),
+            ),
+        );
+        for h in 0..16usize {
+            let weights = signed_grid16(
+                &IQ2XS_GRID,
+                idx[2 * h] as usize,
+                idx[2 * h + 1] as usize,
+                signs[h],
+            );
+            acc[h & 3] = _mm512_fmadd_ps(
+                dot16_i8(weights, xp.add(16 * h)),
+                _mm512_set1_ps(scales[h]),
+                acc[h & 3],
+            );
         }
     }
-    sum4_512(a0, a1, a2, a3)
+    sum4_512(acc[0], acc[1], acc[2], acc[3])
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
@@ -1497,8 +1573,107 @@ unsafe fn dot_iq2_s(row: &[u8], x: &[f32]) -> f32 {
     sum4_512(a0, a1, a2, a3)
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+/// Byte `p` of every IQ3_XXS grid entry, for `vpermi2b` lookups.
+static IQ3XXS_PLANES: [[u8; 256]; 4] = {
+    let mut planes = [[0u8; 256]; 4];
+    let mut i = 0;
+    while i < 256 {
+        let bytes = IQ3XXS_GRID[i].to_le_bytes();
+        let mut p = 0;
+        while p < 4 {
+            planes[p][i] = bytes[p];
+            p += 1;
+        }
+        i += 1;
+    }
+    planes
+};
+
 unsafe fn dot_iq3_xxs(row: &[u8], x: &[f32]) -> f32 {
+    if std::arch::is_x86_feature_detected!("avx512vbmi") {
+        dot_iq3_xxs_vbmi(row, x)
+    } else {
+        dot_iq3_xxs_grid(row, x)
+    }
+}
+
+/// IQ3_XXS with the 64 grid lookups of a super-block done as byte permutes.
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx2,fma")]
+unsafe fn dot_iq3_xxs_vbmi(row: &[u8], x: &[f32]) -> f32 {
+    let table = |p: usize, part: usize| {
+        _mm512_loadu_si512(IQ3XXS_PLANES[p].as_ptr().add(64 * part) as *const __m512i)
+    };
+    let planes: [[__m512i; 4]; 4] = [
+        [table(0, 0), table(0, 1), table(0, 2), table(0, 3)],
+        [table(1, 0), table(1, 1), table(1, 2), table(1, 3)],
+        [table(2, 0), table(2, 1), table(2, 2), table(2, 3)],
+        [table(3, 0), table(3, 1), table(3, 2), table(3, 3)],
+    ];
+    let zero = _mm512_setzero_si512();
+    let half = _mm256_set1_ps(0.5);
+    // Sign halves in the order the unpacks below produce the values.
+    let sign_order = _mm256_setr_epi16(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    let mut acc = [_mm512_setzero_ps(); 4];
+    for (blk, xb) in row.chunks_exact(98).zip(x.chunks_exact(256)) {
+        let xp = xb.as_ptr();
+        let idx = _mm512_loadu_si512(blk.as_ptr().add(2) as *const __m512i);
+        let aux = _mm256_loadu_si256(blk.as_ptr().add(66) as *const __m256i);
+
+        let signs = _mm256_permutexvar_epi16(sign_order, packed_signs(aux));
+        let mut masks = [0u64; 4];
+        _mm256_storeu_si256(masks.as_mut_ptr() as *mut __m256i, signs);
+
+        // d * (0.5 + scale) * 0.5
+        let mut scales = [0f32; 8];
+        let scale = _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32::<28>(aux)), half);
+        let d = _mm256_set1_ps(f16_le(blk, 0) * 0.5);
+        _mm256_storeu_ps(scales.as_mut_ptr(), _mm256_mul_ps(scale, d));
+
+        let high = _mm512_movepi8_mask(idx);
+        let lookup = |t: &[__m512i; 4]| {
+            _mm512_mask_blend_epi8(
+                high,
+                _mm512_permutex2var_epi8(t[0], idx, t[1]),
+                _mm512_permutex2var_epi8(t[2], idx, t[3]),
+            )
+        };
+        let (b0, b1) = (lookup(&planes[0]), lookup(&planes[1]));
+        let (b2, b3) = (lookup(&planes[2]), lookup(&planes[3]));
+        let (lo01, hi01) = (_mm512_unpacklo_epi8(b0, b1), _mm512_unpackhi_epi8(b0, b1));
+        let (lo23, hi23) = (_mm512_unpacklo_epi8(b2, b3), _mm512_unpackhi_epi8(b2, b3));
+        // Lane `l` of `values[k]` holds values `64 l + 16 k ..` of the block.
+        let values = [
+            _mm512_unpacklo_epi16(lo01, lo23),
+            _mm512_unpackhi_epi16(lo01, lo23),
+            _mm512_unpacklo_epi16(hi01, hi23),
+            _mm512_unpackhi_epi16(hi01, hi23),
+        ];
+        let signed = |k: usize| _mm512_mask_sub_epi8(values[k], masks[k], zero, values[k]);
+        let values = [signed(0), signed(1), signed(2), signed(3)];
+        macro_rules! lane {
+            ($l:literal) => {{
+                let widen = |v: __m512i| {
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32::<$l>(v)))
+                };
+                let at = |k: usize| _mm512_loadu_ps(xp.add(64 * $l + 16 * k));
+                let first = _mm512_mul_ps(widen(values[0]), at(0));
+                let first = _mm512_fmadd_ps(widen(values[1]), at(1), first);
+                let second = _mm512_mul_ps(widen(values[2]), at(2));
+                let second = _mm512_fmadd_ps(widen(values[3]), at(3), second);
+                acc[$l] = _mm512_fmadd_ps(first, _mm512_set1_ps(scales[2 * $l]), acc[$l]);
+                acc[$l] = _mm512_fmadd_ps(second, _mm512_set1_ps(scales[2 * $l + 1]), acc[$l]);
+            }};
+        }
+        lane!(0);
+        lane!(1);
+        lane!(2);
+        lane!(3);
+    }
+    sum4_512(acc[0], acc[1], acc[2], acc[3])
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn dot_iq3_xxs_grid(row: &[u8], x: &[f32]) -> f32 {
     let mut a0 = _mm512_setzero_ps();
     let mut a1 = _mm512_setzero_ps();
     let mut a2 = _mm512_setzero_ps();
@@ -1613,57 +1788,68 @@ unsafe fn dot_iq1_s(row: &[u8], x: &[f32]) -> f32 {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
 unsafe fn dot_iq1_m(row: &[u8], x: &[f32]) -> f32 {
-    let mut a0 = _mm512_setzero_ps();
-    let mut a1 = _mm512_setzero_ps();
-    let mut a2 = _mm512_setzero_ps();
-    let mut a3 = _mm512_setzero_ps();
+    let mut acc = [_mm512_setzero_ps(); 4];
+    let low = _mm_set1_epi8(0x0f);
+    let scale_word = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    let scale_shift = _mm512_setr_epi32(0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9);
     for (blk, xb) in row.chunks_exact(56).zip(x.chunks_exact(256)) {
-        let qs = blk.as_ptr();
-        let qh = blk.as_ptr().add(32);
-        let scales = blk.as_ptr().add(48);
-        let sc0 = load_u16(scales);
-        let sc1 = load_u16(scales.add(2));
-        let sc2 = load_u16(scales.add(4));
-        let sc3 = load_u16(scales.add(6));
-        let scale_bits =
-            (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
-        let d = f16_to_f32(scale_bits);
         let xp = xb.as_ptr();
-        for ib in 0..8usize {
-            let scw = match ib / 2 {
-                0 => sc0,
-                1 => sc1,
-                2 => sc2,
-                _ => sc3,
-            };
-            let sh = 6 * (ib % 2);
-            let dl1 = _mm512_set1_ps(d * (2 * ((scw >> sh) & 7) + 1) as f32);
-            let dl2 = _mm512_set1_ps(d * (2 * ((scw >> (sh + 3)) & 7) + 1) as f32);
-            let qh0 = *qh.add(2 * ib);
-            let qh1 = *qh.add(2 * ib + 1);
-            let idx0 = *qs.add(4 * ib) as usize | ((qh0 & 7) as usize) << 8;
-            let idx1 = *qs.add(4 * ib + 1) as usize | (((qh0 >> 4) & 7) as usize) << 8;
-            let idx2 = *qs.add(4 * ib + 2) as usize | ((qh1 & 7) as usize) << 8;
-            let idx3 = *qs.add(4 * ib + 3) as usize | (((qh1 >> 4) & 7) as usize) << 8;
-            let delta0 = if qh0 & 0x08 != 0 { -0.125 } else { 0.125 };
-            let delta1 = if qh0 & 0x80 != 0 { -0.125 } else { 0.125 };
-            let delta2 = if qh1 & 0x08 != 0 { -0.125 } else { 0.125 };
-            let delta3 = if qh1 & 0x80 != 0 { -0.125 } else { 0.125 };
-            let grids01 = _mm_set_epi64x(IQ1S_GRID[idx1] as i64, IQ1S_GRID[idx0] as i64);
-            let grids23 = _mm_set_epi64x(IQ1S_GRID[idx3] as i64, IQ1S_GRID[idx2] as i64);
-            let delta01 = iq1m_delta16(delta0, delta1);
-            let delta23 = iq1m_delta16(delta2, delta3);
-            let base = ib * 32;
-            if ib & 1 == 0 {
-                a0 = iq1_grid_dot16(grids01, delta01, dl1, xp, base, a0);
-                a1 = iq1_grid_dot16(grids23, delta23, dl2, xp, base + 16, a1);
-            } else {
-                a2 = iq1_grid_dot16(grids01, delta01, dl1, xp, base, a2);
-                a3 = iq1_grid_dot16(grids23, delta23, dl2, xp, base + 16, a3);
-            }
+        // Index bits 0-7 are bytes; bits 8-10 and the shift bit are nibbles.
+        let bytes = _mm256_loadu_si256(blk.as_ptr() as *const __m256i);
+        let packed = _mm_loadu_si128(blk.as_ptr().add(32) as *const __m128i);
+        let (even, odd) = (
+            _mm_and_si128(packed, low),
+            _mm_and_si128(_mm_srli_epi16::<4>(packed), low),
+        );
+        let nibbles = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_unpacklo_epi8(even, odd)),
+            _mm_unpackhi_epi8(even, odd),
+        );
+        let mut idx = [0u16; 32];
+        _mm512_storeu_si512(
+            idx.as_mut_ptr() as *mut __m512i,
+            _mm512_or_si512(
+                _mm512_cvtepu8_epi16(bytes),
+                _mm512_slli_epi16::<8>(_mm512_cvtepu8_epi16(nibbles)),
+            ),
+        );
+        // Four 3-bit scales per word, and four bits each of the block's f16.
+        let sc = load_u64(blk.as_ptr().add(48));
+        let d = f16_to_f32(
+            ((sc >> 12) & 0x000f) as u16
+                | ((sc >> 24) & 0x00f0) as u16
+                | ((sc >> 36) & 0x0f00) as u16
+                | ((sc >> 48) & 0xf000) as u16,
+        );
+        let words = _mm_cvtepu16_epi32(_mm_cvtsi64_si128(sc as i64));
+        let fields = _mm512_srlv_epi32(
+            _mm512_permutexvar_epi32(scale_word, _mm512_castsi128_si512(words)),
+            scale_shift,
+        );
+        let fields = _mm512_and_si512(fields, _mm512_set1_epi32(7));
+        // d * (2 * scale + 1), in units of 1/8
+        let mut scales = [0f32; 16];
+        _mm512_storeu_ps(
+            scales.as_mut_ptr(),
+            _mm512_fmadd_ps(
+                _mm512_cvtepi32_ps(fields),
+                _mm512_set1_ps(d * 0.25),
+                _mm512_set1_ps(d * 0.125),
+            ),
+        );
+        for h in 0..16usize {
+            let weights = _mm_set_epi64x(
+                IQ1M_VALUES[(idx[2 * h + 1] & 4095) as usize] as i64,
+                IQ1M_VALUES[(idx[2 * h] & 4095) as usize] as i64,
+            );
+            acc[h & 3] = _mm512_fmadd_ps(
+                dot16_i8(weights, xp.add(16 * h)),
+                _mm512_set1_ps(scales[h]),
+                acc[h & 3],
+            );
         }
     }
-    sum4_512(a0, a1, a2, a3)
+    sum4_512(acc[0], acc[1], acc[2], acc[3])
 }
 
 // ---------------------------------------------------------------------------
@@ -1809,6 +1995,66 @@ unsafe fn dequant_q6_k(row: &[u8], out: &mut [f32]) {
                     dst.add(96 + l0),
                     _mm512_mul_ps(_mm512_cvtepi32_ps(q4), _mm512_set1_ps(d * s4)),
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dispatcher only reaches one of the two IQ3_XXS kernels on a given
+    /// CPU, so compare both with the scalar decoder here.
+    #[test]
+    fn iq3_xxs_kernels_match_scalar_on_random_blocks() {
+        if !std::arch::is_x86_feature_detected!("avx512bw")
+            || !std::arch::is_x86_feature_detected!("avx512dq")
+            || !std::arch::is_x86_feature_detected!("avx512vl")
+        {
+            eprintln!("skipping iq3_xxs_kernels_match_scalar_on_random_blocks: no AVX-512");
+            return;
+        }
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        const BLOCKS: usize = 5;
+        for _ in 0..50 {
+            // Every index, scale and sign pattern is valid; only the f16 scale
+            // has to be finite.
+            let mut row: Vec<u8> = (0..BLOCKS * 98).map(|_| (next() >> 32) as u8).collect();
+            for block in row.chunks_exact_mut(98) {
+                let scale = 0x1800u16 | (next() as u16 & 0x83ff);
+                block[..2].copy_from_slice(&scale.to_le_bytes());
+            }
+            let x: Vec<f32> = (0..BLOCKS * 256)
+                .map(|_| (next() >> 40) as f32 / (1 << 23) as f32 - 1.0)
+                .collect();
+            let mut weights = vec![0f32; x.len()];
+            crate::quant::dequantize_row(GgmlType::IQ3_XXS, &row, &mut weights).unwrap();
+            let want: f64 = weights
+                .iter()
+                .zip(&x)
+                .map(|(&w, &x)| f64::from(w) * f64::from(x))
+                .sum();
+            let size: f64 = weights
+                .iter()
+                .zip(&x)
+                .map(|(&w, &x)| f64::from(w * x).abs())
+                .sum();
+            let check = |name: &str, got: f32| {
+                assert!(
+                    (f64::from(got) - want).abs() <= 1e-6 * size,
+                    "{name}: {got} vs {want}"
+                );
+            };
+            check("grid", unsafe { dot_iq3_xxs_grid(&row, &x) });
+            if std::arch::is_x86_feature_detected!("avx512vbmi") {
+                check("vbmi", unsafe { dot_iq3_xxs_vbmi(&row, &x) });
             }
         }
     }

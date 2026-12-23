@@ -1016,3 +1016,97 @@ fn single_file_behavior_is_unchanged() {
         Err(GgufError::UnexpectedEof("header"))
     ));
 }
+
+/// Whether some process still maps `path`: Windows refuses to shorten such a
+/// file. Only a byte appended first is cut off, so the contents stay intact.
+#[cfg(windows)]
+fn is_file_mapped(path: &Path) -> bool {
+    let len = fs::metadata(path).unwrap().len();
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_len(len + 1).unwrap();
+    file.set_len(len).is_err()
+}
+
+/// `detached` must agree with `original` on everything but the bytes of the
+/// tensors that `keep` drops.
+fn assert_detached(original: &GgufFile, detached: &GgufFile, keep: impl Fn(&str) -> bool) {
+    assert_eq!(detached.metadata(), original.metadata());
+    assert_eq!(detached.tensors().len(), original.tensors().len());
+    for info in original.tensors() {
+        let name = info.name.as_str();
+        let range = original.tensor_backing_range(name);
+        assert!(range.is_some(), "{name}");
+        assert_eq!(detached.tensor_backing_range(name), range, "{name}");
+        let file = range.unwrap().0;
+        assert_eq!(detached.backing_path(file), original.backing_path(file));
+        if keep(name) {
+            assert_eq!(
+                detached.tensor_bytes(name).unwrap(),
+                original.tensor_bytes(name).unwrap(),
+                "{name}"
+            );
+        } else {
+            assert!(
+                matches!(detached.tensor_bytes(name), Err(GgufError::TensorReleased(n)) if n == name),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn detached_single_file_keeps_copies_and_releases_the_mapping() {
+    let dir = TempDir::new("detach-single");
+    let (_, single) = build_split_fixture(dir.path(), "model");
+    let original = GgufFile::open(&single).unwrap();
+    let keep = |name: &str| name == "m" || name == "q";
+    let detached = original.detached(|t| keep(&t.name)).unwrap();
+    assert_detached(&original, &detached, keep);
+    // The located range still addresses the tensor in the file.
+    let (_, offset, len) = detached.tensor_backing_range("q4").unwrap();
+    let file = fs::read(&single).unwrap();
+    assert_eq!(
+        &file[offset as usize..(offset + len) as usize],
+        original.tensor_bytes("q4").unwrap()
+    );
+    #[cfg(windows)]
+    {
+        assert!(is_file_mapped(&single));
+        drop(original);
+        assert!(!is_file_mapped(&single));
+    }
+    assert_eq!(detached.tensor_bytes("m").unwrap().len(), 24);
+}
+
+#[test]
+fn detached_shards_stay_mapped_unless_a_tensor_was_released() {
+    let dir = TempDir::new("detach-shards");
+    let (paths, _) = build_split_fixture(dir.path(), "model");
+    let original = GgufFile::open(&paths[0]).unwrap();
+    // `h` and `q` share the second shard; the other shards are kept whole.
+    let keep = |name: &str| name != "q";
+    let detached = original.detached(|t| keep(&t.name)).unwrap();
+    assert_detached(&original, &detached, keep);
+    // Detaching again only releases more.
+    let none = detached.detached(|_| false).unwrap();
+    assert_detached(&original, &none, |_| false);
+    #[cfg(windows)]
+    {
+        drop(original);
+        assert!(is_file_mapped(&paths[0]));
+        assert!(!is_file_mapped(&paths[1]));
+        assert!(is_file_mapped(&paths[2]));
+        drop(detached);
+        assert!(paths.iter().all(|path| !is_file_mapped(path)));
+    }
+}
+
+#[test]
+fn detached_shares_buffers_that_are_not_files() {
+    let dir = TempDir::new("detach-owned");
+    let (_, single) = build_split_fixture(dir.path(), "model");
+    let original = GgufFile::from_bytes(fs::read(&single).unwrap()).unwrap();
+    // Nothing can be read back from an owned buffer, so nothing is released.
+    let detached = original.detached(|_| false).unwrap();
+    assert_detached(&original, &detached, |_| true);
+}

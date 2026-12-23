@@ -1,4 +1,4 @@
-//! Fixture, synthetic, and env-gated real-checkpoint tests for the CPU
+//! Fixture, synthetic, and env-gated real-checkpoint tests for the
 //! MiniMax-M3.1-Flash (`minimaxm31_sakura`) backend.
 //!
 //! The fixture is a tiny F32 GGUF exported from the PyTorch
@@ -380,8 +380,8 @@ fn tiny_fixture_expert_cache_invariance_is_bit_exact() {
     let gguf = Arc::new(gguf);
     let uncached = Arc::new(MinimaxM3Model::new(Arc::clone(&gguf), cfg.clone(), 0).unwrap());
     let cached = Arc::new(MinimaxM3Model::new(Arc::clone(&gguf), cfg.clone(), 32).unwrap());
-    assert!(!uncached.expert_cache().is_enabled());
-    assert!(cached.expert_cache().is_enabled());
+    assert!(!uncached.expert_cache_enabled());
+    assert!(cached.expert_cache_enabled());
     let mut r_uncached = MinimaxM3Runner::new(uncached, 256).unwrap();
     let mut r_cached = MinimaxM3Runner::new(cached, 256).unwrap();
     let split = 6;
@@ -398,10 +398,14 @@ fn tiny_fixture_expert_cache_invariance_is_bit_exact() {
     assert_eq!(l1, l2, "cache must not change semantics");
     assert_close(&l2, &expected[ids.len() - 1], 1.0e-3);
     let stats = r_cached.expert_cache_stats();
-    assert!(stats.misses > 0, "expected cache misses: {stats:?}");
-    assert!(stats.hits > 0, "expected cache hits: {stats:?}");
+    // The background fill may load an expert before it is first routed to, so
+    // only the total number of lookups is fixed.
+    assert!(
+        stats.hits + stats.misses > 0,
+        "tier was not used: {stats:?}"
+    );
     assert!(stats.entries <= cfg.n_expert);
-    assert_eq!(stats.slot_bytes, 12_288);
+    assert!(stats.resident_bytes > 0, "{stats:?}");
 }
 
 fn engine_options(ctx: usize) -> EngineOptions {
@@ -442,9 +446,9 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
     assert_eq!(summary.dense_layers, 1);
     assert_eq!(summary.sparse_layers, 1);
     assert_eq!(summary.kv_state_bytes_per_token, 384);
-    assert_eq!(
-        summary.expert_cache_mib,
-        loki_engine::minimaxm3::DEFAULT_EXPERT_CACHE_MIB
+    assert!(
+        summary.expert_cache_mib > 0,
+        "the RAM tier is on by default"
     );
     assert!(info.chat_template);
     assert_eq!(engine.tokenizer().pre_type(), "minimax-m2");
@@ -486,6 +490,17 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
     assert!(rendered.starts_with("]~!b[]~b]system\n"));
     assert!(rendered.ends_with("]~b]user\nHi there[e~[\n]~b]ai\n"));
 
+    // The matrices of the tiny fixture are too small for the GPU kernels: `auto`
+    // falls back to the CPU, `gpu` reports why it cannot load.
+    let on_gpu = |device: Device| EngineOptions {
+        device,
+        gpu_layers: GpuLayers::All,
+        ..engine_options(128)
+    };
+    let auto = Engine::load(&path, on_gpu(Device::Auto)).expect("auto falls back to the CPU");
+    assert_eq!(auto.info().backend, "cpu (minimaxm3)");
+    assert!(Engine::load(&path, on_gpu(Device::Gpu)).is_err());
+
     // Deferred / unsupported options are rejected clearly.
     let bad = |options: EngineOptions| -> String {
         match Engine::load(&path, options) {
@@ -495,10 +510,10 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
     };
     let mut o = engine_options(128);
     o.device = Device::Gpu;
-    assert!(bad(o).contains("minimaxm3: GPU execution is not implemented"));
+    assert!(bad(o).contains("--device gpu conflicts with --gpu-layers 0"));
     let mut o = engine_options(128);
     o.gpu_layers = GpuLayers::Fixed(1);
-    assert!(bad(o).contains("hybrid/GPU layer offload"));
+    assert!(bad(o).contains("partial GPU layer offload"));
     let mut o = engine_options(128);
     o.gpu_layers = GpuLayers::Auto;
     assert!(bad(o).contains("GPU layer planning"));
@@ -573,6 +588,18 @@ const QUANT_SPEC: SyntheticSpec = SyntheticSpec {
     vocab: 32,
 };
 
+/// Row sizes that the GPU matrix kernels accept for every weight type.
+#[cfg(feature = "gpu")]
+const GPU_SPEC: SyntheticSpec = SyntheticSpec {
+    hidden: 512,
+    ff_exp: 512,
+    n_layer: 4,
+    leading_dense: 2,
+    n_expert: 8,
+    n_expert_used: 3,
+    ..QUANT_SPEC
+};
+
 fn pseudo_values(seed: u64, len: usize, scale: f32, offset: f32) -> Vec<f32> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678_9ABC_DEF0;
     let mut out = Vec::with_capacity(len);
@@ -609,8 +636,7 @@ fn add_pseudo_tensor(
     b.add_f32_tensor(name, dims, ty, &vals).unwrap();
 }
 
-fn build_synthetic_gguf(quantized: bool) -> GgufFile {
-    let s = &QUANT_SPEC;
+fn build_synthetic_gguf(s: &SyntheticSpec, quantized: bool) -> GgufFile {
     let mut b = GgufBuilder::new();
     let add_str = |b: &mut GgufBuilder, k: &str, v: &str| {
         b.add_metadata(k, Value::String(v.into()));
@@ -960,8 +986,8 @@ fn build_synthetic_gguf(quantized: bool) -> GgufFile {
 
 #[test]
 fn quantized_kquants_match_f32_reference_and_cache_is_exact() {
-    let f32_gguf = Arc::new(build_synthetic_gguf(false));
-    let q_gguf = Arc::new(build_synthetic_gguf(true));
+    let f32_gguf = Arc::new(build_synthetic_gguf(&QUANT_SPEC, false));
+    let q_gguf = Arc::new(build_synthetic_gguf(&QUANT_SPEC, true));
     let f32_cfg = MinimaxM3Config::from_gguf(&f32_gguf).unwrap();
     let q_cfg = MinimaxM3Config::from_gguf(&q_gguf).unwrap();
     f32_cfg.validate_tensors(&f32_gguf).unwrap();
@@ -1020,7 +1046,7 @@ fn quantized_kquants_match_f32_reference_and_cache_is_exact() {
     // Cached expert slices (mat_view_from_bytes over raw K-quants) must be
     // bit-identical to the uncached mmap path.
     let q_cached_model = Arc::new(MinimaxM3Model::new(Arc::clone(&q_gguf), q_cfg, 1).unwrap());
-    assert!(q_cached_model.expert_cache().is_enabled());
+    assert!(q_cached_model.expert_cache_enabled());
     let mut r_q_cached = MinimaxM3Runner::new(q_cached_model, 64).unwrap();
     r_q_cached.prefill_batch(&ids[..split], 0, false).unwrap();
     let l_q_cached = r_q_cached
@@ -1029,12 +1055,64 @@ fn quantized_kquants_match_f32_reference_and_cache_is_exact() {
         .unwrap();
     assert_eq!(l_q_cached, l_q, "expert cache must be bit-exact");
     let stats = r_q_cached.expert_cache_stats();
-    assert!(stats.misses > 0 && stats.hits > 0, "{stats:?}");
+    assert!(stats.hits + stats.misses > 0, "{stats:?}");
 }
 
 // ---------------------------------------------------------------------------
 // Env-gated real checkpoint tests
 // ---------------------------------------------------------------------------
+
+/// The GPU keeps the dense weights, the CPU the attention and routed experts:
+/// both backends must agree for every chunk size, up to rounding.
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_dense_weights_match_the_cpu_backend() {
+    if loki_engine::gpu::list_adapters().is_empty() {
+        eprintln!("skipping: no GPU adapter");
+        return;
+    }
+    // Two full chunks, a partial one, then single tokens.
+    let prompt: Vec<u32> = (0..75).map(|i| (i * 7 + 3) % 32).collect();
+    for quantized in [false, true] {
+        let gguf = Arc::new(build_synthetic_gguf(&GPU_SPEC, quantized));
+        let cfg = MinimaxM3Config::from_gguf(&gguf).unwrap();
+        let cpu = MinimaxM3Model::new(Arc::clone(&gguf), cfg.clone(), 0).unwrap();
+        let mut cpu = MinimaxM3Runner::new(Arc::new(cpu), 128).unwrap();
+        for cache_mib in [0, 64] {
+            let gpu =
+                MinimaxM3Model::with_gpu(Arc::clone(&gguf), cfg.clone(), cache_mib, None).unwrap();
+            assert!(gpu.gpu_weights().is_some_and(|(_, bytes)| bytes > 0));
+            let mut gpu = MinimaxM3Runner::new(Arc::new(gpu), 128).unwrap();
+            cpu.reset();
+            let expected = cpu
+                .prefill_batch(&prompt, 0, true)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            let actual = gpu
+                .prefill_batch(&prompt, 0, true)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            let mut worst = assert_close(&actual, &expected, 2e-4);
+            for pos in prompt.len()..prompt.len() + 8 {
+                let token = (pos as u32 * 5) % 32;
+                let expected = cpu.forward_token(token, pos).unwrap().to_vec();
+                let actual = gpu.forward_token(token, pos).unwrap();
+                worst = worst.max(assert_close(actual, &expected, 2e-4));
+            }
+            eprintln!("quantized {quantized}, cache {cache_mib} MiB: max logit diff {worst:.2e}");
+        }
+        // A budget below the dense weights is refused instead of paging.
+        let error = MinimaxM3Model::with_gpu(Arc::clone(&gguf), cfg.clone(), 0, Some(1))
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("more than the budget"),
+            "{error}"
+        );
+    }
+}
 
 fn real_model_path(test: &str) -> Option<PathBuf> {
     let value = std::env::var_os("LOKI_MINIMAX_M3_MODEL")?;

@@ -14,12 +14,17 @@ pub mod glm5_next;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "gpu")]
+mod gpu_awake;
+#[cfg(feature = "gpu")]
 pub mod gpu_headless;
 #[cfg(feature = "gpu")]
 pub mod gpu_lru;
 pub mod grammar;
 pub mod host_cache;
+mod host_experts;
+mod host_memory;
 mod kv_page;
+pub mod lookahead;
 mod math_ops;
 pub mod mimo2;
 pub mod minimaxm3;

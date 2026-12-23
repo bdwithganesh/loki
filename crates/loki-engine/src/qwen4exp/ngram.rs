@@ -6,6 +6,7 @@
 //! the largest order, restarting after an end-of-sequence marker.
 
 use loki_gguf::{quant::dequantize_row, GgufFile};
+use rayon::prelude::*;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -248,7 +249,7 @@ pub fn lookup_rows(
             bytes.len()
         )));
     }
-    for (head, &row) in row_ids.iter().enumerate() {
+    let gather = |(&row, dst): (&u64, &mut [f32])| {
         if row >= table_rows {
             return Err(NgramError::Lookup(format!(
                 "row {row} exceeds table rows {table_rows}"
@@ -259,10 +260,20 @@ pub fn lookup_rows(
             .and_then(|r| r.checked_mul(row_bytes))
             .ok_or_else(|| NgramError::Lookup("row offset overflow".into()))?;
         let src = &bytes[start..start + row_bytes];
-        let dst = &mut out[head * row_width..(head + 1) * row_width];
-        dequantize_row(ty, src, dst).map_err(|e| NgramError::Lookup(e.to_string()))?;
+        dequantize_row(ty, src, dst).map_err(|e| NgramError::Lookup(e.to_string()))
+    };
+    if row_ids.len() < 2 || row_width == 0 {
+        return row_ids
+            .iter()
+            .zip(out.chunks_exact_mut(row_width.max(1)))
+            .try_for_each(gather);
     }
-    Ok(())
+    // Rows are scattered over a table far larger than the page cache, so most
+    // of the time is spent waiting for page reads. Overlap them.
+    row_ids
+        .par_iter()
+        .zip(out.par_chunks_exact_mut(row_width))
+        .try_for_each(gather)
 }
 
 fn splitmix64(mut value: u64) -> u64 {

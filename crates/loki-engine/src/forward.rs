@@ -1271,6 +1271,11 @@ impl SendPtr {
     pub(crate) unsafe fn write(&self, idx: usize, value: f32) {
         *self.0.add(idx) = value;
     }
+
+    #[inline]
+    pub(crate) fn get(&self) -> *mut f32 {
+        self.0
+    }
 }
 
 /// Minimum weight bytes in a projection before row-parallel execution on the

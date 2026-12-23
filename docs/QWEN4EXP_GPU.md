@@ -13,6 +13,41 @@ readback drives that staging. The existing CPU runner (`--device cpu`,
 `crates/loki-engine/src/qwen4exp/runner.rs`) is unchanged and stays bit-identical
 to the previous release ([`QWEN4EXP_CPU.md`](QWEN4EXP_CPU.md)).
 
+**GPU-managed expert cache (default where possible).** When the adapter can bind
+host-visible memory and all routed experts fit into RAM, they are copied there at load
+time. Compute shaders (`qwen4_expert_cache.wgsl`) then look up the routes, fetch
+missing experts over PCIe and choose the victims, so a token needs one submission and
+no router readback. The descriptions of index readback, CPU staging and LRU slots below
+apply to the CPU-managed path, which is used otherwise. The Q8_0/K-quant decoders were
+also rewritten to unpack whole words (`qwen4_quant.wgsl`), and the default VRAM budget
+is 15,360 MiB: 6,355 expert slots / 12.04 GiB next to 2.38 GiB of dense weights.
+
+- **Start:** the cache is filled at load time with the experts whose router rows are
+  longest, which are chosen most often.
+- **Misses:** in passes of one or two tokens the expert kernels copy a missing expert
+  themselves, row group by row group, while the other experts compute. In larger passes
+  an expert that several tokens want is copied once before (`expert_fetch`).
+- **Replacement** is least recently used per layer. Frequency-based policies were
+  simulated on recorded routes and were not better.
+
+**Next-token prediction (default).** Block 40 of the checkpoint predicts the token after
+next. `Qwen4ExpGpuRunner::speculate` forwards the last token and the guess in one pass,
+chooses the best token after each on the GPU, and runs the draft block on both, so the
+CPU waits once per pass. `lookahead.rs` compares the sampler's choices with the guesses
+and drops wrong ones with `rewind`, which costs nothing for the tokens of the last pass.
+`--speculative off` disables it; `--draft-max` limits the tokens per pass that are copied
+from earlier text. Output does not depend on it.
+
+**Dense weights.** Q8_0 matrices are repacked at load into groups of four interleaved
+rows (`pack_q8_0`), and the kernels for them exist for one to eight tokens, so all tokens
+of a pass share one read of the weights. Router and indexer matrices stay BF16. The
+output head is stored as two planes of four bits (`split_halves`). For greedy requests
+`head_upper` estimates all logits from the upper plane, `head_limits` finds the best
+lower bound, and `head_refine` computes the rows exactly whose upper bound reaches it:
+usually none or a few besides the winner. Guesses use the estimates only, and only of
+the 65,536 lowest token ids unless recent text contains many higher ones. Requests that
+sample, or need logits for another reason, get exact logits of all rows.
+
 ## Coverage (what runs where)
 
 | Stage | GPU | CPU | Notes |
@@ -67,7 +102,7 @@ total are exact (`slots * expert_slot_bytes`).
 whole GPU footprint: dense weights + aux/perm tables + 32 MiB uniform arena +
 `slots x (state_bytes(capacity) + scratch/logits arena + active expert buffer +
 batched prefill expert buffer + readback buffers)` + exact expert-cache bytes.
-With no `--vram-budget-mib`, the same accounting uses a default **12,288 MiB**
+With no `--vram-budget-mib`, the same accounting uses a default **15,360 MiB**
 budget (`DEFAULT_QWEN4_VRAM_BUDGET_MIB`); the default 8,192 MiB expert-cache cap
 fits that budget on the reference model (8,190.7 MiB exact cache). If a
 configuration does not fit, loading fails with a clear `UnsupportedFeature`
@@ -114,7 +149,9 @@ min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
   must be at least `top_k` (8) slots.
 - `--vram-budget-mib B`: total VRAM budget for dense weights, aux/arena,
   per-slot state + scratch/logits + active-expert + batched prefill expert +
-  readback buffers, and the expert cache (default 12,288 MiB when omitted). The
+  readback buffers, and the expert cache (default 15,360 MiB when omitted; on a 16 GB
+  card 15,800 MiB already made the driver move memory to RAM and cost a third of the
+  speed). The
   loader fails fast when the budget is smaller than the fixed/per-slot footprint
   plus the minimum 8-slot cache, or when an explicit `--moe-expert-cache-mib`
   exceeds the leftover VRAM.
@@ -128,10 +165,10 @@ min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
   reported by `loki run`/`serve` (`/props`) through `ModelInfo.qwen4exp.gpu`.
 - Still rejected on both paths: `--kv-type int8` (the runner uses an f32 KV cache
   and reports `kv_type = "f32"`), paged KV (`--kv-page-dir*`), persistent prompt
-  cache (`--prompt-cache-dir`), speculative decoding / draft models / MTP
-  drafting, `--moe-expert-format` / `--moe-fast-path` flags, non-default
+  cache (`--prompt-cache-dir`), separate draft models, speculative decoding on the
+  CPU, `--moe-expert-format` / `--moe-fast-path` flags, non-default
   `--gpu-weights` (raw Q8_0/Q4_K/Q5_K/Q6_K/F32 weights are executed directly),
-  snapshots. Nextn block 40 is still validated and skipped; vision is deferred.
+  snapshots. The CPU runner skips nextn block 40; vision is deferred.
 - `loki-cli` no longer lists `qwen4exp` in the CPU-only explicit `--gpu-layers`
   guard; after merging the `mimo2` GPU work the guard rejects only
   `minimaxm31_sakura`, `glm5-next`, `muse-glimmer` and `deepseek_v41`, and accepts
@@ -303,6 +340,12 @@ behind `#[cfg(feature = "gpu")]`.
 
 ## Measured performance
 
+**Current (2026-12-23), default settings:** greedy 159–226 tok/s depending on the text,
+sampled 171–204 tok/s, 128–136 tok/s with `--speculative off`; commit `e4030b1` reached
+13.1–27.8 tok/s. Prompts, averages and conditions are in
+[`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md). The rest of this section records older
+versions.
+
 Machine: Windows 11, Ryzen 9 7950X, 96 GiB DDR5, **NVIDIA GeForce RTX 4080
 16 GB (Vulkan)**, release build (`cargo test --release -p loki-engine --test
 qwen4exp qwen4exp_gpu_real_smoke_and_speed`), one slot, context capacity 512,
@@ -352,14 +395,14 @@ runs; expect variation with GPU clocks and with other processes sharing the GPU.
 
 ## Remaining TODOs / limits
 
-- **Per-layer router-index readback**: routing selection and weights now run on
+- **Per-layer router-index readback** (CPU-managed path only): routing selection and weights now run on
   the GPU and only `top_k` u32 indices are read back, but the host still needs
   those indices before staging routed experts because the 19.08 GiB expert pool
   lives in host mmap (the GPU cannot gather directly from host RAM). That sync
   readback remains per layer per token/chunk; removing it requires a
   GPU-resident expert pool (larger VRAM or a two-phase/prefetch schedule) or an
   indirect GPU-side gather from cache slots.
-- **Expert staging copies / cache misses**: on cache hits each routed expert is
+- **Expert staging copies / cache misses** (CPU-managed path only): on cache hits each routed expert is
   still copied GPU-side from its LRU cache slot into the active (or batched)
   expert buffer before the rank-batched GEMVs, and misses upload host slices
   and mirror them into the cache slot. A multi-chunk cache binding or

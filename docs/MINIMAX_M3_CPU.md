@@ -1,13 +1,13 @@
-# MiniMax-M3.1-Flash (`minimaxm31_sakura`) CPU backend
+# MiniMax-M3.1-Flash (`minimaxm31_sakura`) CPU backend and GPU hybrid
 
-Loki implements a CPU-first, text-only backend for **MiniMax-M3.1-Flash** GGUF
+Loki implements a text-only backend for **MiniMax-M3.1-Flash** GGUF
 checkpoints with `general.architecture = "minimaxm31_sakura"`, including split
 GGUF shard sets (`<prefix>-NNNNN-of-MMMMM.gguf`). The implementation follows the
 PyTorch `MiniMaxM3VLForCausalLM` reference and is validated against it on a tiny
 synthetic fixture plus the real 5-shard Q3_K_M checkpoint.
 
-Scope: **CPU text inference only.** DSpark drafting, the vision `mmproj`
-projector, GPU/hybrid execution, paged KV, int8 KV, slot snapshots, persistent
+Scope: **text inference on the CPU, or with the dense weights on the GPU** (see
+"GPU hybrid"). DSpark drafting, the vision `mmproj` projector, paged KV, int8 KV, slot snapshots, persistent
 prompt-cache snapshots and speculative verification are deferred and rejected
 with explicit errors.
 
@@ -22,11 +22,24 @@ $part1 = "<model-dir>\Sakura-MiniMax-M3.1-Flash-Q3_K_M-00001-of-00005.gguf"
 .\target\release\loki.exe run $part1 --device cpu --ctx-size 2048 --moe-expert-cache-mib 32768 --prompt "..."
 ```
 
-The model directory itself is also accepted (first shard auto-discovery). CPU
-options: `--device cpu` (or default, which is inert for this architecture),
-`--gpu-layers 0` or omitted, `--kv-type f16` (default), `--moe-expert-cache-mib
-N` (default 32768, `0` disables the raw-expert cache), `--ctx-size` up to 32768.
-Explicit `--gpu-layers all|auto|N>0` is rejected at the CLI guard.
+The model directory itself is also accepted (first shard auto-discovery). Options:
+`--device auto` (default: GPU hybrid when the dense weights fit, otherwise the CPU),
+`--device cpu` or `--gpu-layers 0` (CPU backend), `--device gpu` (hybrid or an error),
+`--vram-budget-mib`, `--kv-type f16` (default), `--moe-expert-cache-mib N` (RAM for
+routed experts; automatic by default, `0` reads them from the mapped files) and
+`--ctx-size` up to 32768. A partial `--gpu-layers N` is rejected.
+
+## GPU hybrid
+
+`minimaxm3/gpu.rs` keeps the projections, norms, routers, shared experts, dense MLPs
+and the output head in VRAM (6.70 GiB). MSA block selection, attention, the K/V state
+and the routed experts stay on the CPU, so every layer takes two round trips: the
+attention inputs, then the expert inputs with the router scores. The residual stream
+stays on the GPU. State, limits and rewind are those of the CPU backend.
+
+CPU and GPU logits agree to about 1e-5 on the fixtures. On the real checkpoint a
+rounding difference can flip two experts with nearly equal scores, after which the
+logits move visibly; [`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md) has the analysis.
 
 ## Real checkpoint inventory (verified header-only and by load probe)
 
@@ -166,28 +179,22 @@ replay needed; forward passes overwrite positions before reading them);
 restores the starting position on any error so partial state is never
 observed.
 
-## Shared raw-expert LRU cache
+## Routed-expert RAM tier
 
-Routed-expert bytes are the dominant per-token read (6.12 GB/token across 57
-layers x 4 experts). `--moe-expert-cache-mib` (Engine
-`moe_expert_cache_mib`) controls a shared CPU LRU cache across all sequence
-slots: default **32 GiB**, `0` disables the cache and the runner borrows the
-mmapped GGUF slices directly. Each cached entry stores exact copies of the
-`(layer, expert)` gate/up/down slices keyed `(layer: u8, expert: u8)`; real
-slot size is 26,836,992 bytes so 32 GiB holds ~1,280 experts. Capacity is
-`floor(budget_bytes / max_slice_bytes)`; a positive budget smaller than one
-expert is rejected with a clear error, and budgets above 256 GiB are rejected.
-Copying happens outside the lock with a double-check insert, using fallible
-`try_reserve_exact` allocations so memory pressure returns
-`EngineError::Inference` instead of aborting; eviction picks the
-least-recently-used entry (tie broken deterministically by key). Because cached bytes are exact copies of the mmap
-slices and the batch kernels are identical, cache-enabled and cache-disabled
-runs are **bit-identical** (covered by tiny F32 and synthetic K-quant tests).
-Stats (`hits`, `misses`, `evictions`, `entries`, `loaded_bytes`, `slot_bytes`,
-`capacity_slots`) are exposed via `ExpertCacheStats` /
-`MinimaxM3Runner::expert_cache_stats()`. The first miss per expert copies
-26.8 MB from the mmap; cache hits avoid repeated page faults but still consume
-host RAM pinned outside the OS file cache.
+Routed experts are the largest read per token (6.12 GB over 57 layers x 4 experts).
+They are kept in a RAM tier shared by all sequence slots (`host_experts.rs`, described
+in [`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md)). `--moe-expert-cache-mib`
+(Engine `moe_expert_cache_mib`) sets its budget. By default it is the available RAM
+minus one sixth of the installed RAM (at least 8 GiB) and minus the dense weights that
+stay in RAM. `0` disables the tier and evaluates the experts from the mapped files; a
+positive budget that is too small for the model is an error.
+
+Missing experts are read with parallel unbuffered reads while resident ones are
+evaluated. The next layer's router is applied to the current hidden state to predict
+that layer's experts and start loading them early. An expert result never depends on residency, so on the CPU backend runs
+with and without the tier are **bit-identical** (covered by tiny F32 and synthetic
+K-quant tests). `ExpertCacheStats` / `MinimaxM3Runner::expert_cache_stats()` expose the
+counters.
 
 ## Tokenizer, chat template and tool parsing
 
@@ -256,10 +263,10 @@ host RAM pinned outside the OS file cache.
   to its supported GGUF architectures and reports `container: "gguf-sharded"`
   with 5 shard entries for the real model (the `mmproj` clip GGUF and DSpark
   safetensors remain `loadable: false` with hints).
-- Rejected options (clear `minimaxm3:` errors): GPU device, GPU layer offload
-  or auto planner, speculative/DSpark drafting, persistent prompt-cache
+- Rejected options (clear `minimaxm3:` errors): partial GPU layer offload,
+  speculative/DSpark drafting, persistent prompt-cache
   snapshots (`--prompt-cache-dir`), paged KV options, int8 KV, GPU MoE
-  format/fast-path overrides, `--vram-budget-mib`, non-f16 GPU weights, and
+  format/fast-path overrides, non-f16 GPU weights, and
   oversized expert-cache budgets. In-memory prompt cache/rewind works; slot
   snapshot save/restore reports `minimaxm3 slot snapshots are not implemented
   on the CPU backend`.
@@ -272,14 +279,17 @@ indexer 0.944 GB + router 0.179 GB + dense MLP 0.352 GB + output head 1.008 GB
 (embedding reads one row). Mandatory resident weights besides routed experts
 are ~7.73 GB. The full checkpoint is 203.5 GB, larger than the 96 GB test host,
 so cold routed-expert misses are disk-bound; prefill with 32-token chunks
-touches a large fraction of the 128 experts per layer. The CPU runner is
-correctness-first: layer loop is serial, batched projections use the shared
-row-parallel `matmul_batch_exact_view` kernels (Q3_K/Q4_K/Q5_K/Q6_K SIMD dot
-paths), expert groups are processed per expert ascending, and indexer block
-scoring/attention are currently scalar per layer (no reentrant parallelism
-inside matmul workers).
+touches a large fraction of the 128 experts per layer. Projections,
+expert rows, indexer scoring and attention all use the SIMD kernels and the shared
+decode pool.
 
-### Measured real-checkpoint CPU runs
+**Current (2026-12-23), default settings, greedy, 48 tokens after a 204-token chat
+prompt:** GPU hybrid 8.3 tok/s prompt and 5.0 tok/s decode, `--device cpu` 6.0–6.1
+tok/s prompt and 3.6 tok/s decode, identical text. See
+[`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md) for the comparison with
+older versions and for the bandwidth bound of about 8 tok/s.
+
+### Earlier CPU runs (before the RAM tier and the SIMD attention)
 
 Model: `Sakura-MiniMax-M3.1-Flash-Q3_K_M-00001..00005-of-00005.gguf` on the
 development Windows 11 host (Ryzen 9 7950X, 96 GiB DDR5, NVMe, shared
@@ -299,8 +309,7 @@ layers (5 tokens x 4 experts), so cold reads dominate; once the OS page cache
 holds those pages decode reaches ~1.2 tok/s. Enabling the default 32 GiB raw
 expert cache copies missed slices into host RAM (`26.8 MiB` each); it is
 correctness-verified bit-exact on synthetic and fixture models, not benchmarked
-on the 203.5 GB model here. Indexer/attention scalar loops are the next
-optimization target after the shared SIMD dot kernels.
+on the 203.5 GB model here.
 
 **Greedy parity against the pinned patched reference runtime (same GGUF, CPU
 `-ngl 0 -c 2048 -fa on --temp 0`):**
@@ -324,14 +333,14 @@ optimization target after the shared SIMD dot kernels.
 
 ## Validation
 
-- `cargo test -p loki-engine --lib minimaxm3` (19 tests): config/state bytes
+- `cargo test -p loki-engine --lib minimaxm3` (17 tests): config/state bytes
   for synthetic and real geometry, capacity guards, f16 saturation,
   RMSNorm/partial RoPE/SwiGLU-OAI clamp edges, router bias/tie/unbiased weights/
   scale/clamp, indexer dense/sparse/local/tie-break selection, dense-equivalent
-  GQA attention and head mapping, cache hits/misses/evictions/exact bytes,
+  GQA attention and head mapping,
   derived-dimension overflow rejection (GGUF metadata and manual config),
   fallible expert-slice allocation.
-- `cargo test -p loki-engine --test minimaxm3` (10 tests): tiny fixture config
+- `cargo test -p loki-engine --test minimaxm3` (11 tests): tiny fixture config
   and inventory, negative tensor validation (missing/extra/wrong shape/wrong
   type), golden logits for all 12 positions against PyTorch
   `MiniMaxM3VLForCausalLM` (max abs diff **7.019e-4**; reference uses f32 K/V
@@ -342,7 +351,7 @@ optimization target after the shared SIMD dot kernels.
   pre-call position and retry logits bit-identical to a fresh runner),
   expert-cache bit-exact invariance, synthetic quantized fixture exercising
   Q3_K/Q4_K/Q5_K/Q6_K (F32 vs quantized max abs diff 2.64e-2 on reference max
-  10.02) with cache invariance, and engine load/generation/chat/options/snapshot
+  10.02) with cache invariance, GPU hybrid against CPU logits, and engine load/generation/chat/options/snapshot
   checks.
 - `cargo test -p loki-engine --lib chat::tests`: MiniMax template goldens
   (A: simple, B: full tools/tool-call with JSON-string arguments + null keys,
@@ -393,8 +402,6 @@ Deviations from the original design notes:
   MiniMax template text is no longer rewritten.
 - Per-slot context is capped at 32,768 tokens in addition to the 64 GiB state
   cap, so the 1M-token training context is rejected with a clear error.
-- The indexer/attention inner loops are scalar in this milestone; vectorization
-  and prefetch/NVMe tuning remain follow-up work.
 
 ## Deferred features
 
@@ -408,5 +415,5 @@ Deviations from the original design notes:
   1280, heads 16, FF 5120, patch 14, spatial merge 2, projection dim 6144, 524
   tensors F16/F32, image/video token ids 200025/200026): text-only ignores it;
   inspect marks the projector GGUF not-loadable.
-- **GPU/hybrid, paged KV, int8 KV, snapshots, speculative verification** and
+- **Attention and routed experts on the GPU, paged KV, int8 KV, snapshots, speculative verification** and
   quantized indexer caching are deferred (see rejected options above).
