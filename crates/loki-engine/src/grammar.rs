@@ -1543,6 +1543,15 @@ impl<'a> JsonTokenMasker<'a> {
         true
     }
 
+    /// Rule out the end of the generation.
+    pub fn mask_stops(&self, logits: &mut [f32]) {
+        for (logit, &stop) in logits.iter_mut().zip(&self.stop) {
+            if stop {
+                *logit = f32::NEG_INFINITY;
+            }
+        }
+    }
+
     /// Apply the grammar mask to `logits` in place, setting disallowed token
     /// logits to `-inf`. `first_non_special` must match the tokenizer's
     /// streaming decoder state for the next emitted token.

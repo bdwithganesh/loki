@@ -6091,7 +6091,7 @@ impl Engine {
             tokenizer.add_eos_token_id(qcfg.endoftext_token_id);
             if qcfg.nextn_predict_layers > 0 {
                 warnings.push(format!(
-                    "qwen4exp: validated {} NextN/MTP block(s) but only the text layers execute; MTP execution is deferred",
+                    "qwen4exp: the {} MTP block(s) draft tokens on the GPU; a CPU run does not use them",
                     qcfg.nextn_predict_layers
                 ));
             }
@@ -8062,14 +8062,22 @@ impl Engine {
             // DeepSeek-V4.1/Qwen4exp and other chat templates: only chat
             // callers set this flag after rendering a prompt that ends in an
             // open reasoning tag; raw prompts stay content-only.
-            req.starts_in_reasoning && req.parse_reasoning && constraint.is_none()
+            req.starts_in_reasoning && req.parse_reasoning
+        };
+        let minimax = self.inner.config.arch == MINIMAXM3_ARCH;
+        let thinking = match constraint {
+            Some(_) if req.parse_reasoning => {
+                ThinkingFirst::for_prompt(tok, minimax, starts_in_reasoning, &prompt_ids)
+            }
+            _ => None,
         };
         let mut sink = TokenSink::new(
             tok,
-            req.parse_reasoning && constraint.is_none(),
+            req.parse_reasoning && (constraint.is_none() || thinking.is_some()),
             starts_in_reasoning,
-            self.inner.config.arch == MINIMAXM3_ARCH,
+            minimax,
             constraint,
+            thinking,
             &stop_ids,
             n_vocab,
             req.logprobs.map(|c| c.top),
@@ -8454,6 +8462,33 @@ enum TokenAction {
     Continue,
 }
 
+/// Thinking that a model may do before a JSON answer. The grammar starts after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThinkingFirst {
+    open: u32,
+    close: u32,
+    /// The thinking block is open; otherwise the model may still open one.
+    inside: bool,
+}
+
+impl ThinkingFirst {
+    fn for_prompt(tok: &Tokenizer, minimax: bool, inside: bool, prompt: &[u32]) -> Option<Self> {
+        let (open, close) = if minimax {
+            ("<mm:think>", "</mm:think>")
+        } else {
+            ("<think>", "</think>")
+        };
+        let (open, close) = (tok.token_to_id(open)?, tok.token_to_id(close)?);
+        // A template without thinking ends the prompt with a closed block.
+        let closed = prompt.iter().rev().take(4).any(|&id| id == close);
+        (inside || !closed).then_some(Self {
+            open,
+            close,
+            inside,
+        })
+    }
+}
+
 /// Per-token stop/count/streaming pipeline shared by the speculative and
 /// non-speculative decode loops so streamed output, stop strings, stop tokens
 /// and completion counts are identical for the same greedy token sequence.
@@ -8475,6 +8510,8 @@ struct TokenSink<'a> {
     grammar_constraint: Option<&'a JsonConstraint>,
     grammar_masker: Option<JsonTokenMasker<'a>>,
     grammar_state: Option<JsonState>,
+    /// The JSON answer has not started yet.
+    thinking: Option<ThinkingFirst>,
     first_piece: bool,
     grammar_complete: bool,
     /// Requested top-N token logprobs; `None` disables capture/events.
@@ -8490,6 +8527,7 @@ impl<'a> TokenSink<'a> {
         starts_in_reasoning: bool,
         minimax: bool,
         constraint: Option<&'a JsonConstraint>,
+        thinking: Option<ThinkingFirst>,
         stop_ids: &[u32],
         n_vocab: usize,
         logprobs_top: Option<usize>,
@@ -8511,6 +8549,7 @@ impl<'a> TokenSink<'a> {
             grammar_constraint: constraint,
             grammar_masker,
             grammar_state,
+            thinking,
             first_piece: true,
             grammar_complete: false,
             logprobs_top,
@@ -8524,9 +8563,23 @@ impl<'a> TokenSink<'a> {
         if let (Some(masker), Some(state)) =
             (self.grammar_masker.as_mut(), self.grammar_state.as_ref())
         {
+            if self.thinking.is_some_and(|t| t.inside) {
+                masker.mask_stops(logits);
+                return Ok(());
+            }
+            // The first token may open a thinking block, or close an empty one.
+            let markers = self.thinking.map(|t| [t.open, t.close]);
+            let kept = markers.map(|ids| ids.map(|id| logits[id as usize]));
             masker
                 .mask_logits(state, self.first_piece, logits)
                 .map_err(EngineError::Inference)?;
+            for (id, logit) in markers
+                .into_iter()
+                .flatten()
+                .zip(kept.into_iter().flatten())
+            {
+                logits[id as usize] = logit;
+            }
         }
         Ok(())
     }
@@ -8548,7 +8601,22 @@ impl<'a> TokenSink<'a> {
         self.generated_tokens.push(next);
         counts[next as usize] = counts[next as usize].saturating_add(1);
         let first_piece = self.first_piece;
-        if let (Some(masker), Some(state), Some(constraint)) = (
+        let answer_follows = match &mut self.thinking {
+            Some(thinking) if next == thinking.close => true,
+            Some(thinking) if thinking.inside => false,
+            Some(thinking) if next == thinking.open => {
+                thinking.inside = true;
+                false
+            }
+            Some(_) => {
+                self.start_json_answer();
+                false
+            }
+            None => false,
+        };
+        if self.thinking.is_some() {
+            // Not part of the JSON answer.
+        } else if let (Some(masker), Some(state), Some(constraint)) = (
             self.grammar_masker.as_mut(),
             self.grammar_state.as_mut(),
             self.grammar_constraint,
@@ -8622,12 +8690,22 @@ impl<'a> TokenSink<'a> {
                 }
             }
         }
+        if answer_follows {
+            self.start_json_answer();
+        }
         if stop_hit {
             self.stopped_by_string = true;
             Ok(TokenAction::StoppedByString)
         } else {
             Ok(TokenAction::Continue)
         }
+    }
+
+    /// From here on every token belongs to the JSON answer, also text in it that
+    /// looks like a thinking tag.
+    fn start_json_answer(&mut self) {
+        self.thinking = None;
+        self.parser = ThinkParser::new(false);
     }
 }
 
@@ -8696,6 +8774,77 @@ fn stop_prefix_withhold(text: &str, stops: &[String]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feed `tokens` through a JSON-constrained sink, checking every one against
+    /// the mask, and return reasoning, content and whether the JSON is complete.
+    fn json_after_thinking(inside: bool, prompt: &[u32], tokens: &[u32]) -> (String, String, bool) {
+        let tok = json_thinking_tokenizer();
+        let constraint = JsonConstraint::object_mode();
+        let thinking = ThinkingFirst::for_prompt(&tok, false, inside, prompt);
+        let n_vocab = tok.vocab_size();
+        let eos = [0u32];
+        let mut sink = TokenSink::new(
+            &tok,
+            thinking.is_some(),
+            inside,
+            false,
+            Some(&constraint),
+            thinking,
+            &eos,
+            n_vocab,
+            None,
+        );
+        let mut counts = vec![0; n_vocab];
+        for &next in tokens {
+            let mut logits = vec![1.0; n_vocab];
+            sink.mask_logits(&mut logits).unwrap();
+            assert!(logits[next as usize].is_finite(), "token {next} is masked");
+            assert!(sink.grammar_complete || !logits[0].is_finite());
+            sink.consume(next, &mut counts, &eos, &[], &mut |_| {}, None)
+                .unwrap();
+        }
+        (sink.reasoning, sink.content, sink.grammar_complete)
+    }
+
+    const JSON_VOCAB: [&str; 8] = ["</s>", "<think>", "</think>", "{", "}", "a", "\"", ":"];
+
+    fn json_thinking_tokenizer() -> Tokenizer {
+        let types = [3, 4, 4, 1, 1, 1, 1, 1];
+        let array = |ty, values| Value::Array { ty, values };
+        let mut b = GgufBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_metadata("tokenizer.ggml.model", Value::String("gpt2".into()));
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            array(8, JSON_VOCAB.map(|t| Value::String(t.into())).to_vec()),
+        );
+        b.add_metadata(
+            "tokenizer.ggml.token_type",
+            array(5, types.map(Value::I32).to_vec()),
+        );
+        b.add_metadata("tokenizer.ggml.merges", array(8, Vec::new()));
+        b.add_metadata("tokenizer.ggml.eos_token_id", Value::U32(0));
+        let gguf = loki_gguf::GgufFile::from_bytes(b.build().unwrap()).unwrap();
+        Tokenizer::from_gguf(&gguf).unwrap()
+    }
+
+    #[test]
+    fn json_answer_starts_after_the_thinking() {
+        let text = |s: &str| s.to_string();
+        // The prompt opened the block; the thinking may contain anything.
+        let out = json_after_thinking(true, &[1], &[5, 3, 5, 2, 3, 4]);
+        assert_eq!(out, (text("a{a"), text("{}"), true));
+        // The model opens the block itself, or answers at once.
+        let out = json_after_thinking(false, &[5], &[1, 5, 2, 3, 4]);
+        assert_eq!(out, (text("a"), text("{}"), true));
+        let out = json_after_thinking(false, &[5], &[3, 4]);
+        assert_eq!(out, (text(""), text("{}"), true));
+        // Thinking is off: the prompt already closed the block.
+        let tok = json_thinking_tokenizer();
+        assert_eq!(ThinkingFirst::for_prompt(&tok, false, false, &[1, 2]), None);
+        let out = json_after_thinking(false, &[1, 2], &[3, 4]);
+        assert_eq!(out, (text(""), text("{}"), true));
+    }
 
     #[test]
     fn stop_prefix_holding() {
