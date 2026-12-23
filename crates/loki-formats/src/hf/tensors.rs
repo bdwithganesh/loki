@@ -871,19 +871,46 @@ fn plan_muse_glimmer_tensors(
         )));
     }
 
-    let hidden = cfg.n_embd as u64;
-    let vocab = cfg.vocab_size as u64;
-    let n_head = cfg.n_head as u64;
-    let n_head_kv = cfg.n_head_kv as u64;
-    let head_dim = cfg.key_len as u64;
-    let q_dim = n_head * head_dim;
-    let kv_dim = n_head_kv * head_dim;
-    let ff = cfg.n_ff as u64;
+    const MAX_MUSE_LAYERS: usize = 512;
+    if cfg.n_layer > MAX_MUSE_LAYERS {
+        return Err(layout_err(format!(
+            "Muse-Glimmer block_count {} exceeds the supported maximum {MAX_MUSE_LAYERS}",
+            cfg.n_layer
+        )));
+    }
+    let expected_count = cfg
+        .n_layer
+        .checked_mul(14)
+        .and_then(|v| v.checked_add(3))
+        .ok_or_else(|| layout_err("Muse-Glimmer tensor inventory size overflows usize"))?;
+    let hidden = u64::try_from(cfg.n_embd)
+        .map_err(|_| layout_err("Muse-Glimmer embedding_length exceeds u64"))?;
+    let vocab = u64::try_from(cfg.vocab_size)
+        .map_err(|_| layout_err("Muse-Glimmer vocab_size exceeds u64"))?;
+    let n_head =
+        u64::try_from(cfg.n_head).map_err(|_| layout_err("Muse-Glimmer head_count exceeds u64"))?;
+    let n_head_kv = u64::try_from(cfg.n_head_kv)
+        .map_err(|_| layout_err("Muse-Glimmer head_count_kv exceeds u64"))?;
+    let head_dim =
+        u64::try_from(cfg.key_len).map_err(|_| layout_err("Muse-Glimmer head_dim exceeds u64"))?;
+    let q_dim = n_head
+        .checked_mul(head_dim)
+        .ok_or_else(|| layout_err("Muse-Glimmer query projection dimension overflows u64"))?;
+    let kv_dim = n_head_kv
+        .checked_mul(head_dim)
+        .ok_or_else(|| layout_err("Muse-Glimmer key/value projection dimension overflows u64"))?;
+    let ff = u64::try_from(cfg.n_ff)
+        .map_err(|_| layout_err("Muse-Glimmer feed_forward_length exceeds u64"))?;
     let qk_scale = cfg
         .muse_qk_scale
         .ok_or_else(|| layout_err("Muse-Glimmer config is missing qk_scale_factor metadata"))?;
 
-    let mut planned: Vec<PlannedTensor> = Vec::with_capacity(3 + cfg.n_layer * 14);
+    let mut planned: Vec<PlannedTensor> = Vec::new();
+    planned.try_reserve_exact(expected_count).map_err(|_| {
+        layout_err(format!(
+            "cannot allocate Muse-Glimmer tensor plan for {expected_count} tensors"
+        ))
+    })?;
     let mut materialize_bytes = 0u64;
     let mut warnings = Vec::new();
 
@@ -998,15 +1025,16 @@ fn plan_muse_glimmer_tensors(
             &mut materialize_bytes,
         )?);
 
-        // Q/K projections: reorder rows from HF split-half rotate_half layout
-        // to the interleaved adjacent-pair GGML-NORM layout expected by the
-        // muse-glimmer runner.
+        // Q/K projections: the HF checkpoint stores split-half rotate_half
+        // rows. Direct HF loading keeps the source bytes zero-copy and marks
+        // `muse-glimmer.source_rotary_split_half` so the engine applies the
+        // interleave to projection outputs; `loki convert` streams row
+        // reordering into the canonical interleaved GGML-NORM layout.
         let rotary_matrix = |lm: &mut BTreeMap<String, SourceTensor>,
                              key: &str,
                              out_name: String,
                              rows: u64,
-                             heads: u64,
-                             materialize_bytes: &mut u64|
+                             heads: u64|
          -> Result<PlannedTensor, FormatError> {
             let src = take_required(lm, key, &out_name)?;
             if src.info.shape.as_slice() != [rows, hidden] {
@@ -1038,9 +1066,6 @@ fn plan_muse_glimmer_tensors(
                     ),
                 ));
             }
-            *materialize_bytes = materialize_bytes
-                .checked_add(byte_len)
-                .ok_or_else(|| layout_err("materialization byte count overflows u64"))?;
             Ok(PlannedTensor {
                 name: out_name,
                 dims: vec![hidden, rows],
@@ -1067,7 +1092,6 @@ fn plan_muse_glimmer_tensors(
             p("attn_q.weight"),
             q_dim,
             n_head,
-            &mut materialize_bytes,
         )?);
         planned.push(rotary_matrix(
             &mut lm,
@@ -1075,7 +1099,6 @@ fn plan_muse_glimmer_tensors(
             p("attn_k.weight"),
             kv_dim,
             n_head_kv,
-            &mut materialize_bytes,
         )?);
 
         let v = take_required(&mut lm, "self_attn.v_proj.weight", &p("attn_v.weight"))?;
@@ -1186,7 +1209,6 @@ fn plan_muse_glimmer_tensors(
         ));
     }
 
-    let expected_count = 3 + cfg.n_layer * 14;
     if planned.len() != expected_count {
         return Err(layout_err(format!(
             "Muse-Glimmer tensor plan has {} tensors, expected {expected_count} (3 + 14 * {})",
@@ -1194,7 +1216,9 @@ fn plan_muse_glimmer_tensors(
             cfg.n_layer
         )));
     }
-    let mut seen = HashSet::with_capacity(planned.len());
+    let mut seen = HashSet::new();
+    seen.try_reserve(planned.len())
+        .map_err(|_| layout_err("cannot allocate Muse-Glimmer duplicate-name set"))?;
     for t in &planned {
         if !seen.insert(t.name.clone()) {
             return Err(layout_err(format!(

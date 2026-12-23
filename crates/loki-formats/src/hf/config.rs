@@ -732,6 +732,72 @@ fn parse_muse_glimmer_config(
     let n_ff = req_usize(cfg, "intermediate_size", path)?;
     let vocab_size = req_usize(cfg, "vocab_size", path)?;
     let context_length = req_usize(cfg, "max_position_embeddings", path)?;
+    // Mirror the engine blueprint ceilings before allocating any per-layer
+    // schedule, metadata or tensor-plan vectors (huge configs must fail fast
+    // with InvalidConfig instead of overflowing or allocating terabytes).
+    const MAX_LAYERS: usize = 512;
+    const MAX_HIDDEN: usize = 1 << 20;
+    const MAX_INTERMEDIATE: usize = 1 << 24;
+    const MAX_HEADS: usize = 4096;
+    const MAX_HEAD_DIM: usize = 4096;
+    const MAX_PROJECTION: usize = 1 << 24;
+    const MAX_VOCAB: usize = 1 << 24;
+    const MAX_CONTEXT: usize = 1 << 24;
+    for (key, value, max) in [
+        ("num_hidden_layers", n_layer, MAX_LAYERS),
+        ("hidden_size", n_embd, MAX_HIDDEN),
+        ("intermediate_size", n_ff, MAX_INTERMEDIATE),
+        ("vocab_size", vocab_size, MAX_VOCAB),
+        ("max_position_embeddings", context_length, MAX_CONTEXT),
+        ("num_attention_heads", n_head, MAX_HEADS),
+        ("num_key_value_heads", n_head_kv, MAX_HEADS),
+        ("head_dim", head_dim, MAX_HEAD_DIM),
+    ] {
+        if value > max {
+            return Err(invalid(
+                path,
+                format!("'{key}' ({value}) exceeds the supported maximum {max}"),
+            ));
+        }
+    }
+    let n_head_q = n_head.checked_mul(head_dim).ok_or_else(|| {
+        invalid(
+            path,
+            format!("num_attention_heads ({n_head}) * head_dim ({head_dim}) overflows usize"),
+        )
+    })?;
+    if n_head_q > MAX_PROJECTION {
+        return Err(invalid(
+            path,
+            format!(
+                "num_attention_heads * head_dim ({n_head_q}) exceeds the supported maximum {MAX_PROJECTION}"
+            ),
+        ));
+    }
+    let n_head_kv_q = n_head_kv.checked_mul(head_dim).ok_or_else(|| {
+        invalid(
+            path,
+            format!("num_key_value_heads ({n_head_kv}) * head_dim ({head_dim}) overflows usize"),
+        )
+    })?;
+    if n_head_kv_q > MAX_PROJECTION {
+        return Err(invalid(
+            path,
+            format!(
+                "num_key_value_heads * head_dim ({n_head_kv_q}) exceeds the supported maximum {MAX_PROJECTION}"
+            ),
+        ));
+    }
+    let expected_tensors = n_layer
+        .checked_mul(14)
+        .and_then(|v| v.checked_add(3))
+        .ok_or_else(|| {
+            invalid(
+                path,
+                format!("num_hidden_layers ({n_layer}) tensor inventory size overflows usize"),
+            )
+        })?;
+    let _ = expected_tensors;
     let rms_eps = match opt_f64(cfg, "rms_norm_eps", path)? {
         Some(v) => {
             let f = v as f32;
@@ -843,11 +909,16 @@ fn parse_muse_glimmer_config(
     match cfg.get("rope_parameters") {
         None | Some(Json::Null) => {}
         Some(Json::Object(obj)) => {
-            let rope_type = obj
-                .get("rope_type")
-                .or_else(|| obj.get("type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("default");
+            let rope_type = match obj.get("rope_type").or_else(|| obj.get("type")) {
+                None | Some(Json::Null) => "default",
+                Some(Json::String(s)) => s.as_str(),
+                Some(_) => {
+                    return Err(invalid(
+                        path,
+                        "'rope_parameters.rope_type' must be a string",
+                    ))
+                }
+            };
             if !matches!(rope_type, "default" | "none") {
                 return Err(unsupported(
                     format!("Muse-Glimmer rope_parameters.rope_type '{rope_type}' is not supported"),
@@ -907,16 +978,54 @@ fn parse_muse_glimmer_config(
     })?;
     if let Some(rs) = cfg.get("rope_scaling") {
         if !rs.is_null() {
-            let ty = rs
-                .get("rope_type")
-                .or_else(|| rs.get("type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("default");
+            let obj = rs.as_object().ok_or_else(|| {
+                invalid(
+                    path,
+                    "'rope_scaling' must be an object or null (Muse-Glimmer only supports default/no scaling)",
+                )
+            })?;
+            let ty = match obj.get("rope_type").or_else(|| obj.get("type")) {
+                None | Some(Json::Null) => "default",
+                Some(Json::String(s)) => s.as_str(),
+                Some(_) => return Err(invalid(path, "'rope_scaling.rope_type' must be a string")),
+            };
             if !matches!(ty, "default" | "none") {
                 return Err(unsupported(
                     format!("Muse-Glimmer rope_scaling type '{ty}' is not supported"),
                     "only default unscaled RoPE is implemented",
                 ));
+            }
+            for key in [
+                "factor",
+                "beta_fast",
+                "beta_slow",
+                "mscale",
+                "mscale_all_dim",
+                "attention_factor",
+                "original_max_position_embeddings",
+                "low_freq_factor",
+                "high_freq_factor",
+                "long_factor",
+                "short_factor",
+            ] {
+                if obj.get(key).is_some_and(|v| !v.is_null()) {
+                    return Err(unsupported(
+                        format!("Muse-Glimmer rope_scaling.{key} is not supported"),
+                        "only default unscaled RoPE is implemented",
+                    ));
+                }
+            }
+            if let Some(tr) = obj.get("truncate") {
+                match tr {
+                    Json::Null | Json::Bool(true) => {}
+                    Json::Bool(false) => {
+                        return Err(unsupported(
+                            "Muse-Glimmer rope_scaling.truncate=false is not supported",
+                            "only default unscaled RoPE is implemented",
+                        ))
+                    }
+                    _ => return Err(invalid(path, "'rope_scaling.truncate' must be a boolean")),
+                }
             }
         }
     }
@@ -1007,7 +1116,13 @@ fn parse_muse_glimmer_config(
         ));
     }
 
-    let name = match opt_str(root, "_name_or_path", path)? {
+    let root_name = opt_str(root, "_name_or_path", path)?;
+    let text_name = if std::ptr::eq(root, cfg) {
+        None
+    } else {
+        opt_str(cfg, "_name_or_path", path)?
+    };
+    let name = match root_name.or(text_name) {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => dir
             .file_name()
@@ -1017,11 +1132,19 @@ fn parse_muse_glimmer_config(
             .to_string(),
     };
 
-    let bos_token_id = parse_id_list(root.get("bos_token_id"), "bos_token_id", path)?
+    // Multimodal wrapper configs may keep eos/bos/pad ids in text_config
+    // while the top-level object omits them (or stores null).
+    let id_field = |key: &str| {
+        root.get(key)
+            .filter(|v| !v.is_null())
+            .or_else(|| cfg.get(key).filter(|v| !v.is_null()))
+            .or_else(|| root.get(key))
+    };
+    let bos_token_id = parse_id_list(id_field("bos_token_id"), "bos_token_id", path)?
         .first()
         .copied();
-    let eos_token_ids = parse_id_list(root.get("eos_token_id"), "eos_token_id", path)?;
-    let pad_token_id = parse_id_list(root.get("pad_token_id"), "pad_token_id", path)?
+    let eos_token_ids = parse_id_list(id_field("eos_token_id"), "eos_token_id", path)?;
+    let pad_token_id = parse_id_list(id_field("pad_token_id"), "pad_token_id", path)?
         .first()
         .copied();
 
@@ -1085,7 +1208,7 @@ fn parse_muse_glimmer_config(
     // represented by the GGUF metadata; emit an informative note about the
     // converted rope layout for HF checkpoints.
     warnings.push(
-        "Muse-Glimmer HF conversion: Q/K projection rows are reordered from split-half rotate_half to the interleaved GGML-NORM layout; centered layer norms gain +1 and Q/K norm gains are synthesized".to_string(),
+        "Muse-Glimmer HF synthesis: Q/K projections stay in split-half HF row order for zero-copy direct loading (muse-glimmer.source_rotary_split_half=true, engine post-interleaves projection outputs); centered layer norms gain +1 as F32 and Q/K norm gains are synthesized".to_string(),
     );
 
     Ok(HfConfig {

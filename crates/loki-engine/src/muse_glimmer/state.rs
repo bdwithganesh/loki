@@ -256,6 +256,7 @@ mod tests {
             eos_token_id: Some(200_001),
             eot_token_id: Some(200_008),
             file_type: Some(30),
+            source_rotary_split_half: false,
         };
         assert_eq!(real.q_dim(), 4096);
         assert_eq!(real.kv_dim(), 256);

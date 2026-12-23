@@ -131,13 +131,24 @@ pub fn open_hf_model(
         });
     }
 
-    let metadata: BTreeMap<String, Value> = analysis
+    let mut metadata: BTreeMap<String, Value> = analysis
         .config
         .metadata
         .iter()
         .chain(analysis.tokenizer.metadata.iter())
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    if analysis
+        .plan
+        .tensors
+        .iter()
+        .any(|t| matches!(t.data, PlannedData::RotaryRowInterleave { .. }))
+    {
+        metadata.insert(
+            "muse-glimmer.source_rotary_split_half".to_string(),
+            Value::Bool(true),
+        );
+    }
     let warnings = analysis.warnings;
 
     // `analysis.warnings` already includes the container's own warnings
@@ -494,40 +505,29 @@ pub fn materialize_tensors(
                         ),
                     });
                 }
-                let slice = backing_slice(backings, range, &t.name)?;
-                let rb = usize::try_from(*row_bytes).map_err(|_| FormatError::Limits {
-                    what: "row bytes".into(),
-                    limit: usize::MAX as u64,
-                })?;
-                let rows_usize = usize::try_from(rows).map_err(|_| FormatError::Limits {
-                    what: "row count".into(),
-                    limit: usize::MAX as u64,
-                })?;
-                let mut out = vec![0u8; rows_usize * rb];
-                let half = (*head_dim / 2) as usize;
-                let hd = *head_dim as usize;
-                for head in 0..*heads as usize {
-                    for i in 0..half {
-                        let out_lo = head * hd + 2 * i;
-                        let out_hi = out_lo + 1;
-                        let src_lo = head * hd + i;
-                        let src_hi = head * hd + half + i;
-                        let lo = src_lo * rb;
-                        let hi = src_hi * rb;
-                        let dlo = out_lo * rb;
-                        let dhi = out_hi * rb;
-                        out[dlo..dlo + rb].copy_from_slice(&slice[lo..lo + rb]);
-                        out[dhi..dhi + rb].copy_from_slice(&slice[hi..hi + rb]);
-                    }
+                if range.len != expected || t.source_ty != t.ty {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "row-interleave needs {expected} bytes with matching source/target types but plan has {} ({}) / {}",
+                            range.len,
+                            t.byte_len,
+                            t.source_ty.name()
+                        ),
+                    });
                 }
-                *materialized_bytes =
-                    materialized_bytes.checked_add(t.byte_len).ok_or_else(|| {
-                        FormatError::Limits {
-                            what: "materialized byte count".into(),
-                            limit: u64::MAX,
-                        }
-                    })?;
-                VirtualTensorData::Owned(out)
+                let buffer = u32::try_from(range.shard).map_err(|_| FormatError::Limits {
+                    what: "shard index".into(),
+                    limit: u32::MAX as u64,
+                })?;
+                // Zero-copy direct load: preserve the source split-half rows and
+                // let the backend interleave projection outputs. Converted GGUF
+                // files stream the actual row reorder into interleaved bytes.
+                VirtualTensorData::Range {
+                    buffer,
+                    offset: range.offset,
+                    len: range.len,
+                }
             }
         };
         specs.push(VirtualTensorSpec {

@@ -162,7 +162,16 @@ pub struct MuseGlimmerConfig {
     pub eos_token_id: Option<u32>,
     pub eot_token_id: Option<u32>,
     pub file_type: Option<u32>,
+    /// Optional virtual-view layout marker: Q/K projection rows in the
+    /// checkpoint are stored in HF split-half `rotate_half` order, so the
+    /// engine interleaves the projection outputs before Q/K norm + RoPE.
+    /// Converted canonical GGUF files leave this false (rows already
+    /// interleaved in the file).
+    pub source_rotary_split_half: bool,
 }
+
+/// Optional metadata accepted by the loader alongside the required keys.
+const OPTIONAL_METADATA_KEYS: &[&str] = &["muse-glimmer.source_rotary_split_half"];
 
 /// Reported GPU/hybrid memory layout of the Muse-Glimmer wgpu runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,12 +325,24 @@ impl MuseGlimmerConfig {
             }
         }
         for key in gguf.metadata().keys() {
-            if key.starts_with("muse-glimmer.") && !REQUIRED_METADATA_KEYS.contains(&key.as_str()) {
+            if key.starts_with("muse-glimmer.")
+                && !REQUIRED_METADATA_KEYS.contains(&key.as_str())
+                && !OPTIONAL_METADATA_KEYS.contains(&key.as_str())
+            {
                 return Err(unsupported(format!(
                     "unknown metadata key '{key}': refusing an unrecognized architecture key that may affect geometry or semantics"
                 )));
             }
         }
+        let source_rotary_split_half = match gguf.get("muse-glimmer.source_rotary_split_half") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                invalid(
+                    "muse-glimmer.source_rotary_split_half",
+                    "expected a boolean",
+                )
+            })?,
+        };
 
         if gguf.get_str("general.type") != Some("model") {
             return Err(invalid("general.type", "expected \"model\""));
@@ -566,6 +587,7 @@ impl MuseGlimmerConfig {
             eos_token_id,
             eot_token_id,
             file_type,
+            source_rotary_split_half,
         };
         cfg.validate_geometry()?;
         Ok(cfg)
@@ -995,6 +1017,7 @@ pub(crate) mod tests {
             eos_token_id: Some(1),
             eot_token_id: Some(3),
             file_type: Some(30),
+            source_rotary_split_half: false,
         }
     }
 
