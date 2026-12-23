@@ -758,20 +758,28 @@ fn deepseek_v41_options_reject_deferred_backends_and_formats() {
         },
         "partial layer offload",
     );
-    reject(
+    // Speculative options are accepted for both prompt lookup and draft-model
+    // configurations (global combination validation happens in Engine::load).
+    for extra in [
         EngineOptions {
             speculative: SpeculativeMode::Prompt,
             ..base.clone()
         },
-        "speculative decoding",
-    );
-    reject(
         EngineOptions {
+            speculative: SpeculativeMode::Auto,
+            ..base.clone()
+        },
+        EngineOptions {
+            speculative: SpeculativeMode::Draft,
             draft_model: Some("draft.gguf".into()),
             ..base.clone()
         },
-        "speculative decoding",
-    );
+    ] {
+        assert!(
+            validate_deepseek_v41_options(&extra).is_ok(),
+            "speculative options should validate: {extra:?}"
+        );
+    }
     reject(
         EngineOptions {
             prompt_cache_dir: Some("cache".into()),
@@ -1571,4 +1579,73 @@ fn real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens() {
         assert_eq!(out.stats.completion_tokens, 2);
         assert_eq!(out.finish_reason, loki_engine::FinishReason::Length);
     }
+}
+
+#[test]
+fn deepseek_verify_batch_matches_sequential_rows_and_rewinds() {
+    let gguf = Arc::new(tiny_gguf());
+    let cfg = small_config();
+    let n_vocab = cfg.n_vocab;
+    let table = Arc::new(EngramTable::new(Arc::clone(&gguf), &cfg, 0, None).unwrap());
+    let prompt = [3u32, 7, 11, 5];
+    let drafts = [9u32, 2, 13, 4];
+
+    let mut seq = DeepSeekV41Runner::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        32,
+        Some(Arc::clone(&table)),
+        2,
+    )
+    .unwrap();
+    seq.prefill_batch(&prompt, 0, false).unwrap();
+    let mut rows = Vec::new();
+    for (i, &d) in drafts.iter().enumerate() {
+        rows.extend_from_slice(seq.forward_token(d, prompt.len() + i).unwrap());
+    }
+    assert_eq!(seq.position(), prompt.len() + drafts.len());
+
+    let mut batched = DeepSeekV41Runner::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        32,
+        Some(Arc::clone(&table)),
+        2,
+    )
+    .unwrap();
+    batched.prefill_batch(&prompt, 0, false).unwrap();
+    let got = batched.verify_batch(&drafts, prompt.len()).unwrap();
+    assert_eq!(got.len(), drafts.len() * n_vocab);
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(batched.position(), prompt.len() + drafts.len());
+
+    batched.rewind(prompt.len() + 2).unwrap();
+    assert_eq!(batched.position(), prompt.len() + 2);
+    let next = batched
+        .forward_token(drafts[2], prompt.len() + 2)
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows[2 * n_vocab..3 * n_vocab]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+
+    let pos = batched.position();
+    assert!(batched.verify_batch(&[], 0).is_err());
+    assert!(batched.verify_batch(&[], pos).unwrap().is_empty());
+    assert!(matches!(
+        batched.verify_batch(&[n_vocab as u32], pos),
+        Err(EngineError::InvalidToken(_))
+    ));
+    let mut small = DeepSeekV41Runner::new(Arc::clone(&gguf), cfg, 2, Some(table), 1).unwrap();
+    assert!(matches!(
+        small.verify_batch(&[1, 2, 3], 0),
+        Err(EngineError::ContextLengthExceeded { .. })
+    ));
 }

@@ -846,6 +846,52 @@ impl Glm5NextRunner {
         })
     }
 
+    /// Greedy-verification batch: feed `tokens` at `start_pos..` and return
+    /// the target logits for every token position as a row-major
+    /// `[tokens.len(), n_vocab]` buffer. Validation happens before any KV
+    /// mutation; the runner is left at `start_pos + tokens.len()` and the
+    /// caller rewinds to the accepted prefix.
+    pub fn verify_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        if start_pos != self.pos {
+            return Err(EngineError::Inference(format!(
+                "glm5-next position mismatch: expected {start_pos}, runner is at {}",
+                self.pos
+            )));
+        }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let end = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| EngineError::Inference("glm5-next position overflow".into()))?;
+        if end > self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end,
+                capacity: self.capacity,
+            });
+        }
+        for &token in tokens {
+            if token as usize >= self.cfg.n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+        }
+        let n_vocab = self.cfg.n_vocab;
+        let out_len = tokens
+            .len()
+            .checked_mul(n_vocab)
+            .ok_or_else(|| EngineError::Inference("glm5-next verify size overflow".into()))?;
+        let mut rows = vec![0.0f32; out_len];
+        for (i, &token) in tokens.iter().enumerate() {
+            self.forward_inner(token, start_pos + i, true)?;
+            rows[i * n_vocab..(i + 1) * n_vocab].copy_from_slice(&self.logits);
+        }
+        Ok(rows)
+    }
+
     fn forward_inner(
         &mut self,
         token: u32,

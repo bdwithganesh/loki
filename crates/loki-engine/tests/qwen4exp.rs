@@ -1801,9 +1801,6 @@ fn qwen4exp_rejects_gpu_and_deferred_options() {
     o.kv_page_dir = Some(PathBuf::from("unused-page-dir"));
     assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
     let mut o = base.clone();
-    o.speculative = loki_engine::SpeculativeMode::Prompt;
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
     o.moe_expert_format = MoeExpertFormat::Raw;
     assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
     let mut o = base.clone();
@@ -2170,4 +2167,58 @@ fn qwen4exp_ninfer_load_metadata_and_greedy_parity() {
     // container is identical to the Q5_0 GGUF checkpoint's stream, including
     // the documented first divergent token 5995.
     assert_eq!(out.tokens[15], OUR_EIFFEL_DIVERGENT_TOKEN);
+}
+
+#[test]
+fn qwen4exp_verify_batch_matches_sequential_rows_and_rewinds() {
+    let gguf = Arc::new(tiny_gguf());
+    let cfg = tiny_config();
+    let n_vocab = cfg.n_vocab;
+    let prompt = [3u32, 7, 11];
+    let drafts = [5u32, 9, 13];
+
+    let mut seq = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 8).unwrap();
+    seq.prefill_batch(&prompt, 0, false).unwrap();
+    let mut rows = Vec::new();
+    for (i, &d) in drafts.iter().enumerate() {
+        rows.extend_from_slice(seq.forward_token(d, prompt.len() + i).unwrap());
+    }
+    assert_eq!(seq.position(), prompt.len() + drafts.len());
+
+    let mut batched = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg, 8).unwrap();
+    batched.prefill_batch(&prompt, 0, false).unwrap();
+    let got = batched.verify_batch(&drafts, prompt.len()).unwrap();
+    assert_eq!(got.len(), drafts.len() * n_vocab);
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(batched.position(), prompt.len() + drafts.len());
+
+    batched.rewind(prompt.len() + 2).unwrap();
+    assert_eq!(batched.position(), prompt.len() + 2);
+    let next = batched
+        .forward_token(drafts[2], prompt.len() + 2)
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows[2 * n_vocab..3 * n_vocab]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+
+    let pos = batched.position();
+    assert!(batched.verify_batch(&[], 0).is_err());
+    assert!(batched.verify_batch(&[], pos).unwrap().is_empty());
+    assert!(matches!(
+        batched.verify_batch(&[n_vocab as u32], pos),
+        Err(EngineError::InvalidToken(_))
+    ));
+    let mut small = Qwen4ExpRunner::new(Arc::clone(&gguf), tiny_config(), 2).unwrap();
+    assert!(matches!(
+        small.verify_batch(&[1, 2, 3], 0),
+        Err(EngineError::ContextLengthExceeded { .. })
+    ));
 }

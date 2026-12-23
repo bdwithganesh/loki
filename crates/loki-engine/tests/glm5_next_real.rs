@@ -14,7 +14,6 @@ use loki_engine::generate::{Engine, EngineOptions, GenerateRequest};
 use loki_engine::glm5_next::config::Glm5NextConfig;
 use loki_engine::glm5_next::Glm5NextRunner;
 use loki_engine::sampler::SamplingParams;
-use loki_engine::speculative::SpeculativeMode;
 use loki_engine::{EngineError, LogprobsConfig};
 use loki_gguf::GgufFile;
 
@@ -362,22 +361,6 @@ fn glm5_real_engine_rejects_deferred_options() {
             EngineOptions {
                 device: Device::Cpu,
                 gpu_layers: GpuLayers::Auto,
-                ..EngineOptions::default()
-            },
-        ),
-        (
-            "speculative",
-            EngineOptions {
-                device: Device::Cpu,
-                speculative: SpeculativeMode::Prompt,
-                ..EngineOptions::default()
-            },
-        ),
-        (
-            "draft model",
-            EngineOptions {
-                device: Device::Cpu,
-                draft_model: Some(path.clone()),
                 ..EngineOptions::default()
             },
         ),

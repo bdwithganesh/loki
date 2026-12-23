@@ -128,10 +128,11 @@ min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
   reported by `loki run`/`serve` (`/props`) through `ModelInfo.qwen4exp.gpu`.
 - Still rejected on both paths: `--kv-type int8` (the runner uses an f32 KV cache
   and reports `kv_type = "f32"`), paged KV (`--kv-page-dir*`), persistent prompt
-  cache (`--prompt-cache-dir`), speculative decoding / draft models / MTP
-  drafting, `--moe-expert-format` / `--moe-fast-path` flags, non-default
-  `--gpu-weights` (raw Q8_0/Q4_K/Q5_K/Q6_K/F32 weights are executed directly),
-  snapshots. Nextn block 40 is still validated and skipped; vision is deferred.
+  cache (`--prompt-cache-dir`), `--moe-expert-format` / `--moe-fast-path` flags,
+  non-default `--gpu-weights` (raw Q8_0/Q4_K/Q5_K/Q6_K/F32 weights are executed
+  directly), snapshots. Speculative options are accepted: CPU implements
+  prompt-lookup/draft verification, while the GPU hybrid runner falls back to standard
+  decode. Nextn block 40 is still validated and skipped; vision is deferred.
 - `loki-cli` no longer lists `qwen4exp` in the CPU-only explicit `--gpu-layers`
   guard; after merging the `mimo2` GPU work the guard rejects only
   `minimaxm31_sakura`, `glm5-next`, `muse-glimmer` and `deepseek_v41`, and accepts
@@ -385,7 +386,7 @@ runs; expect variation with GPU clocks and with other processes sharing the GPU.
   but SIMD dequant, prefetching and overlap with GPU compute remain open.
 - **Partial layer offload**: `--gpu-layers N` with `1 <= N < 40` is still
   rejected; only full-stack hybrid or CPU is supported.
-- **Deferred features unchanged**: MTP/nextn block 40 execution/drafting,
-  speculative decoding, paged KV, slot snapshots/persistent prompt caches, int8
-  KV, vision, and MTP-generated drafts are not implemented for this
-  architecture.
+- **Deferred features unchanged**: MTP/nextn block 40 execution/drafting, paged KV,
+  slot snapshots/persistent prompt caches, int8 KV, vision, and MTP-generated drafts
+  are not implemented for this architecture. CPU speculative decoding is supported;
+  the GPU hybrid runner falls back to standard decode.

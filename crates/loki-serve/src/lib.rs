@@ -1260,6 +1260,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn props_reports_adapter_speculative_mode() {
+        use loki_engine::{
+            Device, Engine, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType, SpeculativeMode,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "loki-serve-adapter-spec-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny-muse.gguf");
+        write_tiny_muse_serve_model(&model);
+        let opts = EngineOptions {
+            context_size: Some(32),
+            device: Device::Cpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Fixed(0),
+            kv_type: KvCacheType::F16,
+            speculative: SpeculativeMode::Prompt,
+            draft_max: 4,
+            ..EngineOptions::default()
+        };
+        let engine = Engine::load(&model, opts).expect("load speculative muse adapter");
+        assert_eq!(engine.info().speculative, "prompt");
+        assert_eq!(engine.draft_max(), 4);
+        let state = AppState::new(ServerConfig {
+            deepseek: Default::default(),
+            gpu_layers: GpuLayers::Fixed(0),
+            speculative: SpeculativeMode::Prompt,
+            draft_max: 4,
+            ..config_for_test(&model, Device::Cpu)
+        });
+        state.set_engine(engine);
+        let app = router(state.clone());
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .uri("/props")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["default_generation_settings"]["speculative"], true);
+        assert_eq!(
+            v["default_generation_settings"]["speculative_mode"],
+            "prompt"
+        );
+        assert_eq!(v["default_generation_settings"]["draft_max"], 4);
+        drop(app);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn write_tiny_moe_serve_model(path: &std::path::Path) {
         write_tiny_moe_serve_model_with_expert_ty(path, loki_gguf::GgmlType::F32);
     }

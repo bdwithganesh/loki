@@ -5,9 +5,11 @@ prefill, GPU router selection, fused RoPE+KV and an explicit host-RAM expert
 cache with threaded read-ahead implemented** in
 `crates/loki-engine/src/mimo2/gpu.rs` with WGSL kernels in
 `crates/loki-engine/src/shaders/mimo2_*.wgsl`. The existing CPU runner
-(`--device cpu` / `--gpu-layers 0`) is unchanged. NextN/MTP execution,
-speculative decoding, paged KV, slot snapshots, selectable int8 KV and
-vision/audio input remain deferred and are rejected explicitly.
+(`--device cpu` / `--gpu-layers 0`) is unchanged. CPU speculative decoding
+(prompt-lookup / draft GGUF) is supported; the GPU/hybrid backend accepts the options and
+falls back to standard decode. NextN/MTP execution, paged KV, slot snapshots, selectable
+int8 KV and vision/audio input remain deferred and are rejected explicitly. See
+[`SPECULATION.md`](SPECULATION.md).
 
 ## Coverage
 
@@ -276,10 +278,11 @@ Q3_K 94 / Q4_K 45 / Q5_K 2) on an RTX 4080 16 GB + 96 GB RAM.
   Both produce identical tokens.
 - `--gpu-weights` must stay at the default (`f16` is the raw-GGUF-storage
   marker); `f32`/`q8_0` are rejected. `--kv-type int8`/`f32` are rejected
-  (the backend reports `kv_type = "f32"`). Speculative/MTP drafting,
+  (the backend reports `kv_type = "f32"`). NextN/MTP drafting,
   `--prompt-cache-dir` snapshots, paged KV flags (`--kv-page-dir`,
   `--kv-pool-mib`, `--kv-page-kib`) and vision/audio remain rejected with
-  `mimo2:` `UnsupportedFeature` errors on both CPU and GPU paths.
+  `mimo2:` `UnsupportedFeature` errors on both CPU and GPU paths. CPU speculative
+  decoding is supported; GPU/hybrid speculative options fall back to standard decode.
 - `ModelInfo.backend` reports `gpu (mimo2, <adapter>, 48/48 layers, kv f32,
   experts raw Q3_K gate/up + Q4_K/Q5_K down, expert cache <slots> slots /
   <MiB> MiB (<shards> shards), host cache <slots> slots / <MiB> MiB, vram
@@ -401,10 +404,11 @@ than per token.
 ## Limits and deferred work
 
 - **Not yet GPU-resident / deferred:** NextN/MTP blocks 48-50 are validated
-  but not executed; speculative decoding/MTP verify, paged KV, slot snapshots/
+  but not executed; MTP verify, paged KV, slot snapshots/
   prompt-cache persistence, int8/f16 KV selection (the GPU runner keeps the
   f32 KV semantics), packed GPU weight/expert formats, vision/audio input and
-  Hugging Face/SafeTensors conversion remain rejected/deferred.
+  Hugging Face/SafeTensors conversion remain rejected/deferred. CPU speculative
+  decoding is supported; GPU/hybrid falls back to standard decode.
 - **Batched prefill scope:** all MoE layers in the GPU prefix must be raw
   (F32-expert synthetic models, mixed raw/F32-expert models, and
   `prefill_chunk = 1` use sequential per-token prefill); default

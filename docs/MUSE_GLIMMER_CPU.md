@@ -9,9 +9,10 @@ unchanged and bit-identical; a separate wgpu/WGSL GPU/hybrid runner executes
 GPU-resident IQ4_XS/Q5_K/Q6_K/F32 layers and hands the residual stream to the
 CPU tail when not all layers fit VRAM (see
 [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md)). Vision (`mmproj`), the DFlash2
-drafter, batched prompt prefill, paged KV, slot snapshots, persistent prompt
-caches, int8/F16 KV and speculative decoding are deferred and rejected by the
-loader.
+drafter/execution, batched prompt prefill, paged KV, slot snapshots, persistent prompt
+caches and int8/F16 KV are deferred and rejected by the loader. CPU speculative decoding
+(prompt-lookup / draft GGUF) is supported; GPU/hybrid falls back to standard decode. See
+[`SPECULATION.md`](SPECULATION.md).
 
 ## Geometry and schedule
 
@@ -219,13 +220,16 @@ caches and paging are not implemented for this backend and report
   `--vram-budget-mib`. `ModelInfo.offload` stays `None` for muse-glimmer (the
   dedicated summary/GPU layout is authoritative). Deferred
   options are rejected with `UnsupportedFeature("muse-glimmer: ...")` on both
-  paths: speculative modes/draft models, persistent prompt-cache directories,
+  paths: persistent prompt-cache directories,
   paged KV flags, int8 KV, MoE cache/format/fast-path options and non-default
-  GPU weight formats. The CLI `--gpu-layers` CPU-only guard still rejects
+  GPU weight formats. Speculative options are accepted: the CPU runner implements
+  prompt-lookup/draft verification while GPU/hybrid falls back to standard decode.
+  The CLI `--gpu-layers` CPU-only guard still rejects
   `minimaxm31_sakura`, `glm5-next` and `deepseek_v41`; `muse-glimmer` (like
   `mimo2`/`qwen4exp`) now passes explicit GPU-layer requests to the engine.
-- Slot snapshot save/restore and speculative verification return clear
-  unsupported errors on CPU, GPU and hybrid paths.
+- Slot snapshot save/restore returns clear unsupported errors on CPU, GPU and
+  hybrid paths; speculative verification runs on CPU (GPU/hybrid fall back to
+  standard decode).
 
 ## Verification
 
@@ -363,8 +367,9 @@ final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
 
 ## Deferred / limits
 
-- Vision tower and `mmproj` projectors, DFlash2 drafter/speculative decoding,
-  adapter/LoRA files, MTP, batched prompt prefill/GEMM.
+- Vision tower and `mmproj` projectors, DFlash2 drafter/speculative execution,
+  adapter/LoRA files, MTP, batched prompt prefill/GEMM. CPU prompt-lookup/draft-GGUF
+  speculative decoding is supported; GPU/hybrid falls back to standard decode.
 - GPU/hybrid execution is implemented in
   [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md); the CPU path described here is
   unchanged. F16/int8 KV, paged KV, slot snapshots and persistent prompt caches

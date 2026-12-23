@@ -196,6 +196,7 @@ fn forward_chunk(
     tokens: &[u32],
     start_pos: usize,
     need_logits: bool,
+    all_logits: bool,
 ) -> Result<(), EngineError> {
     let cfg = &model.cfg;
     let gguf = &model.gguf;
@@ -511,9 +512,6 @@ fn forward_chunk(
         }
 
         if need_logits {
-            let last = &x[(t_len - 1) * hidden..t_len * hidden];
-            let mut normed = vec![0.0f32; hidden];
-            rms_norm(last, &model.output_norm, eps, &mut normed);
             let view = mat_view(gguf, "output.weight")?;
             if view.rows != cfg.n_vocab {
                 return Err(EngineError::Inference(format!(
@@ -521,10 +519,29 @@ fn forward_chunk(
                     view.rows, cfg.n_vocab
                 )));
             }
-            if logits_out.len() != cfg.n_vocab {
-                logits_out.resize(cfg.n_vocab, 0.0);
+            if all_logits {
+                let mut normed = vec![0.0f32; t_len * hidden];
+                for t in 0..t_len {
+                    let src = &x[t * hidden..(t + 1) * hidden];
+                    let dst = &mut normed[t * hidden..(t + 1) * hidden];
+                    rms_norm(src, &model.output_norm, eps, dst);
+                }
+                let total = t_len.checked_mul(cfg.n_vocab).ok_or_else(|| {
+                    EngineError::Inference("minimaxm3 verification logits overflow".into())
+                })?;
+                if logits_out.len() != total {
+                    logits_out.resize(total, 0.0);
+                }
+                matmul_by_name(gguf, "output.weight", &normed, t_len, logits_out)?;
+            } else {
+                let last = &x[(t_len - 1) * hidden..t_len * hidden];
+                let mut normed = vec![0.0f32; hidden];
+                rms_norm(last, &model.output_norm, eps, &mut normed);
+                if logits_out.len() != cfg.n_vocab {
+                    logits_out.resize(cfg.n_vocab, 0.0);
+                }
+                matvec_view(&view, 0, &normed, logits_out)?;
             }
-            matvec_view(&view, 0, &normed, logits_out)?;
         }
         Ok(())
     })();
@@ -637,6 +654,7 @@ impl MinimaxM3Runner {
             &[token],
             pos,
             true,
+            false,
         )?;
         Ok(&self.logits)
     }
@@ -688,6 +706,7 @@ impl MinimaxM3Runner {
                 &tokens[offset..chunk_end],
                 start_pos + offset,
                 want_logits,
+                false,
             ) {
                 let _ = self.state.truncate(start_pos);
                 self.state.pos = start_pos;
@@ -700,5 +719,58 @@ impl MinimaxM3Runner {
         } else {
             Ok(None)
         }
+    }
+
+    /// Greedy-verification batch: feed `tokens` at `start_pos..` in one
+    /// batched forward pass and return the target logits for every token
+    /// position as a row-major `[tokens.len(), n_vocab]` buffer. Validation
+    /// happens before any KV mutation; the runner is left at
+    /// `start_pos + tokens.len()` and the caller rewinds to the accepted
+    /// prefix.
+    pub fn verify_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        if start_pos != self.state.pos {
+            return Err(EngineError::Inference(format!(
+                "minimaxm3 position mismatch: expected {start_pos}, runner is at {}",
+                self.state.pos
+            )));
+        }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let end = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| EngineError::Inference("minimaxm3 position overflow".into()))?;
+        if end > self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end,
+                capacity: self.capacity,
+            });
+        }
+        for &token in tokens {
+            if token as usize >= self.model.config().n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+        }
+        let n_vocab = self.model.config().n_vocab;
+        let out_len = tokens
+            .len()
+            .checked_mul(n_vocab)
+            .ok_or_else(|| EngineError::Inference("minimaxm3 verify size overflow".into()))?;
+        let mut rows = vec![0.0f32; out_len];
+        forward_chunk(
+            &self.model,
+            &mut self.state,
+            &mut rows,
+            self.capacity,
+            tokens,
+            start_pos,
+            true,
+            true,
+        )?;
+        Ok(rows)
     }
 }

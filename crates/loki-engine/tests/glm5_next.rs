@@ -756,12 +756,34 @@ fn glm5_gpu_option_validation_accepts_and_rejects_expected_combinations() {
         }
         other => panic!("expected layer count rejection, got {other:?}"),
     }
-    // Deferred features remain rejected.
+    // Speculative decoding options are accepted on both paths.
+    for device in [Device::Cpu, Device::Gpu] {
+        for mode in [SpeculativeMode::Prompt, SpeculativeMode::Auto] {
+            let mut o = base.clone();
+            o.device = device;
+            if device == Device::Cpu {
+                o.gpu_layers = GpuLayers::Fixed(0);
+            }
+            o.speculative = mode;
+            assert!(
+                validate_glm5_next_options(&o).is_ok(),
+                "speculative {mode} must validate"
+            );
+        }
+        let mut o = base.clone();
+        o.device = device;
+        if device == Device::Cpu {
+            o.gpu_layers = GpuLayers::Fixed(0);
+        }
+        o.speculative = SpeculativeMode::Draft;
+        o.draft_model = Some(PathBuf::from("draft.gguf"));
+        assert!(validate_glm5_next_options(&o).is_ok());
+    }
+    // Other deferred features remain rejected.
     for mutate in [
         (|o: &mut loki_engine::EngineOptions| o.kv_type = KvCacheType::Int8)
             as fn(&mut loki_engine::EngineOptions),
         |o: &mut loki_engine::EngineOptions| o.gpu_weights = GpuWeightFormat::F32,
-        |o: &mut loki_engine::EngineOptions| o.speculative = SpeculativeMode::Prompt,
         |o: &mut loki_engine::EngineOptions| o.mimo2_prefill_chunk = Some(8),
     ] {
         let mut o = gpu.clone();
@@ -1769,4 +1791,65 @@ fn glm5_gpu_budget_capacity_and_multislot_validation() {
         loki_engine::glm5_next::gpu::glm5_gpu_plan_layers(gguf.as_ref(), &cfg, 16, 1, 1, None)
             .unwrap();
     assert_eq!(plan0, 0);
+}
+
+#[test]
+fn glm5_verify_batch_matches_sequential_rows_and_rewinds() {
+    let oracle: serde_json::Value = serde_json::from_str(TINY_ORACLE).unwrap();
+    let cfg = tiny_config(&oracle);
+    let n_vocab = cfg.n_vocab;
+    let input_ids: Vec<u32> = oracle["input_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let prompt = &input_ids[..4];
+    let drafts = &input_ids[4..8];
+
+    let mut seq = Glm5NextRunner::new(Arc::new(build_tiny_gguf(&oracle)), cfg.clone(), 16).unwrap();
+    seq.prefill_batch(prompt, 0, false).unwrap();
+    let mut rows = Vec::new();
+    for (i, &d) in drafts.iter().enumerate() {
+        rows.extend_from_slice(seq.forward_token(d, prompt.len() + i).unwrap());
+    }
+    assert_eq!(seq.position(), prompt.len() + drafts.len());
+
+    let mut batched =
+        Glm5NextRunner::new(Arc::new(build_tiny_gguf(&oracle)), cfg.clone(), 16).unwrap();
+    batched.prefill_batch(prompt, 0, false).unwrap();
+    let got = batched.verify_batch(drafts, prompt.len()).unwrap();
+    assert_eq!(got.len(), drafts.len() * n_vocab);
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(batched.position(), prompt.len() + drafts.len());
+
+    batched.rewind(prompt.len() + 2).unwrap();
+    assert_eq!(batched.position(), prompt.len() + 2);
+    let next = batched
+        .forward_token(drafts[2], prompt.len() + 2)
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows[2 * n_vocab..3 * n_vocab]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+
+    let pos = batched.position();
+    assert!(batched.verify_batch(&[], 0).is_err());
+    assert!(batched.verify_batch(&[], pos).unwrap().is_empty());
+    assert!(matches!(
+        batched.verify_batch(&[n_vocab as u32], pos),
+        Err(EngineError::InvalidToken(_))
+    ));
+    let mut small = Glm5NextRunner::new(Arc::new(build_tiny_gguf(&oracle)), cfg, 2).unwrap();
+    assert!(matches!(
+        small.verify_batch(&[1, 2, 3], 0),
+        Err(EngineError::ContextLengthExceeded { .. })
+    ));
 }

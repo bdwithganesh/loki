@@ -8,9 +8,10 @@ architecture lives in `crates/loki-engine/src/qwen4exp/gpu.rs` (dense weights, r
 attention state and a VRAM routed-expert cache on the GPU; PLE n-gram table and small
 routing/selection steps on the CPU) and is documented in
 [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md); `--device cpu` preserves this CPU path
-bit-identically. MTP/next-token drafting, partial per-layer offload, paged KV, slot
-snapshots, speculative decoding, and vision are still deferred; the loader rejects those
-options explicitly instead of silently ignoring them.
+bit-identically. CPU speculative decoding (prompt-lookup / draft GGUF) is supported;
+MTP/next-token block-40 drafting/execution, partial per-layer offload, paged KV, slot
+snapshots, and vision are still deferred; the loader rejects those options explicitly
+instead of silently ignoring them. See [`SPECULATION.md`](SPECULATION.md).
 
 ## Geometry and schedule
 
@@ -185,10 +186,12 @@ tokens, matching the reference prompt token count; the Eiffel prompt below rende
   `finish_reason: stop`).
 - Deferred features still fail fast with `EngineError::UnsupportedFeature` naming the
   flag: `--kv-type int8` (the runner always uses f32 KV), `--kv-page-dir` /
-  `--kv-pool-mib` / `--kv-page-kib`, `--prompt-cache-dir`, `--speculative auto|prompt|draft`
-  or `--draft-model`, GPU MoE expert format/fast-path flags, non-default GPU weight
-  formats, partial GPU layer offload (`--gpu-layers N` with `1 <= N < 40`), and the
-  snapshot/speculative-verification APIs. On the CPU-only path (`--device cpu` or
+  `--kv-pool-mib` / `--kv-page-kib`, `--prompt-cache-dir`, GPU MoE expert
+  format/fast-path flags, non-default GPU weight formats, partial GPU layer offload
+  (`--gpu-layers N` with `1 <= N < 40`), and the snapshot APIs. CPU speculative
+  decoding (`--speculative auto|prompt|draft` + `--draft-model`) is supported; the wgpu
+  hybrid runner accepts those options and falls back to standard decode. On the CPU-only
+  path (`--device cpu` or
   `--gpu-layers 0`), GPU options such as `--gpu-layers auto`/`N > 0`, explicit
   `--vram-budget-mib` and `--moe-expert-cache-mib` are also rejected. On the wgpu hybrid
   path `--vram-budget-mib` and `--moe-expert-cache-mib` are validated instead (see
@@ -307,8 +310,9 @@ in [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md).
   [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md) (dense weights, recurrent/attention state and a
   VRAM routed-expert cache on the GPU; 14 GiB PLE table lookup and small routing/selection
   steps on the CPU). Partial per-layer offload (`1 <= N < 40`) is not implemented.
-- MTP/nextn block 40 is parsed and validated but not executed; speculative decoding and
-  drafting are rejected.
+- MTP/nextn block 40 is parsed and validated but not executed; CPU speculative decoding
+  (prompt-lookup / draft GGUF) is supported while the GPU hybrid runner falls back to
+  standard decode.
 - Vision/mmproj input and image tokens are ignored (vision is deferred).
 - Paged KV, slot snapshots/persistent prompt caches and int8 KV are not implemented for this
   architecture; the runners use an in-memory f32 KV cache.

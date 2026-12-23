@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use loki_engine::config::{Device, GpuLayers, KvCacheType};
-use loki_engine::generate::{Engine, EngineOptions, GenerateRequest};
+use loki_engine::generate::{Engine, EngineOptions, GenerateRequest, LogprobsConfig, StreamEvent};
 use loki_engine::minimaxm3::{MinimaxM3Config, MinimaxM3Model, MinimaxM3Runner, ARCH};
 use loki_engine::sampler::SamplingParams;
-use loki_engine::EngineError;
+use loki_engine::{EngineError, SpeculativeMode};
 use loki_gguf::{GgmlType, GgufBuilder, GgufFile, Value};
 use serde_json::Value as JsonValue;
 
@@ -512,9 +512,6 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
     o.kv_page_dir = Some(PathBuf::from("pages"));
     assert!(bad(o).contains("paged KV cache"));
     let mut o = engine_options(128);
-    o.speculative = loki_engine::SpeculativeMode::Auto;
-    assert!(bad(o).contains("speculative decoding and DSpark"));
-    let mut o = engine_options(128);
     o.moe_expert_cache_mib = Some(loki_engine::minimaxm3::config::MAX_EXPERT_CACHE_MIB + 1);
     assert!(bad(o).contains("expert cache budget"));
     // Context capacity guard.
@@ -529,6 +526,222 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
         "{err}"
     );
     let _ = std::fs::remove_file(&snap);
+}
+
+#[test]
+fn tiny_runner_verify_batch_matches_sequential_logits() {
+    let (gguf, cfg) = tiny_gguf();
+    let gguf = Arc::new(gguf);
+    let prompt = [3u32, 7, 11, 5, 9, 2];
+    let drafts = [1u32, 4, 8, 13];
+    let n_vocab = cfg.n_vocab;
+
+    let mut seq = MinimaxM3Runner::new(
+        Arc::new(MinimaxM3Model::new(Arc::clone(&gguf), cfg.clone(), 0).unwrap()),
+        128,
+    )
+    .unwrap();
+    seq.prefill_batch(&prompt, 0, false).unwrap();
+    let mut rows = Vec::with_capacity(drafts.len() * n_vocab);
+    for (i, &tok) in drafts.iter().enumerate() {
+        let row = seq.forward_token(tok, prompt.len() + i).unwrap();
+        rows.extend_from_slice(row);
+    }
+    assert_eq!(seq.position(), prompt.len() + drafts.len());
+
+    let mut batched = MinimaxM3Runner::new(
+        Arc::new(MinimaxM3Model::new(Arc::clone(&gguf), cfg, 0).unwrap()),
+        128,
+    )
+    .unwrap();
+    batched.prefill_batch(&prompt, 0, false).unwrap();
+    let got = batched.verify_batch(&drafts, prompt.len()).unwrap();
+    assert_eq!(got.len(), drafts.len() * n_vocab);
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "batched verify rows must be bit-identical to sequential forwards"
+    );
+    assert_eq!(batched.position(), prompt.len() + drafts.len());
+
+    // Rewind to the accepted prefix (two drafts) and continue from there.
+    batched.rewind(prompt.len() + 2).unwrap();
+    assert_eq!(batched.position(), prompt.len() + 2);
+    let next = batched
+        .forward_token(drafts[2], prompt.len() + 2)
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows[2 * n_vocab..3 * n_vocab]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+
+    // Shape/position/range validation.
+    assert!(batched.verify_batch(&[], 0).is_err());
+    let pos = batched.position();
+    assert!(batched.verify_batch(&[], pos).unwrap().is_empty());
+    assert!(batched.verify_batch(&[1], 0).is_err());
+    assert!(matches!(
+        batched.verify_batch(&[n_vocab as u32], pos),
+        Err(EngineError::InvalidToken(_))
+    ));
+    let (gguf2, cfg2) = tiny_gguf();
+    let mut small = MinimaxM3Runner::new(
+        Arc::new(MinimaxM3Model::new(Arc::new(gguf2), cfg2, 0).unwrap()),
+        4,
+    )
+    .unwrap();
+    assert!(matches!(
+        small.verify_batch(&[1, 2, 3, 4, 5], 0),
+        Err(EngineError::ContextLengthExceeded { .. })
+    ));
+}
+
+#[test]
+fn tiny_engine_adapter_speculative_parity_stream_cache_and_disables() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("minimaxm3_tiny.gguf");
+    let load = |opts: EngineOptions| Engine::load(&path, opts).expect("load tiny minimax");
+    let mut base = engine_options(128);
+    base.max_slots = 1;
+    base.prompt_cache = true;
+    let plain = load(EngineOptions {
+        speculative: SpeculativeMode::Off,
+        ..base.clone()
+    });
+    let spec = load(EngineOptions {
+        speculative: SpeculativeMode::Prompt,
+        draft_max: 4,
+        ..base.clone()
+    });
+
+    let prompt = vec![1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
+    let mut params = SamplingParams::greedy(8);
+    params.ignore_eos = true;
+    let req = GenerateRequest {
+        prompt_tokens: Some(prompt.clone()),
+        ..GenerateRequest::new("", params)
+    };
+    let plain_out = plain.generate_text(&req).unwrap();
+    let spec_out = spec.generate_text(&req).unwrap();
+    assert!(
+        spec_out.stats.speculative_rounds >= 1,
+        "adapter speculative prompt-lookup did not run: {:?}",
+        spec_out.stats
+    );
+    assert!(spec_out.stats.draft_tokens_offered >= 1);
+    assert_eq!(spec_out.tokens, plain_out.tokens);
+    assert_eq!(spec_out.content, plain_out.content);
+    assert_eq!(spec_out.finish_reason, plain_out.finish_reason);
+    assert_eq!(plain_out.tokens.len(), 8);
+
+    // Streaming deltas are sequence-identical between baseline and speculative.
+    let collect_stream = |engine: &Engine, req: &GenerateRequest| -> (String, String) {
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        engine
+            .generate(req, None, |event| {
+                if let StreamEvent::Delta { text, reasoning: r } = event {
+                    if r {
+                        reasoning.push_str(&text);
+                    } else {
+                        content.push_str(&text);
+                    }
+                }
+            })
+            .unwrap();
+        (content, reasoning)
+    };
+    let plain_stream = collect_stream(&plain, &req);
+    let spec_stream = collect_stream(&spec, &req);
+    assert_eq!(spec_stream, plain_stream);
+    assert_eq!(spec_stream.0, plain_out.content);
+
+    // Prefix-cache reuse with speculation still emits identical tokens.
+    let repeat = spec.generate_text(&req).unwrap();
+    assert!(
+        repeat.stats.cached_prompt_tokens > 0,
+        "adapter speculative prompt-cache reuse failed: {:?}",
+        repeat.stats
+    );
+    assert_eq!(repeat.tokens, plain_out.tokens);
+    assert_eq!(repeat.content, plain_out.content);
+
+    // Logprobs, logit bias and non-greedy sampling disable speculation and
+    // match the baseline request exactly.
+    let mut req_lp = req.clone();
+    req_lp.logprobs = Some(LogprobsConfig { top: 2 });
+    let plain_lp = plain.generate_text(&req_lp).unwrap();
+    let spec_lp = spec.generate_text(&req_lp).unwrap();
+    assert_eq!(spec_lp.stats.speculative_rounds, 0);
+    assert_eq!(spec_lp.tokens, plain_lp.tokens);
+    assert_eq!(spec_lp.token_logprobs, plain_lp.token_logprobs);
+
+    let mut req_bias = req.clone();
+    req_bias.logit_bias = vec![(1, 0.5)];
+    let plain_bias = plain.generate_text(&req_bias).unwrap();
+    let spec_bias = spec.generate_text(&req_bias).unwrap();
+    assert_eq!(spec_bias.stats.speculative_rounds, 0);
+    assert_eq!(spec_bias.tokens, plain_bias.tokens);
+    assert_eq!(spec_bias.content, plain_bias.content);
+
+    let mut req_ng = req.clone();
+    req_ng.params.temperature = 0.7;
+    req_ng.params.seed = Some(1234);
+    req_ng.params.max_tokens = 5;
+    let plain_ng = plain.generate_text(&req_ng).unwrap();
+    let spec_ng = spec.generate_text(&req_ng).unwrap();
+    assert_eq!(spec_ng.stats.speculative_rounds, 0);
+    assert_eq!(spec_ng.tokens, plain_ng.tokens);
+    assert_eq!(spec_ng.content, plain_ng.content);
+    assert_eq!(spec_ng.finish_reason, plain_ng.finish_reason);
+
+    // Negative speculative configuration is rejected clearly at load time.
+    let mut o = base.clone();
+    o.speculative = SpeculativeMode::Draft;
+    match Engine::load(&path, o).err().unwrap() {
+        EngineError::InvalidSpeculative(msg) => {
+            assert!(msg.contains("requires --draft-model"), "{msg}");
+        }
+        other => panic!("expected InvalidSpeculative, got {other:?}"),
+    }
+    let mut o = base.clone();
+    o.speculative = SpeculativeMode::Prompt;
+    o.draft_model = Some(PathBuf::from("unused-draft.gguf"));
+    match Engine::load(&path, o).err().unwrap() {
+        EngineError::InvalidSpeculative(msg) => {
+            assert!(
+                msg.contains("cannot be combined with --speculative prompt"),
+                "{msg}"
+            );
+        }
+        other => panic!("expected InvalidSpeculative, got {other:?}"),
+    }
+    for bad in [0usize, 9usize] {
+        let mut o = base.clone();
+        o.speculative = SpeculativeMode::Prompt;
+        o.draft_max = bad;
+        match Engine::load(&path, o).err().unwrap() {
+            EngineError::InvalidSpeculative(msg) => {
+                assert!(msg.contains("draft_max must be between"), "{msg}");
+            }
+            other => panic!("expected InvalidSpeculative for draft_max {bad}, got {other:?}"),
+        }
+    }
+    let mut o = base;
+    o.speculative = SpeculativeMode::Draft;
+    o.draft_model = Some(PathBuf::from("missing-draft-model.gguf"));
+    match Engine::load(&path, o).err().unwrap() {
+        EngineError::DraftModel(msg) => {
+            assert!(msg.contains("failed to open draft model"), "{msg}")
+        }
+        other => panic!("expected DraftModel error, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

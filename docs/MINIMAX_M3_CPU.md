@@ -6,10 +6,12 @@ GGUF shard sets (`<prefix>-NNNNN-of-MMMMM.gguf`). The implementation follows the
 PyTorch `MiniMaxM3VLForCausalLM` reference and is validated against it on a tiny
 synthetic fixture plus the real 5-shard Q3_K_M checkpoint.
 
-Scope: **CPU text inference only.** DSpark drafting, the vision `mmproj`
-projector, GPU/hybrid execution, paged KV, int8 KV, slot snapshots, persistent
-prompt-cache snapshots and speculative verification are deferred and rejected
-with explicit errors.
+Scope: **CPU text inference only.** CPU speculative decoding (prompt-lookup / draft
+GGUF) is supported with batched all-row verification and O(1) state rewind. DSpark
+drafting, the vision `mmproj`
+projector, GPU/hybrid execution, paged KV, int8 KV, slot snapshots and persistent
+prompt-cache snapshots are deferred and rejected with explicit errors. See
+[`SPECULATION.md`](SPECULATION.md).
 
 ## Usage
 
@@ -257,10 +259,11 @@ host RAM pinned outside the OS file cache.
   with 5 shard entries for the real model (the `mmproj` clip GGUF and DSpark
   safetensors remain `loadable: false` with hints).
 - Rejected options (clear `minimaxm3:` errors): GPU device, GPU layer offload
-  or auto planner, speculative/DSpark drafting, persistent prompt-cache
+  or auto planner, persistent prompt-cache
   snapshots (`--prompt-cache-dir`), paged KV options, int8 KV, GPU MoE
   format/fast-path overrides, `--vram-budget-mib`, non-f16 GPU weights, and
-  oversized expert-cache budgets. In-memory prompt cache/rewind works; slot
+  oversized expert-cache budgets. Speculative options (`--speculative auto|prompt|draft`
+  + `--draft-model`) are supported on CPU; DSpark drafting is not. In-memory prompt cache/rewind works; slot
   snapshot save/restore reports `minimaxm3 slot snapshots are not implemented
   on the CPU backend`.
 
@@ -408,5 +411,6 @@ Deviations from the original design notes:
   1280, heads 16, FF 5120, patch 14, spatial merge 2, projection dim 6144, 524
   tensors F16/F32, image/video token ids 200025/200026): text-only ignores it;
   inspect marks the projector GGUF not-loadable.
-- **GPU/hybrid, paged KV, int8 KV, snapshots, speculative verification** and
-  quantized indexer caching are deferred (see rejected options above).
+- **GPU/hybrid, paged KV, int8 KV, snapshots, DSpark drafting** and
+  quantized indexer caching are deferred (see rejected options above). CPU
+  prompt-lookup/draft-GGUF speculation, including batched verification, is supported.

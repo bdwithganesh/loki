@@ -1316,18 +1316,6 @@ fn engine_load_options_generation_and_prompt_cache_fallback() {
         ),
         ("kv_pool_mib", Box::new(|o| o.kv_pool_mib = Some(16))),
         ("kv_page_kib", Box::new(|o| o.kv_page_kib = Some(64))),
-        (
-            "speculative prompt",
-            Box::new(|o| o.speculative = loki_engine::SpeculativeMode::Prompt),
-        ),
-        (
-            "speculative auto",
-            Box::new(|o| o.speculative = loki_engine::SpeculativeMode::Auto),
-        ),
-        (
-            "draft model",
-            Box::new(|o| o.draft_model = Some(PathBuf::from("unused-draft.gguf"))),
-        ),
         ("moe cache", Box::new(|o| o.moe_expert_cache_mib = Some(1))),
         (
             "moe format",
@@ -2807,4 +2795,114 @@ fn real_muse_glimmer_gpu_greedy_and_speed() {
         assert_eq!(chat_out.tokens, REAL_FRANCE_CHAT_GREEDY_TOKENS);
         assert_eq!(chat_out.finish_reason, FinishReason::Length);
     }
+}
+
+#[test]
+fn muse_verify_batch_matches_sequential_rows_and_rewinds() {
+    let spec = TinySpec::main();
+    let n_vocab = spec.n_vocab;
+    let prompt = [1u32, 2, 3, 4];
+    let drafts = [5u32, 6, 7];
+
+    let mut seq = tiny_runner(&spec, 128);
+    seq.prefill_batch(&prompt, 0, false).unwrap();
+    let mut rows = Vec::new();
+    for (i, &d) in drafts.iter().enumerate() {
+        rows.extend_from_slice(seq.forward_token(d, prompt.len() + i).unwrap());
+    }
+    assert_eq!(seq.position(), prompt.len() + drafts.len());
+
+    let mut batched = tiny_runner(&spec, 128);
+    batched.prefill_batch(&prompt, 0, false).unwrap();
+    let got = batched.verify_batch(&drafts, prompt.len()).unwrap();
+    assert_eq!(got.len(), drafts.len() * n_vocab);
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(batched.position(), prompt.len() + drafts.len());
+
+    batched.rewind(prompt.len() + 2).unwrap();
+    assert_eq!(batched.position(), prompt.len() + 2);
+    let next = batched
+        .forward_token(drafts[2], prompt.len() + 2)
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows[2 * n_vocab..3 * n_vocab]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+
+    let pos = batched.position();
+    assert!(batched.verify_batch(&[], 0).is_err());
+    assert!(batched.verify_batch(&[], pos).unwrap().is_empty());
+    assert!(matches!(
+        batched.verify_batch(&[n_vocab as u32], pos),
+        Err(EngineError::InvalidToken(_))
+    ));
+    let mut small = tiny_runner(&spec, 2);
+    assert!(matches!(
+        small.verify_batch(&[1, 2, 3], 0),
+        Err(EngineError::ContextLengthExceeded { .. })
+    ));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn muse_gpu_adapter_speculative_falls_back_to_standard_decode() {
+    let spec = TinySpec::main();
+    let goldens: serde_json::Value = serde_json::from_str(TINY_GOLDENS).unwrap();
+    let prompt = json_u32s(&goldens["main"]["cases"]["prompt"]["prompt"]);
+    let golden_greedy = json_u32s(&goldens["main"]["cases"]["prompt"]["greedy"]);
+    let file = temp_gguf(&tiny_gguf_bytes(&spec), "gpu-spec-fallback");
+    let base = EngineOptions {
+        context_size: Some(128),
+        device: Device::Gpu,
+        max_slots: 1,
+        prompt_cache: false,
+        gpu_layers: GpuLayers::All,
+        ..EngineOptions::default()
+    };
+    let plain = match Engine::load(&file.path, base.clone()) {
+        Ok(engine) => engine,
+        Err(e) if is_gpu_unavailable(&e) => {
+            eprintln!("skipping muse_gpu_adapter_speculative_falls_back_to_standard_decode: {e}");
+            return;
+        }
+        Err(e) => panic!("tiny muse GPU load failed: {e}"),
+    };
+    let spec_engine = Engine::load(
+        &file.path,
+        EngineOptions {
+            speculative: loki_engine::SpeculativeMode::Prompt,
+            draft_max: 4,
+            ..base
+        },
+    )
+    .expect("GPU adapter must accept speculative options and fall back");
+    assert!(
+        spec_engine.info().backend.starts_with("gpu (muse-glimmer")
+            || spec_engine
+                .info()
+                .backend
+                .starts_with("hybrid (muse-glimmer"),
+        "unexpected backend: {}",
+        spec_engine.info().backend
+    );
+    let steps = golden_greedy.len();
+    let (plain_tokens, _) = run_greedy(&plain, &prompt, steps);
+    let mut req = GenerateRequest::new("", SamplingParams::greedy(steps));
+    req.prompt_tokens = Some(prompt.clone());
+    let out = spec_engine
+        .generate_text(&req)
+        .expect("spec fallback generate");
+    assert_eq!(out.tokens, plain_tokens);
+    assert_eq!(out.tokens, golden_greedy);
+    assert_eq!(
+        out.stats.speculative_rounds, 0,
+        "GPU adapter without speculative verification must run standard decode"
+    );
 }

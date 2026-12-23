@@ -144,9 +144,10 @@ phase/layer/context, never an uncaptured-error panic.
 - Still rejected on both CPU and GPU paths: `--kv-type int8` (the runner keeps
   an f32 KV cache and reports `kv_type = "f32"`), paged KV
   (`--kv-page-dir*`), persistent prompt caches (`--prompt-cache-dir`),
-  speculative decoding / draft models / DFlash2, MoE expert-cache/format/
+  DFlash2, MoE expert-cache/format/
   fast-path flags, slot snapshots (`POST /slots/{id}?action=save|restore`),
-  vision `mmproj` extraction, and non-GGUF HF mapping. `loki-cli` removed all
+  vision `mmproj` extraction, and non-GGUF HF mapping. Speculative options are
+  accepted on GPU/hybrid and fall back to standard decode (CPU implements them). `loki-cli` removed all
   GPU-capable architectures (`qwen4exp`, `mimo2`, `muse-glimmer`, `deepseek_v41`,
   `glm5-next`) from the explicit `--gpu-layers` guard; only `minimaxm31_sakura`
   remains CPU-only.
@@ -338,8 +339,9 @@ Honest reading / roofline:
 - **Hybrid CPU tail** costs ~10-15% of total time per layer at 50/52 split;
   raising `--vram-budget-mib` fits more GPU layers (use cautiously with display
   memory) and lowering `--ctx-size` reduces KV.
-- **Deferred features unchanged**: vision `mmproj`, DFlash2 drafting,
-  speculative verification, paged KV, slot snapshots/persistent prompt caches,
+- **Deferred features unchanged**: vision `mmproj`, DFlash2 drafting/execution,
+  paged KV, slot snapshots/persistent prompt caches,
   int8/F16 KV, native ATEM output parsing and HF SafeTensors/PyTorch mapping
-  remain deferred/rejected. `loki info`/`tokenize` use the CPU validation probe
+  remain deferred/rejected. CPU prompt-lookup/draft-GGUF speculative decoding is
+  supported; GPU/hybrid speculative verification falls back to standard decode. `loki info`/`tokenize` use the CPU validation probe
   and do not report the GPU layout; use `run`/`serve`/`Engine::load`.
