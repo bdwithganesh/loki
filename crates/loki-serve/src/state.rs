@@ -680,19 +680,37 @@ pub fn spawn_model_load(
             low_memory: state.config().low_memory,
         };
         let extras = state.config().deepseek.clone();
-        match Engine::load_with_engram(&model_path, options, &extras) {
+        let load = || Engine::load_with_engram(&model_path, options, &extras);
+        match without_panic(load) {
             Ok(engine) => {
                 state.set_engine(engine);
                 // Dropping `tx` without sending signals success to the server loop.
             }
-            Err(err) => {
-                let message = err.to_string();
+            Err(message) => {
                 state.set_error(message.clone());
                 let _ = tx.send(message);
             }
         }
     });
     rx
+}
+
+/// The result of `load`, whose panics are errors like all others: without one the
+/// server would answer for ever that the model is still loading.
+fn without_panic<T, E: std::fmt::Display>(
+    load: impl FnOnce() -> Result<T, E>,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)) {
+        Ok(result) => result.map_err(|err| err.to_string()),
+        Err(payload) => {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown reason");
+            Err(format!("internal error: {reason}"))
+        }
+    }
 }
 
 pub fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
@@ -775,6 +793,15 @@ pub fn busy_response(anthropic: bool, rid: &RequestId) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_while_loading_is_an_error() {
+        let failed = without_panic(|| -> Result<(), String> { panic!("no {}", "memory") });
+        assert_eq!(failed.unwrap_err(), "internal error: no memory");
+        let refused = without_panic(|| Err::<(), _>("not a model"));
+        assert_eq!(refused.unwrap_err(), "not a model");
+        assert_eq!(without_panic(|| Ok::<_, String>(1)), Ok(1));
+    }
 
     #[test]
     fn server_config_low_memory_defaults_and_roundtrip() {
