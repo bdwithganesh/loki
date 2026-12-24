@@ -6,6 +6,7 @@
 //! larger buffers in host-visible memory, which the kernels read in place over
 //! PCIe, and gives them back when the next conversation starts.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::context::{gib, require_host_memory};
@@ -13,6 +14,28 @@ use crate::EngineError;
 
 /// Error scopes belong to the device, not to a thread: one runner at a time.
 static RESIZING: Mutex<()> = Mutex::new(());
+
+/// The command buffers of a pass over many layers that wait in the queue of the GPU.
+///
+/// It should never have to wait for the next one. But Windows resets a GPU after two
+/// seconds, and what counts is all the work in the queue: a long prompt that fills it
+/// fails even if every command buffer takes only milliseconds.
+#[derive(Default)]
+pub(crate) struct InFlight(VecDeque<wgpu::SubmissionIndex>);
+
+impl InFlight {
+    const MOST: usize = 4;
+
+    /// Add the last submission. Waits for an earlier one if there are too many.
+    pub(crate) fn push(&mut self, device: &wgpu::Device, submission: wgpu::SubmissionIndex) {
+        self.0.push_back(submission);
+        if self.0.len() > Self::MOST {
+            if let Some(first) = self.0.pop_front() {
+                let _ = device.poll(wgpu::Maintain::WaitForSubmissionIndex(first));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Placement {

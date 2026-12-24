@@ -27,6 +27,7 @@ use crate::gpu::QUANT_SEGMENTS_WGSL;
 use crate::gpu_awake::GpuKeepAwake;
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_gemm::{with_products, Groups};
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::{ExpertStream, OnDemand};
 use crate::host_experts::{
@@ -1000,7 +1001,8 @@ struct Mimo2Pipelines {
     /// One pipeline per entry of [`GEMV4_LANES`].
     gemv4_q8: [wgpu::ComputePipeline; 3],
     /// Many tokens at once; see [`GEMM_MIN_ROWS`].
-    gemm_q8: wgpu::ComputePipeline,
+    /// For both sizes of [`Groups`].
+    gemm_q8: [wgpu::ComputePipeline; 2],
     embed_f32: wgpu::ComputePipeline,
     embed_q8: wgpu::ComputePipeline,
     rmsnorm: wgpu::ComputePipeline,
@@ -1220,13 +1222,20 @@ fn build_pipelines(device: &wgpu::Device, layouts: &Mimo2Layouts) -> Mimo2Pipeli
             include_str!("../shaders/mimo2_gemv_q8.wgsl"),
             "main",
         ),
-        gemm_q8: make_pipeline(
-            device,
-            &layouts.gemv_layout,
-            "mimo2-gemm-q8",
-            include_str!("../shaders/gemm_q8_0.wgsl"),
-            "main",
-        ),
+        gemm_q8: Groups::ALL.map(|groups| {
+            let source = with_products(
+                &[("matrix", "q8_0", "vector")],
+                groups,
+                include_str!("../shaders/gemm_q8_0.wgsl"),
+            );
+            make_pipeline(
+                device,
+                &layouts.gemv_layout,
+                "mimo2-gemm-q8",
+                &source,
+                "main",
+            )
+        }),
         gemv4_q8: GEMV4_LANES.map(|lanes| {
             make_pipeline(
                 device,
@@ -1384,7 +1393,7 @@ enum GemvKind {
     Q8Rows4,
 }
 
-/// Smaller matrices do not fill the GPU with the workgroups of `gemm_q8_0.wgsl`.
+/// Smaller matrices do not fill the GPU with the workgroups of `gpu_gemm.rs`.
 const GEMM_MIN_ROWS: u32 = 256;
 
 /// Workgroup widths of the four-row Q8_0 kernel.
@@ -6014,10 +6023,12 @@ fn encode_gemv_batch<'a>(
     many: bool,
 ) {
     if many && op.kind == GemvKind::Q8Rows4 && op.rows >= GEMM_MIN_ROWS {
-        // 64 rows and 16 tokens per workgroup.
-        pass.set_pipeline(&shared.pipelines.gemm_q8);
+        let rows = op.rows as usize;
+        let groups = Groups::of(rows, n_tokens);
+        pass.set_pipeline(&shared.pipelines.gemm_q8[groups as usize]);
         pass.set_bind_group(0, &op.bg, &[]);
-        pass.dispatch_workgroups((n_tokens as u32).div_ceil(16), op.rows.div_ceil(64), 1);
+        let (x, y, z) = groups.grid(n_tokens, rows, 1);
+        pass.dispatch_workgroups(x, y, z);
         return;
     }
     let pipeline = match op.kind {

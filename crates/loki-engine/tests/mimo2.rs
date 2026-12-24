@@ -329,7 +329,6 @@ fn mimo2_quantized_synthetic_gpu_parity_and_hybrid() {
     }
     println!("mimo2 quantized GPU vs CPU max abs logit diff: {max_diff:e}");
     assert!(max_diff < 5e-2, "quantized GPU vs CPU max diff {max_diff}");
-    // GPU determinism.
     gpu.reset();
     let batch = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
     let batch_vs_seq = max_abs_diff(&batch, &last_seq);
@@ -343,12 +342,12 @@ fn mimo2_quantized_synthetic_gpu_parity_and_hybrid() {
     );
     assert!(batch_vs_cpu < 5e-2, "batched prefill vs CPU {batch_vs_cpu}");
     assert_eq!(argmax(&batch), argmax(&last_seq));
+    // How the CPU and the GPU divide the experts depends on how fast they were before,
+    // so the last bits may differ.
     gpu.reset();
     let again = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
-    assert_eq!(
-        batch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        again.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-    );
+    let again_vs_batch = max_abs_diff(&again, &batch);
+    assert!(again_vs_batch < 1e-5, "second prefill {again_vs_batch}");
     // Hybrid splits (2 GPU layers + 1 CPU tail, 1 GPU + 2 CPU).
     for split in 1..cfg.text_layers {
         let mut hyb = Mimo2HybridRunner::new(Arc::clone(&gguf), cfg.clone(), 16, split, None, None)

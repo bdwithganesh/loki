@@ -14,8 +14,8 @@ use super::{
 };
 use crate::config::KvCacheType;
 use crate::gpu_attention::{self, AttendParams, QUERIES};
-use crate::gpu_context::{Placement, Resize};
-use crate::gpu_gemm::{self, GROUP_ROWS, GROUP_TOKENS};
+use crate::gpu_context::{InFlight, Placement, Resize};
+use crate::gpu_gemm::{self, Groups};
 use crate::EngineError;
 
 /// Most tokens that go through the layers together.
@@ -29,8 +29,8 @@ pub(super) const WORTH_TOKENS: usize = 24;
 const PRODUCTS_PER_SUBMIT: u64 = 1 << 34;
 
 pub(super) struct PromptPipelines {
-    /// For each kind of weights.
-    matrix: Vec<wgpu::ComputePipeline>,
+    /// For each kind of weights, for few and for many rows.
+    matrix: Vec<[wgpu::ComputePipeline; 2]>,
     gate: wgpu::ComputePipeline,
     attend: wgpu::ComputePipeline,
     /// Tokens per workgroup of `attend`.
@@ -45,7 +45,7 @@ enum Grid {
     /// The columns of the grid; the rows are the tokens.
     TokenRows(u32),
     /// Rows of a matrix; the columns are blocks of tokens.
-    Matrix(u32),
+    Matrix(usize, Groups),
     /// Key/value heads, and tokens per workgroup.
     Attention(u32, usize),
     Fixed(u32),
@@ -57,10 +57,10 @@ impl Grid {
         match self {
             Self::PerToken(each) => (each * rows, 1),
             Self::TokenRows(columns) => (columns, rows),
-            Self::Matrix(rows) => (
-                div_ceil(tokens, GROUP_TOKENS),
-                rows.div_ceil(GROUP_ROWS as u32),
-            ),
+            Self::Matrix(rows, groups) => {
+                let (tokens, rows, _) = groups.grid(tokens, rows, 1);
+                (tokens, rows)
+            }
             Self::Attention(heads, batch) => (heads, div_ceil(tokens, batch)),
             Self::Fixed(columns) => (columns, 1),
         }
@@ -70,8 +70,8 @@ impl Grid {
 #[derive(Clone, Copy)]
 enum Kernel {
     Embed,
-    /// With the index of the pipeline.
-    Matrix(usize),
+    /// With the index of the kind of weights.
+    Matrix(usize, Groups),
     Gate,
     Norm,
     ResNorm,
@@ -137,8 +137,7 @@ pub(super) struct LongPrompt {
     bindings: Vec<wgpu::BindGroup>,
     /// Products per token and layer.
     products: u64,
-    /// The previous chunk, to keep no more than two in the queue of the GPU.
-    submitted: Option<wgpu::SubmissionIndex>,
+    in_flight: InFlight,
 }
 
 /// Where the parts of the scratch buffer begin, in floats.
@@ -187,9 +186,10 @@ impl GpuShared {
 
     fn prompt_pipelines(&self) -> PromptPipelines {
         let cfg = &self.cfg;
-        let matrices = |kind: &str| {
+        let matrices = |kind: &str, groups: Groups| {
             gpu_gemm::with_products(
                 &[("matrix", kind, "vector")],
+                groups,
                 include_str!("../shaders/prompt_matrix.wgsl"),
             )
         };
@@ -208,9 +208,9 @@ impl GpuShared {
         PromptPipelines {
             matrix: kinds
                 .iter()
-                .map(|[kind]| pipeline(&matrices(kind), "matrix"))
+                .map(|[kind]| Groups::ALL.map(|groups| pipeline(&matrices(kind, groups), "matrix")))
                 .collect(),
-            gate: pipeline(&matrices(kinds[0][0]), "gate"),
+            gate: pipeline(&matrices(kinds[0][0], Groups::Small), "gate"),
             attend: pipeline(&attention, "attend"),
             batch,
         }
@@ -267,6 +267,7 @@ impl GpuShared {
 
         let align = self.device.limits().min_uniform_buffer_offset_alignment as usize;
         let mut plan = Plan {
+            tokens,
             params: Vec::new(),
             stride: align.max(64),
             keys: Vec::new(),
@@ -343,7 +344,7 @@ impl GpuShared {
             copy_last,
             bindings,
             products: (e * (q_dim + 2 * kv_dim + o_dim + 3 * ff)) as u64,
-            submitted: None,
+            in_flight: InFlight::default(),
         })
     }
 
@@ -497,7 +498,7 @@ impl GpuShared {
         let shared = &self.batch_pipelines;
         match kernel {
             Kernel::Embed => &shared.embed,
-            Kernel::Matrix(kind) => &own.matrix[kind],
+            Kernel::Matrix(kind, groups) => &own.matrix[kind][groups as usize],
             Kernel::Gate => &own.gate,
             Kernel::Norm => &shared.rmsnorm,
             Kernel::ResNorm => &shared.resnorm,
@@ -535,6 +536,8 @@ fn resize_uniform(device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> w
 
 /// Parameters and bindings of the operations planned so far.
 struct Plan {
+    /// Tokens of a full chunk.
+    tokens: usize,
     params: Vec<u8>,
     stride: usize,
     keys: Vec<Bindings>,
@@ -562,13 +565,13 @@ impl Plan {
         to: u32,
         bias: Option<u32>,
     ) -> Op {
-        let params = matrix_params(shape, from, to, bias);
-        let grid = Grid::Matrix(params.rows);
+        let [rows, _] = shape;
+        let groups = Groups::of(rows, self.tokens);
         self.op(
-            Kernel::Matrix(kernel),
+            Kernel::Matrix(kernel, groups),
             Bindings::Weight(weight),
-            grid,
-            params,
+            Grid::Matrix(rows, groups),
+            matrix_params(shape, from, to, bias),
         )
     }
 
@@ -608,11 +611,6 @@ impl LongPrompt {
         let n_embd = shared.cfg.n_embd;
         let all = input.tokens(n_embd);
         let tokens = all.min(self.tokens);
-        if let Some(previous) = self.submitted.take() {
-            let _ = shared
-                .device
-                .poll(wgpu::Maintain::WaitForSubmissionIndex(previous));
-        }
         let state = BatchState {
             start_pos: start as u32,
             tokens: tokens as u32,
@@ -634,6 +632,7 @@ impl LongPrompt {
             let descriptor = wgpu::CommandEncoderDescriptor { label };
             shared.device.create_command_encoder(&descriptor)
         };
+        let mut in_flight = std::mem::take(&mut self.in_flight);
         let mut encoder = new_encoder();
         let mut products = 0;
         for ops in &self.layers {
@@ -644,14 +643,16 @@ impl LongPrompt {
             if products >= PRODUCTS_PER_SUBMIT {
                 products = 0;
                 let full = std::mem::replace(&mut encoder, new_encoder());
-                queue.submit(Some(full.finish()));
+                let submission = queue.submit(Some(full.finish()));
+                in_flight.push(&shared.device, submission);
             }
         }
         if need_last_logits && tokens == all {
             self.encode(&mut encoder, shared, &self.copy_last, tokens);
             finish(&mut encoder);
         }
-        self.submitted = Some(queue.submit(Some(encoder.finish())));
+        in_flight.push(&shared.device, queue.submit(Some(encoder.finish())));
+        self.in_flight = in_flight;
         tokens
     }
 

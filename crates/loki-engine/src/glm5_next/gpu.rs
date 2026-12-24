@@ -45,7 +45,7 @@ use crate::gpu::{
 use crate::gpu_awake::GpuKeepAwake;
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
-use crate::gpu_gemm::{self, DenseParams};
+use crate::gpu_gemm::{self, DenseParams, Groups};
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::OnDemand;
 use crate::host_experts::{
@@ -276,16 +276,17 @@ impl DenseKind {
     }
 
     /// Kernel for the vectors of many tokens.
-    fn gemm_entry(self) -> &'static str {
-        match self {
-            DenseKind::F32 => "gemm_f32",
-            DenseKind::Q8_0 => "gemm_q8_0",
-            DenseKind::Q3K => "gemm_q3k",
-            DenseKind::Q4K => "gemm_q4k",
-            DenseKind::Q6K => "gemm_q6k",
-            DenseKind::Iq3Xxs => "gemm_iq3_xxs",
-            DenseKind::Iq4Xs => "gemm_iq4_xs",
-        }
+    fn gemm_entry(self, groups: Groups) -> &'static str {
+        let entries = match self {
+            DenseKind::F32 => ["gemm_f32", "gemm_large_f32"],
+            DenseKind::Q8_0 => ["gemm_q8_0", "gemm_large_q8_0"],
+            DenseKind::Q3K => ["gemm_q3k", "gemm_large_q3k"],
+            DenseKind::Q4K => ["gemm_q4k", "gemm_large_q4k"],
+            DenseKind::Q6K => ["gemm_q6k", "gemm_large_q6k"],
+            DenseKind::Iq3Xxs => ["gemm_iq3_xxs", "gemm_large_iq3_xxs"],
+            DenseKind::Iq4Xs => ["gemm_iq4_xs", "gemm_large_iq4_xs"],
+        };
+        entries[groups as usize]
     }
 
     /// Whether [`Self::gemm_entry`] handles matrices of this shape.
@@ -1465,7 +1466,7 @@ const GEMM_MIN_TOKENS: u32 = 8;
 
 /// The binding layout of this backend for the kernels of `gpu_gemm.rs`.
 const GEMM_BINDINGS: &str = "
-@group(0) @binding(1) var<storage, read_write> B0: array<u32>;
+@group(0) @binding(1) var<storage, read_write> B0: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> X: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> Y: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> TABLES: array<u32>;
@@ -1711,11 +1712,12 @@ impl<'a> Batch<'a> {
         };
         let (s, d) = (self.scratch, &self.shared.dummy);
         let tables = &self.shared.gemm_tables;
+        let groups = Groups::of(rows * heads, self.len as usize);
         self.dispatch(
-            kind.gemm_entry(),
+            kind.gemm_entry(groups),
             bytemuck::cast_slice(&[p]),
             [weight, s, s, tables, d, d, d, d],
-            gpu_gemm::dense_grid(self.len as usize, rows, heads),
+            groups.grid(self.len as usize, rows, heads),
         );
         true
     }
@@ -3691,15 +3693,18 @@ impl Glm5NextGpuShared {
         for entry in GEMV4_ENTRIES {
             pipes.insert(entry, make_pipe(&device, &layout, &gemv4_module, entry));
         }
-        for w in &dense {
-            let entry = w.kind.gemm_entry();
+        let gemms = dense
+            .iter()
+            .flat_map(|w| Groups::ALL.map(|groups| (w.kind, groups)));
+        for (kind, groups) in gemms {
+            let entry = kind.gemm_entry(groups);
             if pipes.contains_key(entry) {
                 continue;
             }
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(entry),
                 source: wgpu::ShaderSource::Wgsl(
-                    gpu_gemm::dense(w.kind.label(), GEMM_BINDINGS).into(),
+                    gpu_gemm::dense(kind.label(), groups, GEMM_BINDINGS).into(),
                 ),
             });
             pipes.insert(entry, make_pipe(&device, &layout, &module, "dense"));

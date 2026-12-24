@@ -21,7 +21,7 @@ use crate::gpu::{
     GEMV4_LANES,
 };
 use crate::gpu_awake::{Awake, GpuKeepAwake};
-use crate::gpu_gemm::{self, DenseParams};
+use crate::gpu_gemm::{self, DenseParams, Groups};
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::{ExpertStream, OnDemand};
 use crate::host_experts::{HostExperts, RoutedExpert, MAX_PROMPT_CHUNK};
@@ -39,7 +39,7 @@ const PARAMS_STRIDE: usize = 256;
 const PARAMS_BYTES: u64 = std::mem::size_of::<DenseParams>() as u64;
 /// Bindings of [`gpu_gemm::dense`] in the bind groups of this module.
 const GEMM_BINDINGS: &str = "
-@group(0) @binding(1) var<storage, read_write> B0: array<u32>;
+@group(0) @binding(1) var<storage, read_write> B0: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> X: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> Y: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> TABLES: array<u32>;
@@ -229,8 +229,8 @@ pub(crate) struct DenseGpu {
     matrices: Vec<Matrix>,
     layers: Vec<LayerWeights>,
     head: usize,
-    /// Kernels of [`gpu_gemm::dense`] per kind of weights.
-    gemm: Vec<(&'static str, usize)>,
+    /// Kernels of [`gpu_gemm::dense`] per kind of weights and division.
+    gemm: Vec<((&'static str, Groups), usize)>,
     op_bindings: wgpu::BindGroup,
     attention: Option<AttentionKernels>,
     norms: wgpu::Buffer,
@@ -710,9 +710,11 @@ impl DenseGpu {
         }
         let mut gemm = Vec::new();
         for kind in kinds {
-            let module = module("loki-minimaxm3-gemm", gpu_gemm::dense(kind, GEMM_BINDINGS));
-            gemm.push((kind, pipelines.len()));
-            pipelines.push(pipeline(&module, "dense"));
+            for groups in Groups::ALL {
+                let source = gpu_gemm::dense(kind, groups, GEMM_BINDINGS);
+                gemm.push(((kind, groups), pipelines.len()));
+                pipelines.push(pipeline(&module("loki-minimaxm3-gemm", source), "dense"));
+            }
         }
         let attention = AttentionKernels::new(device, cfg, &mut pipelines);
         Ok(Self {
@@ -841,9 +843,10 @@ impl Planner<'_> {
         let weights = &gpu.matrices[matrix];
         let (rows, cols) = (weights.rows, weights.cols);
         let (x, y) = (x as u32, y as u32);
-        let gemm = gpu.gemm.iter().find(|(kind, _)| *kind == weights.kind);
+        let wanted = (weights.kind, Groups::of(rows as usize, tokens));
+        let gemm = gpu.gemm.iter().find(|(key, _)| *key == wanted);
         let (pipeline, params, groups) = match gemm {
-            Some(&(_, pipeline)) if tokens >= GEMM_MIN_TOKENS => {
+            Some(&((_, groups), pipeline)) if tokens >= GEMM_MIN_TOKENS => {
                 let params = DenseParams {
                     rows,
                     cols,
@@ -856,7 +859,7 @@ impl Planner<'_> {
                     head_words: 0,
                     padding: [0; 3],
                 };
-                let groups = gpu_gemm::dense_grid(tokens, rows as usize, 1);
+                let groups = groups.grid(tokens, rows as usize, 1);
                 (
                     pipeline,
                     self.params(bytemuck::cast_slice(&[params])),

@@ -76,25 +76,36 @@ fn bias(offset: u32, quad: u32, rows: u32) -> vec4<f32> {
 // Add up the products of this lane for the tokens at `x`, `cols` apart.
 fn multiply_NAME(lane: u32, quad: u32, cols: u32, x: u32, count: u32) {
     let rb = rows_KIND(0u, vec4<u32>(quad * 4u) + vec4<u32>(0u, 1u, 2u, 3u), cols);
-    for (var t: u32 = 0u; t < TOKENS; t = t + 1u) {
-        total[t] = vec4<f32>(0.0);
-    }
-    for (var s: u32 = lane; s < cols / 32u; s = s + LANES) {
-        let h0 = NAME_head_KIND(rb.x, s);
-        let h1 = NAME_head_KIND(rb.y, s);
-        let h2 = NAME_head_KIND(rb.z, s);
-        let h3 = NAME_head_KIND(rb.w, s);
-        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-            let w0 = NAME_four_KIND(h0, k);
-            let w1 = NAME_four_KIND(h1, k);
-            let w2 = NAME_four_KIND(h2, k);
-            let w3 = NAME_four_KIND(h3, k);
-            for (var t: u32 = 0u; t < count; t = t + 1u) {
-                let v = X[(x + t * cols) / 4u + s * 8u + k];
-                total[t] += vec4<f32>(dot(w0, v), dot(w1, v), dot(w2, v), dot(w3, v));
+    var sums: array<vec4<f32>, TOKENS>;
+    // Every lane takes halves of chunks: whole ones take fewer loads, but the memory is
+    // the limit here, and it needs many of them at the same time.
+    let steps = NAME_SPAN_KIND;
+    for (var i: u32 = lane; i < cols / (16u * steps); i = i + LANES) {
+        let s = i / 2u * NAME_SPAN_KIND;
+        let start = i % 2u * steps;
+        var h0 = NAME_head_KIND(rb.x, s, start);
+        var h1 = NAME_head_KIND(rb.y, s, start);
+        var h2 = NAME_head_KIND(rb.z, s, start);
+        var h3 = NAME_head_KIND(rb.w, s, start);
+        for (var step: u32 = start; step < start + steps; step = step + 1u) {
+            NAME_load_KIND(&h0, step);
+            NAME_load_KIND(&h1, step);
+            NAME_load_KIND(&h2, step);
+            NAME_load_KIND(&h3, step);
+            for (var c: u32 = 0u; c < 4u; c = c + 1u) {
+                let columns = transpose(mat4x4<f32>(
+                    NAME_four_KIND(h0, c), NAME_four_KIND(h1, c),
+                    NAME_four_KIND(h2, c), NAME_four_KIND(h3, c)));
+                let at = x / 4u + s * 8u + NAME_part_KIND(step) * 4u + c;
+                for (var t: u32 = 0u; t < count; t = t + 1u) {
+                    let v = X[at + t * cols / 4u];
+                    sums[t] = fma(columns[3], v.wwww, fma(columns[2], v.zzzz,
+                        fma(columns[1], v.yyyy, fma(columns[0], v.xxxx, sums[t]))));
+                }
             }
         }
     }
+    total = sums;
 }
 
 // ==== matvec ====
@@ -203,6 +214,16 @@ fn main(
     let i = wg.x * 256u + lane;
     if (i * 4u < p.n_embd) {
         let rb = rows_KIND(0u, vec4<u32>(token_id(wg.y)), p.n_embd).x;
-        X[(p.out_off + wg.y * p.n_embd) / 4u + i] = a_four_KIND(a_head_KIND(rb, i / 8u), i % 8u);
+        let part = i / 4u % (2u * a_SPAN_KIND);
+        var head = a_head_KIND(rb, i / (8u * a_SPAN_KIND) * a_SPAN_KIND, 0u);
+        var step = 0u;
+        loop {
+            a_load_KIND(&head, step);
+            if (a_part_KIND(step) == part) {
+                break;
+            }
+            step = step + 1u;
+        }
+        X[(p.out_off + wg.y * p.n_embd) / 4u + i] = a_four_KIND(head, i % 4u);
     }
 }

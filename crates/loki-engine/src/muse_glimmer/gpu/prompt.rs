@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use super::*;
+use crate::gpu_context::InFlight;
 use crate::gpu_gemm::{self, DenseParams, Division};
 
 /// Tokens per pass.
@@ -22,7 +23,7 @@ const OPS_PER_LAYER: usize = 24;
 const MATRIX_BINDINGS: &str = "
 @group(0) @binding(1) var<storage, read_write> X: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> TABLES: array<u32>;
-@group(0) @binding(3) var<storage, read> B0: array<u32>;
+@group(0) @binding(3) var<storage, read> B0: array<vec4<u32>>;
 ";
 
 /// Parameters of `muse_prompt.wgsl`.
@@ -83,8 +84,7 @@ pub(super) struct PromptPass {
     plain: wgpu::BindGroup,
     /// Matrices of each layer in [`GpuLayer::matrices`] order.
     weights: Vec<Vec<wgpu::BindGroup>>,
-    /// The previous chunk, to keep no more than two in the queue of the GPU.
-    submitted: Option<wgpu::SubmissionIndex>,
+    in_flight: InFlight,
 }
 
 impl MatrixKind {
@@ -98,11 +98,11 @@ impl MatrixKind {
     }
 }
 
-fn division(matrix: &GpuMatrix, rows: usize) -> Option<Division> {
+fn division(matrix: &GpuMatrix, rows: usize, tokens: usize) -> Option<Division> {
     // The matrices of a buffer begin at a whole word, and all vectors at a vec4.
     let aligned = rows * matrix.row_bytes % 4 == 0 && rows % 4 == 0 && matrix.cols % 4 == 0;
     let ty = matrix.kind.ggml_type();
-    Division::of(ty, rows, matrix.cols, matrix.row_bytes).filter(|_| aligned)
+    Division::of(ty, (rows, matrix.cols), matrix.row_bytes, tokens).filter(|_| aligned)
 }
 
 /// Rows of the matrices that the buffers of a layer consist of, in
@@ -139,7 +139,7 @@ impl PromptPass {
         for layer in &shared.layers {
             for (matrix, rows) in layer.matrices().zip(parts(cfg, layer)) {
                 for rows in rows {
-                    divisions.push((matrix.kind, division(matrix, rows)));
+                    divisions.push((matrix.kind, division(matrix, rows, tokens)));
                 }
             }
         }
@@ -195,13 +195,15 @@ impl PromptPass {
         };
         let mut matrices = HashMap::new();
         for (kind, division) in divisions {
-            let division = division.expect("checked above");
-            matrices.entry((kind.index(), division)).or_insert_with(|| {
-                let weights = gpu_gemm::kind(kind.ggml_type()).expect("has a division");
-                let source = division.source(weights, MATRIX_BINDINGS);
-                let module = module(&source.replace("Y[", "X["));
-                make_pipeline(device, &layout, "muse-prompt-matrix", &module, "dense")
-            });
+            let division: Division = division.expect("checked above");
+            for division in division.variants() {
+                matrices.entry((kind.index(), division)).or_insert_with(|| {
+                    let weights = gpu_gemm::kind(kind.ggml_type()).expect("has a division");
+                    let source = division.source(weights, MATRIX_BINDINGS);
+                    let module = module(&source.replace("Y[", "X["));
+                    make_pipeline(device, &layout, "muse-prompt-matrix", &module, "dense")
+                });
+            }
         }
         let attention = gpu_attention::source(
             cfg.head_dim,
@@ -248,7 +250,7 @@ impl PromptPass {
             scratch,
             params,
             kernels,
-            submitted: None,
+            in_flight: InFlight::default(),
         })
     }
 
@@ -286,9 +288,6 @@ impl PromptPass {
         finish: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, u64) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         let (cfg, device, queue) = (&shared.cfg, &shared.device, &shared.queue);
-        if let Some(previous) = self.submitted.take() {
-            let _ = device.poll(wgpu::Maintain::WaitForSubmissionIndex(previous));
-        }
         let tokens = x.len() / cfg.n_embd;
         let at = u64::from(self.regions.x) * 16;
         queue.write_buffer(&self.scratch, at, bytemuck::cast_slice(x));
@@ -326,7 +325,8 @@ impl PromptPass {
             sent = params.data.len();
             // One layer per command buffer, so that a slow GPU stays far from the time
             // limit of the operating system.
-            self.submitted = Some(queue.submit(Some(encoder.finish())));
+            self.in_flight
+                .push(device, queue.submit(Some(encoder.finish())));
         }
         Ok(())
     }
@@ -489,7 +489,8 @@ impl<'a> Steps<'a, '_> {
     ) -> Result<(), EngineError> {
         let mut first = 0;
         for (rows, to) in parts.into_iter().zip(to) {
-            let division = division(matrix, rows).expect("checked when the kernels were made");
+            let division =
+                division(matrix, rows, self.tokens).expect("checked when the kernels were made");
             let params = DenseParams {
                 rows: rows as u32,
                 cols: matrix.cols as u32,

@@ -52,7 +52,7 @@ const KERNELS: [&str; 15] = [
 const ATTEND: &str = "attend";
 
 const DENSE_BINDINGS: &str = "
-@group(0) @binding(1) var<storage, read_write> B0: array<u32>;
+@group(0) @binding(1) var<storage, read_write> B0: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> X: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> Y: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> TABLES: array<u32>;
@@ -286,10 +286,10 @@ impl DenseKind {
         }
     }
 
-    /// The kernel for matrices of `rows` rows.
-    fn division(self, rows: usize, cols: usize) -> Option<Division> {
+    /// The kernel for matrices of `rows` rows and so many tokens.
+    fn division(self, rows: usize, cols: usize, tokens: usize) -> Option<Division> {
         let bytes = self.row_bytes(cols).ok()?;
-        Division::of(self.ty(), rows, cols, bytes)
+        Division::of(self.ty(), (rows, cols), bytes, tokens)
     }
 }
 
@@ -330,10 +330,10 @@ pub(super) fn supported(shared: &DeepSeekV41GpuShared) -> bool {
         && shared
             .dense
             .iter()
-            .all(|w| w.kind.division(w.rows, w.cols).is_some())
+            .all(|w| w.kind.division(w.rows, w.cols, 1).is_some())
         && shared.layers.iter().all(|lw| {
             let o_a = &shared.dense[lw.o_a as usize];
-            o_a.kind.division(cfg.o_lora_rank, o_a.cols).is_some()
+            o_a.kind.division(cfg.o_lora_rank, o_a.cols, 1).is_some()
         })
         && limits.max_compute_workgroup_storage_size >= gpu_gemm::WORKGROUP_BYTES
         && limits.max_compute_invocations_per_workgroup >= 256
@@ -393,9 +393,12 @@ impl LongChunk {
         });
         let whole = shared.dense.iter().map(|w| (w.kind, w.rows, w.cols));
         for (kind, rows, cols) in whole.chain(grouped) {
-            if let (Some(division), Some(name)) =
-                (kind.division(rows, cols), gpu_gemm::kind(kind.ty()))
-            {
+            let (Some(division), Some(name)) =
+                (kind.division(rows, cols, 1), gpu_gemm::kind(kind.ty()))
+            else {
+                continue;
+            };
+            for division in division.variants() {
                 dense.entry((kind, division)).or_insert_with(|| {
                     let source = division.source(name, DENSE_BINDINGS);
                     make_pipe(device, &pipeline_layout, "dense", &source, "dense")
@@ -680,7 +683,7 @@ impl<'a> Batch<'a> {
         heads: usize,
     ) {
         let weight = &self.chunk.shared.dense[id as usize];
-        let division = weight.kind.division(rows, weight.cols);
+        let division = weight.kind.division(rows, weight.cols, count * heads);
         let division = division.expect("checked by `supported`");
         let row_words = weight.kind.row_words(weight.cols).unwrap_or(0);
         let params = DenseParams {

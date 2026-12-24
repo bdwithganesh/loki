@@ -129,12 +129,18 @@ const QKV_PARAMS: &str = "struct Params { rows_q: u32, rows_k: u32, rows_v: u32,
 const EMBED_PARAMS: &str = "struct Params { n_embd: u32, out_off: u32, _p0: u32, _p1: u32, \
     _p2: u32, _p3: u32, _p4: u32, _p5: u32 };";
 
+const SOURCE: &str = include_str!("../shaders/stored_matrix.wgsl");
+
 impl Layout {
     fn source(&self, entry: &str, params: &str, kinds: &[&str]) -> String {
-        let text = include_str!("../shaders/stored_matrix.wgsl");
+        self.source_from(SOURCE, entry, params, kinds)
+    }
+
+    /// The lines of `text` may end with a carriage return, as Git writes them on Windows.
+    fn source_from(&self, text: &str, entry: &str, params: &str, kinds: &[&str]) -> String {
         let section = |name: &str| {
             let (_, after) = text
-                .split_once(&format!("// ==== {name} ====\n"))
+                .split_once(&format!("// ==== {name} ===="))
                 .expect("stored_matrix.wgsl has all sections");
             after.split_once("\n// ==== ").map_or(after, |(it, _)| it)
         };
@@ -153,7 +159,7 @@ impl Layout {
         let names = ["a", "b", "c"];
         for (name, binding) in names.iter().zip(self.matrices).take(kinds.len()) {
             out.push_str(&format!(
-                "@group(0) @binding({binding}) var<storage, read> weights_{name}: array<u32>;\n"
+                "@group(0) @binding({binding}) var<storage, read> weights_{name}: array<vec4<u32>>;\n"
             ));
         }
         let matrices: Vec<_> = names
@@ -205,7 +211,29 @@ mod tests {
 
     use super::super::prompt::tests::{model, Shape, VOCAB};
     use super::super::{GpuShared, PendingReq};
+    use super::{Layout, PARAMS, SOURCE};
     use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig, MoeFastPath};
+
+    /// A checkout with carriage returns once made every start fail.
+    #[test]
+    fn line_ends_do_not_matter() {
+        let unix = SOURCE.replace('\r', "");
+        let windows = unix.replace('\n', "\r\n");
+        let layout = Layout {
+            matrices: [1, 4, 5],
+            tokens: 1,
+        };
+        for (entry, kinds) in [("matvec", 1), ("gate_up", 2)] {
+            let kinds = &["Q4_K", "Q4_K"][..kinds];
+            let source = |text| layout.source_from(text, entry, PARAMS, kinds);
+            let with_returns = source(&windows);
+            assert!(with_returns.contains("fn main("));
+            assert_eq!(
+                with_returns.replace('\r', ""),
+                source(&unix).replace('\r', "")
+            );
+        }
+    }
 
     /// All ways to run a model with the weights of the file give the same as single
     /// tokens with the decoded weights.

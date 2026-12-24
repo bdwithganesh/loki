@@ -3,6 +3,7 @@
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 
+use crate::gpu_gemm::UNIT_BYTES;
 use crate::memory::HostMemory;
 
 const MIB: u64 = 1024 * 1024;
@@ -73,7 +74,8 @@ impl WeightBuffer {
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
-        let bytes = bytes.max(16).next_multiple_of(4);
+        // The kernels load weights in units.
+        let bytes = bytes.max(1).next_multiple_of(UNIT_BYTES as u64);
         let descriptor = wgpu::BufferDescriptor {
             label: Some(label),
             size: bytes,

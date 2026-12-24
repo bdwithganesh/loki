@@ -1,36 +1,68 @@
 // Weights of quantized rows, four at a time, for the kernels that multiply a matrix
-// with vectors. Uses `B0`, the words of the weights, and for the IQ types `TABLES`.
-// `gpu_gemm.rs` repeats the part after the marker for kernels with several matrices.
+// with vectors. Uses `B0`, the weights in units of 16 bytes, and for the IQ types
+// `TABLES`. `gpu_gemm.rs` repeats the part after the marker for kernels with several
+// matrices.
 //
-// `rows_KIND` tells where rows of a matrix at word `at` begin: counted in words, or
-// in half words for types whose rows may end within a word. `head_KIND` reads what
-// the 32 weights of segment `s` of the row at `rb` share, `four_KIND` decodes weights
-// `4 k .. 4 k + 4` of them. Quantized bits go straight into the mantissa of a float
+// What such a kernel costs is mostly the number of loads, no matter whether they get 4
+// or 16 bytes. So the weights come in chunks of `SPAN_KIND` segments of 32, whose bits
+// share as many units as possible:
+//
+//   rows_KIND  where rows of a matrix at word `at` begin: counted in words, or in half
+//              words for types whose rows may end within a word.
+//   head_KIND  begins with the chunk at segment `s` of the row at `rb`. A chunk takes
+//              `2 SPAN_KIND` steps of 16 weights; the first one will be `start`, which
+//              is zero or half of them.
+//   load_KIND  gets the bits for the next step.
+//   part_KIND  which 16 weights of the chunk these are.
+//   four_KIND  decodes weights `4 c .. 4 c + 4` of them.
+//
+// Matrices begin with a unit. Quantized bits go straight into the mantissa of a float
 // in [1, 2).
 
 struct Head {
+    // Where the streams of bits begin, in units or in half words.
     at: vec2<u32>,
-    shift: vec2<u32>,
-    // The data starts in the middle of a word.
-    odd: bool,
-    q: vec2<u32>,
-    bits: u32,
-    // Of the first and the second 16 weights.
-    scale: vec2<f32>,
-    add: vec2<f32>,
+    // The units in which the next bits of the streams begin.
+    next_a: vec4<u32>,
+    next_b: vec4<u32>,
+    // What all steps share.
+    info: vec4<u32>,
+    more: vec4<u32>,
+    first: u32,
+    d: vec2<f32>,
+    // For the 16 weights of the last step.
+    a: vec4<u32>,
+    b: vec4<u32>,
+    k: u32,
+    scale: f32,
+    add: f32,
 };
 
 const ONE: vec4<u32> = vec4<u32>(0x3f800000u);
 
-fn pick(v: vec2<f32>, k: u32) -> f32 {
-    return select(v.y, v.x, k < 4u);
+// Signed byte `i` of two words.
+fn signed_byte(v: vec2<u32>, i: u32) -> f32 {
+    return f32(bitcast<i32>(v[i >> 2u] << (24u - (i & 3u) * 8u)) >> 24u);
 }
 
-// Four signed bytes, divided by 256.
+// The 16 bytes that begin `at < 8` half words after the start of `a`, which `b`
+// follows.
+fn join(a: vec4<u32>, b: vec4<u32>, at: u32) -> vec4<u32> {
+    let two = (at & 4u) != 0u;
+    let one = (at & 2u) != 0u;
+    let v = select(a, vec4<u32>(a.zw, b.xy), two);
+    let end = select(b.xy, b.zw, two);
+    let w = select(v, vec4<u32>(v.yzw, end.x), one);
+    let last = select(end.x, end.y, one);
+    let odd = (w >> vec4<u32>(16u)) | (vec4<u32>(w.yzw, last) << vec4<u32>(16u));
+    return select(w, odd, (at & 1u) != 0u);
+}
+
+// Four signed bytes, as 1.5 + byte / 256.
 fn signed_bytes(v: u32) -> vec4<f32> {
     return bitcast<vec4<f32>>(
         (vec4<u32>(v << 15u, v << 7u, v >> 1u, v >> 9u) & vec4<u32>(0x7f8000u))
-            ^ vec4<u32>(0x3fc00000u)) - vec4<f32>(1.5);
+            ^ vec4<u32>(0x3fc00000u));
 }
 
 // Four magnitudes divided by 256, negated by the low four bits of `signs`.
@@ -49,20 +81,36 @@ fn sign_bits(mask: u32, k: u32) -> u32 {
     return signs >> ((k & 1u) * 4u);
 }
 
-// Entries of the table of the IQ4 types for the low nibbles of the bytes of `v`,
-// divided by 256.
-fn iq4_values(v: u32) -> vec4<f32> {
-    let n = vec4<u32>(v, v >> 8u, v >> 16u, v >> 24u);
-    let b2 = (n & vec4<u32>(4u)) != vec4<u32>(0u);
-    let b3 = (n & vec4<u32>(8u)) != vec4<u32>(0u);
-    // -127 -104 -83 -65 | -49 -35 -22 -10 | 1 13 25 38 | 53 69 89 113, plus 128
-    let words = select(
-        select(vec4<u32>(0x3f2d1801u), vec4<u32>(0x766a5d4fu), b2),
-        select(vec4<u32>(0xa6998d81u), vec4<u32>(0xf1d9c5b5u), b2),
-        b3);
-    let entry = words >> ((n & vec4<u32>(3u)) * 8u);
+// The low nibbles of the bytes of `v`, as 1 + nibble / 16.
+fn nibbles(v: u32) -> vec4<f32> {
     return bitcast<vec4<f32>>(
-        ((entry & vec4<u32>(255u)) << vec4<u32>(15u)) | ONE) - vec4<f32>(1.5);
+        (vec4<u32>(v << 19u, v << 11u, v << 3u, v >> 5u) & vec4<u32>(0x780000u)) | ONE);
+}
+
+// Entries of the table of the IQ4 types for the low nibbles of the bytes of `v`,
+// as 1.5 + entry / 256.
+//
+// The entries, -127 -104 -83 -65 -49 -35 -22 -10 1 13 25 38 53 69 89 113, are the
+// nearest integers of a polynomial of `1 + nibble / 16`. The large constant leaves no
+// bits for fractions, so that the sum ends with the integer plus 128.
+fn iq4_values(v: u32) -> vec4<f32> {
+    let f = nibbles(v);
+    var sum = fma(vec4<f32>(103.76353), f, vec4<f32>(-287.30273));
+    sum = fma(sum, f, vec4<f32>(-112.224525));
+    sum = fma(sum, f, vec4<f32>(1058.1881));
+    sum = fma(sum, f, vec4<f32>(12582151.0));
+    return bitcast<vec4<f32>>(
+        ((bitcast<vec4<u32>>(sum) << vec4<u32>(15u)) & vec4<u32>(0x7f8000u)) | ONE);
+}
+
+// 6-bit scale and minimum of sub-block `j` of the Q4_K/Q5_K super-block that begins
+// with `info`.
+fn scale_min(info: vec4<u32>, j: u32) -> vec2<f32> {
+    let v = info >> vec4<u32>((j & 3u) * 8u);
+    let low = v.yz & vec2<u32>(63u);
+    let high = (vec2<u32>(v.w, v.w >> 4u) & vec2<u32>(15u))
+        | ((v.yz >> vec2<u32>(2u)) & vec2<u32>(48u));
+    return unpack2x16float(info.x) * vec2<f32>(select(low, high, j >= 4u));
 }
 
 // First words of the grids in `TABLES`. Entries of eight weights take two words.
@@ -139,424 +187,644 @@ fn rows_iq2_s(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
 
 // ==== weights in B0 ====
 
-// The word that starts at `at`, or two bytes later.
-fn word(at: u32, odd: bool) -> u32 {
-    if (odd) {
-        return (B0[at] >> 16u) | (B0[at + 1u] << 16u);
+// The word `at`.
+fn word(at: u32) -> u32 {
+    return B0[at >> 2u][at & 3u];
+}
+
+// The half word `at`.
+fn half(at: u32) -> u32 {
+    return (word(at >> 1u) >> ((at & 1u) * 16u)) & 0xffffu;
+}
+
+fn half_float(at: u32) -> f32 {
+    return unpack2x16float(half(at)).x;
+}
+
+// The 8 bytes from half word `at` on.
+fn pair(at: u32) -> vec2<u32> {
+    let a = B0[at >> 3u];
+    var b = a;
+    if ((at & 7u) > 4u) {
+        b = B0[(at >> 3u) + 1u];
     }
-    return B0[at];
+    return join(a, b, at & 7u).xy;
 }
 
-// Half a word at an even byte offset.
-fn half(off: u32) -> u32 {
-    return (B0[off >> 2u] >> ((off & 2u) * 8u)) & 0xffffu;
+// The 16 bytes from half word `at` on.
+fn unit(at: u32) -> vec4<u32> {
+    return join(B0[at >> 3u], B0[(at >> 3u) + 1u], at & 7u);
 }
 
-fn half_float(off: u32) -> f32 {
-    return unpack2x16float(half(off)).x;
+// Prepare to load unit `n` and the following ones of a stream that begins at half
+// word `at`, first the one of the stream `a`, then the one of `b`.
+fn begin_a(h: ptr<function, Head>, at: u32, n: u32) {
+    (*h).at.x = at;
+    (*h).next_a = B0[(at >> 3u) + n];
+}
+fn begin_b(h: ptr<function, Head>, at: u32, n: u32) {
+    (*h).at.y = at;
+    (*h).next_b = B0[(at >> 3u) + n];
+}
+fn load_a(h: ptr<function, Head>, n: u32) {
+    let at = (*h).at.x;
+    let next = B0[(at >> 3u) + n + 1u];
+    (*h).a = join((*h).next_a, next, at & 7u);
+    (*h).next_a = next;
+}
+fn load_b(h: ptr<function, Head>, n: u32) {
+    let at = (*h).at.y;
+    let next = B0[(at >> 3u) + n + 1u];
+    (*h).b = join((*h).next_b, next, at & 7u);
+    (*h).next_b = next;
 }
 
-fn head_f32(rb: u32, s: u32) -> Head {
+const SPAN_f32: u32 = 1u;
+fn head_f32(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    h.at.x = rb + s * 32u;
+    h.at.x = rb / 4u + s * 8u;
     return h;
 }
-fn four_f32(h: Head, k: u32) -> vec4<f32> {
-    let at = h.at.x + k * 4u;
-    return bitcast<vec4<f32>>(vec4<u32>(B0[at], B0[at + 1u], B0[at + 2u], B0[at + 3u]));
+fn load_f32(h: ptr<function, Head>, step: u32) {
+    (*h).k = step * 4u;
+}
+fn part_f32(step: u32) -> u32 {
+    return step;
+}
+fn four_f32(h: Head, c: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(B0[h.at.x + h.k + c]);
 }
 
-fn head_f16(rb: u32, s: u32) -> Head {
+const SPAN_f16: u32 = 1u;
+fn head_f16(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    h.at.x = rb + s * 16u;
+    h.at.x = 2u * rb + s * 32u;
     return h;
 }
-fn four_f16(h: Head, k: u32) -> vec4<f32> {
-    let at = h.at.x + k * 2u;
-    return vec4<f32>(unpack2x16float(B0[at]), unpack2x16float(B0[at + 1u]));
+fn load_f16(h: ptr<function, Head>, step: u32) {
+    let at = (*h).at.x + step * 16u;
+    (*h).a = unit(at);
+    (*h).b = unit(at + 8u);
+}
+fn part_f16(step: u32) -> u32 {
+    return step;
+}
+fn four_f16(h: Head, c: u32) -> vec4<f32> {
+    let v = select(h.b, h.a, c < 2u);
+    let w = select(v.zw, v.xy, (c & 1u) == 0u);
+    return vec4<f32>(unpack2x16float(w.x), unpack2x16float(w.y));
 }
 
 // The Q8_0 of the standard models: blocks of 32 x i8 and the largest value as f32.
-fn head_q8_gpu(rb: u32, s: u32) -> Head {
+const SPAN_q8_gpu: u32 = 1u;
+fn head_q8_gpu(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    h.at.x = rb + s * 9u;
-    h.scale.x = bitcast<f32>(B0[h.at.x + 8u]) * (256.0 / 127.0);
+    let at = rb + s * 9u;
+    begin_a(&h, 2u * at, start);
+    h.scale = bitcast<f32>(word(at + 8u)) * (256.0 / 127.0);
+    h.add = -1.5 * h.scale;
     return h;
 }
-fn four_q8_gpu(h: Head, k: u32) -> vec4<f32> {
-    return h.scale.x * signed_bytes(B0[h.at.x + k]);
+fn load_q8_gpu(h: ptr<function, Head>, step: u32) {
+    load_a(h, step);
+}
+fn part_q8_gpu(step: u32) -> u32 {
+    return step;
+}
+fn four_q8_gpu(h: Head, c: u32) -> vec4<f32> {
+    return h.scale * signed_bytes(h.a[c]) + vec4<f32>(h.add);
+}
+
+// Begin with a block at half word `at`, which `first` contains: a half-precision
+// scale, then the weights. A float of 1.5 will stand for a weight of zero, and one that
+// is 1 larger for `most`.
+fn begin_block(h: ptr<function, Head>, at: u32, first: vec4<u32>, most: f32) {
+    (*h).scale = most * unpack2x16float(first[(at >> 1u) & 3u] >> ((at & 1u) * 16u)).x;
+    (*h).add = -1.5 * (*h).scale;
+    (*h).at.x = at + 1u;
+    (*h).next_a = first;
+    if ((at & 7u) == 7u) {
+        (*h).next_a = B0[(at >> 3u) + 1u];
+    }
 }
 
 // Q8_0: 34-byte blocks (f16 scale, 32 x i8).
-fn head_q8_0(rb: u32, s: u32) -> Head {
+const SPAN_q8_0: u32 = 2u;
+fn head_q8_0(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let odd = (s & 1u) == 1u;
-    let o = rb + (s * 17u) / 2u;
-    let scales = unpack2x16float(B0[o]);
-    h.at.x = o + (s & 1u);
-    h.odd = !odd;
-    h.scale.x = 256.0 * select(scales.x, scales.y, odd);
+    let at = 2u * rb + (s + start / 2u) * 17u;
+    h.first = start;
+    begin_block(&h, at, B0[at >> 3u], 256.0);
     return h;
 }
-fn four_q8_0(h: Head, k: u32) -> vec4<f32> {
-    return h.scale.x * signed_bytes(word(h.at.x + k, h.odd));
+fn load_q8_0(h: ptr<function, Head>, step: u32) {
+    if (step == 2u && (*h).first == 0u) {
+        begin_block(h, (*h).at.x + 16u, (*h).next_a, 256.0);
+    }
+    load_a(h, step & 1u);
+}
+fn part_q8_0(step: u32) -> u32 {
+    return step;
+}
+fn four_q8_0(h: Head, c: u32) -> vec4<f32> {
+    return h.scale * signed_bytes(h.a[c]) + vec4<f32>(h.add);
 }
 
 // The older types have blocks of 32 values with half-precision scales, the ones with
 // `_1` also a minimum. The low nibbles belong to the first 16 values.
-fn head_q4_0(rb: u32, s: u32) -> Head {
-    var h: Head;
-    let bo = rb * 2u + s * 18u;
-    h.at.x = (bo + 2u) >> 2u;
-    h.odd = (bo & 2u) == 0u;
-    h.scale.x = 16.0 * half_float(bo);
-    return h;
+const SPAN_q4_0: u32 = 2u;
+fn head_q4_0(rb: u32, s: u32, start: u32) -> Head {
+    return head_nibbles(rb, s, start, 16.0);
 }
-fn four_q4_0(h: Head, k: u32) -> vec4<f32> {
-    let v = word(h.at.x + (k & 3u), h.odd) >> (k & 4u);
-    let f = bitcast<vec4<f32>>(
-        (vec4<u32>(v << 19u, v << 11u, v << 3u, v >> 5u) & vec4<u32>(0x780000u)) | ONE)
-        - vec4<f32>(1.5);
-    return h.scale.x * f;
+fn load_q4_0(h: ptr<function, Head>, step: u32) {
+    load_nibbles(h, step, 16.0);
+}
+fn part_q4_0(step: u32) -> u32 {
+    return step;
+}
+fn four_q4_0(h: Head, c: u32) -> vec4<f32> {
+    return h.scale * nibbles(h.a[c]) + vec4<f32>(h.add);
 }
 
-fn head_q4_1(rb: u32, s: u32) -> Head {
+fn head_nibbles(rb: u32, s: u32, start: u32, most: f32) -> Head {
     var h: Head;
-    let bb = rb + s * 5u;
-    let d = unpack2x16float(B0[bb]);
-    h.at.x = bb + 1u;
-    h.scale.x = 16.0 * d.x;
-    h.add.x = d.y;
+    let at = rb + (s + start / 2u) * 9u;
+    h.first = start;
+    begin_block(&h, at, B0[at >> 3u], most);
     return h;
 }
-fn four_q4_1(h: Head, k: u32) -> vec4<f32> {
-    let v = B0[h.at.x + (k & 3u)] >> (k & 4u);
-    let f = bitcast<vec4<f32>>(
-        (vec4<u32>(v << 19u, v << 11u, v << 3u, v >> 5u) & vec4<u32>(0x780000u)) | ONE)
-        - vec4<f32>(1.0);
-    return h.scale.x * f + vec4<f32>(h.add.x);
+fn load_nibbles(h: ptr<function, Head>, step: u32, most: f32) {
+    if ((step & 1u) == 1u) {
+        (*h).a = (*h).a >> vec4<u32>(4u);
+        return;
+    }
+    if (step == 2u && (*h).first == 0u) {
+        begin_block(h, (*h).at.x + 8u, (*h).next_a, most);
+    }
+    load_a(h, 0u);
+}
+
+const SPAN_q4_1: u32 = 1u;
+fn head_q4_1(rb: u32, s: u32, start: u32) -> Head {
+    var h: Head;
+    let bb = rb + s * 5u;
+    let d = unpack2x16float(word(bb));
+    h.a = unit(2u * bb + 2u);
+    h.scale = 16.0 * d.x;
+    h.add = d.y - 16.0 * d.x;
+    return h;
+}
+fn load_q4_1(h: ptr<function, Head>, step: u32) {
+    (*h).a = (*h).a >> vec4<u32>(4u * step);
+}
+fn part_q4_1(step: u32) -> u32 {
+    return step;
+}
+fn four_q4_1(h: Head, c: u32) -> vec4<f32> {
+    return h.scale * nibbles(h.a[c]) + vec4<f32>(h.add);
 }
 
 // Q5_0, Q5_1: a word with the fifth bits before the nibbles.
-fn head_q5_0(rb: u32, s: u32) -> Head {
+const SPAN_q5_0: u32 = 1u;
+fn head_q5_0(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bo = rb * 2u + s * 22u;
-    let at = (bo + 2u) >> 2u;
-    h.odd = (bo & 2u) == 0u;
-    h.at.x = at + 1u;
-    h.bits = word(at, h.odd);
-    h.scale.x = 32.0 * half_float(bo);
+    let at = rb + s * 11u;
+    h.a = unit(at + 3u);
+    h.first = pair(at + 1u).x;
+    h.scale = 32.0 * half_float(at);
+    h.add = -1.5 * h.scale;
     return h;
 }
-fn four_q5_0(h: Head, k: u32) -> vec4<f32> {
-    let v = word(h.at.x + (k & 3u), h.odd) >> (k & 4u);
-    let b = h.bits >> (k * 4u);
+fn load_q5_0(h: ptr<function, Head>, step: u32) {
+    (*h).a = (*h).a >> vec4<u32>(4u * step);
+    (*h).k = 16u * step;
+}
+fn part_q5_0(step: u32) -> u32 {
+    return step;
+}
+fn four_q5_0(h: Head, c: u32) -> vec4<f32> {
+    let v = h.a[c];
+    let b = h.first >> (h.k + c * 4u);
     let f = bitcast<vec4<f32>>(
         (vec4<u32>(v << 18u, v << 10u, v << 2u, v >> 6u) & vec4<u32>(0x3c0000u))
             | (vec4<u32>(b << 22u, b << 21u, b << 20u, b << 19u) & vec4<u32>(0x400000u))
-            | ONE) - vec4<f32>(1.5);
-    return h.scale.x * f;
+            | ONE);
+    return h.scale * f + vec4<f32>(h.add);
 }
 
-fn head_q5_1(rb: u32, s: u32) -> Head {
+const SPAN_q5_1: u32 = 1u;
+fn head_q5_1(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bb = rb + s * 6u;
-    let d = unpack2x16float(B0[bb]);
-    h.at.x = bb + 2u;
-    h.bits = B0[bb + 1u];
-    h.scale.x = 32.0 * d.x;
-    h.add.x = d.y;
+    let at = 2u * (rb + s * 6u);
+    let first = pair(at);
+    let d = unpack2x16float(first.x);
+    h.a = unit(at + 4u);
+    h.first = first.y;
+    h.scale = 32.0 * d.x;
+    h.add = d.y - 32.0 * d.x;
     return h;
 }
-fn four_q5_1(h: Head, k: u32) -> vec4<f32> {
-    let v = B0[h.at.x + (k & 3u)] >> (k & 4u);
-    let b = h.bits >> (k * 4u);
-    let f = bitcast<vec4<f32>>(
-        (vec4<u32>(v << 18u, v << 10u, v << 2u, v >> 6u) & vec4<u32>(0x3c0000u))
-            | (vec4<u32>(b << 22u, b << 21u, b << 20u, b << 19u) & vec4<u32>(0x400000u))
-            | ONE) - vec4<f32>(1.0);
-    return h.scale.x * f + vec4<f32>(h.add.x);
+fn load_q5_1(h: ptr<function, Head>, step: u32) {
+    load_q5_0(h, step);
+}
+fn part_q5_1(step: u32) -> u32 {
+    return step;
+}
+fn four_q5_1(h: Head, c: u32) -> vec4<f32> {
+    return four_q5_0(h, c);
 }
 
 // IQ4_NL: like Q4_0 with the table of the IQ4 types.
-fn head_iq4_nl(rb: u32, s: u32) -> Head {
-    var h = head_q4_0(rb, s);
-    h.scale.x = 16.0 * h.scale.x;
-    return h;
+const SPAN_iq4_nl: u32 = 2u;
+fn head_iq4_nl(rb: u32, s: u32, start: u32) -> Head {
+    return head_nibbles(rb, s, start, 256.0);
 }
-fn four_iq4_nl(h: Head, k: u32) -> vec4<f32> {
-    return h.scale.x * iq4_values(word(h.at.x + (k & 3u), h.odd) >> (k & 4u));
+fn load_iq4_nl(h: ptr<function, Head>, step: u32) {
+    load_nibbles(h, step, 256.0);
+}
+fn part_iq4_nl(step: u32) -> u32 {
+    return step;
+}
+fn four_iq4_nl(h: Head, c: u32) -> vec4<f32> {
+    return h.scale * iq4_values(h.a[c]) + vec4<f32>(h.add);
 }
 
-// Q2_K: 84-byte super-blocks: 16 scales and minimums of 4 bits, values, d, dmin.
-fn head_q2k(rb: u32, s: u32) -> Head {
+// Q2_K: 84-byte super-blocks: 16 scales and minimums of 4 bits, values, d, dmin. Four
+// segments share 32 bytes.
+const SPAN_q2k: u32 = 4u;
+fn head_q2k(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
     let bb = rb + (s >> 3u) * 21u;
-    let j = s & 7u;
-    let sc = B0[bb + (j >> 1u)] >> ((j & 1u) * 16u);
-    let d = unpack2x16float(B0[bb + 20u]);
-    h.at.x = bb + 4u + (j >> 2u) * 8u;
-    h.shift.x = (j & 3u) * 2u;
-    h.scale = 4.0 * d.x * vec2<f32>(vec2<u32>(sc & 15u, (sc >> 8u) & 15u));
-    h.add = -d.y * vec2<f32>(vec2<u32>((sc >> 4u) & 15u, (sc >> 12u) & 15u));
+    let upper = (s >> 2u) & 1u;
+    let scales = pair(2u * bb + upper * 4u);
+    h.info = vec4<u32>(scales, 0u, 0u);
+    h.d = unpack2x16float(word(bb + 20u));
+    begin_a(&h, 2u * bb + 8u + upper * 16u, start / 4u);
     return h;
 }
-fn four_q2k(h: Head, k: u32) -> vec4<f32> {
-    let v = B0[h.at.x + k] >> h.shift.x;
+fn load_q2k(h: ptr<function, Head>, step: u32) {
+    let segment = step & 3u;
+    if (segment == 0u) {
+        load_a(h, step / 4u);
+    } else {
+        (*h).a = (*h).a >> vec4<u32>(2u);
+    }
+    let i = part_q2k(step);
+    let sm = (*h).info[i >> 2u] >> ((i & 3u) * 8u);
+    (*h).scale = 4.0 * (*h).d.x * f32(sm & 15u);
+    (*h).add = -(*h).d.y * f32((sm >> 4u) & 15u) - (*h).scale;
+}
+fn part_q2k(step: u32) -> u32 {
+    return (step & 3u) * 2u + (step >> 2u);
+}
+fn four_q2k(h: Head, c: u32) -> vec4<f32> {
+    let v = h.a[c];
     let f = bitcast<vec4<f32>>(
-        (vec4<u32>(v << 21u, v << 13u, v << 5u, v >> 3u) & vec4<u32>(0x600000u)) | ONE)
-        - vec4<f32>(1.0);
-    return pick(h.scale, k) * f + vec4<f32>(pick(h.add, k));
+        (vec4<u32>(v << 21u, v << 13u, v << 5u, v >> 3u) & vec4<u32>(0x600000u)) | ONE);
+    return h.scale * f + vec4<f32>(h.add);
 }
 
-// Q3_K: 110-byte super-blocks with the third bit of each value apart.
-fn head_q3k(rb: u32, s: u32) -> Head {
+// Q3_K: 110-byte super-blocks. All segments share 32 bytes with the third bit of each
+// value, and four of them 32 bytes with the others.
+const SPAN_q3k: u32 = 4u;
+fn head_q3k(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bo = rb * 2u + (s >> 3u) * 110u;
-    let bw = bo >> 2u;
-    let odd = (bo & 2u) != 0u;
-    let j = s & 7u;
-    let pair = j >> 1u;
-    let nibbles = word(bw + 24u + (pair & 1u), odd) >> ((pair >> 1u) * 4u);
-    let high = word(bw + 26u, odd) >> (pair * 2u);
-    let sc = ((nibbles & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4u)) >> ((j & 1u) * 16u);
-    let last = B0[bw + 27u];
-    let d = unpack2x16float(select(last, last >> 16u, odd)).x;
-    h.at = vec2<u32>(bw, bw + 8u + (j >> 2u) * 8u);
-    h.shift = vec2<u32>(j, (j & 3u) * 2u);
-    h.odd = odd;
-    h.scale = 8.0 * d
-        * vec2<f32>(vec2<i32>(vec2<u32>(sc & 63u, (sc >> 8u) & 63u)) - vec2<i32>(32));
+    let at = rb + (s >> 3u) * 55u;
+    h.first = s & 4u;
+    // Low bits of the scales of 16 weights, high ones, and `d`.
+    h.info = unit(at + 48u);
+    h.d.x = 8.0 * unpack2x16float(h.info.w).x;
+    begin_a(&h, at, start / 4u);
+    begin_b(&h, at + 16u + h.first * 4u, start / 4u);
     return h;
 }
-fn four_q3k(h: Head, k: u32) -> vec4<f32> {
-    let b = word(h.at.x + k, h.odd) >> h.shift.x;
-    let v = word(h.at.y + k, h.odd) >> h.shift.y;
+fn load_q3k(h: ptr<function, Head>, step: u32) {
+    let segment = step & 3u;
+    if (segment == 0u) {
+        load_a(h, step / 4u);
+        load_b(h, step / 4u);
+        (*h).a = (*h).a >> vec4<u32>((*h).first);
+    } else {
+        (*h).a = (*h).a >> vec4<u32>(1u);
+        (*h).b = (*h).b >> vec4<u32>(2u);
+    }
+    let i = (*h).first * 2u + part_q3k(step);
+    let low = ((*h).info[(i >> 2u) & 1u] >> ((i & 3u) * 8u + (i >> 3u) * 4u)) & 15u;
+    let high = ((*h).info.z >> ((i & 3u) * 8u + (i >> 2u) * 2u)) & 3u;
+    (*h).scale = (*h).d.x * f32(i32(low | (high << 4u)) - 32);
+    (*h).add = -1.5 * (*h).scale;
+}
+fn part_q3k(step: u32) -> u32 {
+    return (step & 3u) * 2u + (step >> 2u);
+}
+fn four_q3k(h: Head, c: u32) -> vec4<f32> {
+    let b = h.a[c];
+    let v = h.b[c];
     let f = bitcast<vec4<f32>>(
         (vec4<u32>(v << 20u, v << 12u, v << 4u, v >> 4u) & vec4<u32>(0x300000u))
             | (vec4<u32>(b << 22u, b << 14u, b << 6u, b >> 2u) & vec4<u32>(0x400000u))
-            | ONE) - vec4<f32>(1.5);
-    return pick(h.scale, k) * f;
+            | ONE);
+    return h.scale * f + vec4<f32>(h.add);
 }
 
-// 6-bit scale and minimum of sub-block `j` of a Q4_K/Q5_K super-block.
-fn scale_min(bb: u32, j: u32) -> vec2<f32> {
-    let sh = (j & 3u) * 8u;
-    let a = B0[bb + 1u] >> sh;
-    let b = B0[bb + 2u] >> sh;
-    let c = B0[bb + 3u] >> sh;
-    let lo = vec2<u32>(a & 63u, b & 63u);
-    let hi = vec2<u32>(
-        (c & 15u) | (((a >> 6u) & 3u) << 4u),
-        ((c >> 4u) & 15u) | (((b >> 6u) & 3u) << 4u));
-    return unpack2x16float(B0[bb]) * vec2<f32>(select(lo, hi, j >= 4u));
-}
-
-// Q4_K: 144-byte super-blocks of eight 32-value sub-blocks.
-fn head_q4k(rb: u32, s: u32) -> Head {
+// Q4_K: 144-byte super-blocks of eight 32-value sub-blocks. Two of them share 32
+// bytes, one has the low and the other the high nibbles.
+const SPAN_q4k: u32 = 2u;
+fn head_q4k(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bb = rb + (s >> 3u) * 36u;
-    let j = s & 7u;
-    let sm = scale_min(bb, j);
-    h.at.x = bb + 4u + (j >> 1u) * 8u;
-    h.shift.x = (j & 1u) * 4u;
-    h.scale.x = 16.0 * sm.x;
-    h.add.x = -sm.y;
+    let bb = (rb + (s >> 3u) * 36u) >> 2u;
+    h.info = B0[bb];
+    h.first = s & 7u;
+    h.at.x = bb + 1u + h.first;
     return h;
 }
-fn four_q4k(h: Head, k: u32) -> vec4<f32> {
-    let v = B0[h.at.x + k] >> h.shift.x;
-    let f = bitcast<vec4<f32>>(
-        (vec4<u32>(v << 19u, v << 11u, v << 3u, v >> 5u) & vec4<u32>(0x780000u)) | ONE)
-        - vec4<f32>(1.0);
-    return h.scale.x * f + vec4<f32>(h.add.x);
+fn load_q4k(h: ptr<function, Head>, step: u32) {
+    if ((step & 1u) == 0u) {
+        (*h).a = B0[(*h).at.x + step / 2u];
+    } else {
+        (*h).a = (*h).a >> vec4<u32>(4u);
+    }
+    let sm = scale_min((*h).info, (*h).first + (step & 1u));
+    (*h).scale = 16.0 * sm.x;
+    (*h).add = -sm.y - (*h).scale;
+}
+fn part_q4k(step: u32) -> u32 {
+    return (step & 1u) * 2u + (step >> 1u);
+}
+fn four_q4k(h: Head, c: u32) -> vec4<f32> {
+    return h.scale * nibbles(h.a[c]) + vec4<f32>(h.add);
 }
 
-// Q5_K: 176-byte super-blocks, the fifth bit of each value stored separately.
-fn head_q5k(rb: u32, s: u32) -> Head {
+// Q5_K: 176-byte super-blocks: like Q4_K after 32 bytes that all sub-blocks share, with
+// the fifth bit of each value.
+const SPAN_q5k: u32 = 4u;
+fn head_q5k(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bb = rb + (s >> 3u) * 44u;
-    let j = s & 7u;
-    let sm = scale_min(bb, j);
-    h.at = vec2<u32>(bb + 4u, bb + 12u + (j >> 1u) * 8u);
-    h.shift = vec2<u32>(j, (j & 1u) * 4u);
-    h.scale.x = 32.0 * sm.x;
-    h.add.x = -sm.y;
+    let bb = (rb + (s >> 3u) * 44u) >> 2u;
+    h.info = B0[bb];
+    h.next_a = B0[bb + 1u];
+    h.next_b = B0[bb + 2u];
+    h.first = s & 7u;
+    h.at.x = bb + 3u + h.first;
     return h;
 }
-fn four_q5k(h: Head, k: u32) -> vec4<f32> {
-    let b = B0[h.at.x + k] >> h.shift.x;
-    let v = B0[h.at.y + k] >> h.shift.y;
+fn load_q5k(h: ptr<function, Head>, step: u32) {
+    if ((step & 1u) == 0u) {
+        (*h).a = B0[(*h).at.x + step / 2u];
+    } else {
+        (*h).a = (*h).a >> vec4<u32>(4u);
+    }
+    let j = (*h).first + (part_q5k(step) >> 1u);
+    (*h).b = select((*h).next_b, (*h).next_a, (step & 2u) == 0u) >> vec4<u32>(j);
+    let sm = scale_min((*h).info, j);
+    (*h).scale = 32.0 * sm.x;
+    (*h).add = -sm.y - (*h).scale;
+}
+fn part_q5k(step: u32) -> u32 {
+    return (step & 4u) + (step & 1u) * 2u + ((step >> 1u) & 1u);
+}
+fn four_q5k(h: Head, c: u32) -> vec4<f32> {
+    let v = h.a[c];
+    let b = h.b[c];
     let f = bitcast<vec4<f32>>(
         (vec4<u32>(v << 18u, v << 10u, v << 2u, v >> 6u) & vec4<u32>(0x3c0000u))
             | (vec4<u32>(b << 22u, b << 14u, b << 6u, b >> 2u) & vec4<u32>(0x400000u))
-            | ONE) - vec4<f32>(1.0);
-    return h.scale.x * f + vec4<f32>(h.add.x);
+            | ONE);
+    return h.scale * f + vec4<f32>(h.add);
 }
 
-// Q6_K: 210-byte super-blocks.
-fn head_q6k(rb: u32, s: u32) -> Head {
+// Q6_K: 210-byte super-blocks. Of four segments, two have the low and two the high
+// nibbles of 64 bytes, and all share 32 bytes with the other two bits.
+const SPAN_q6k: u32 = 4u;
+fn head_q6k(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bo = rb * 2u + (s >> 3u) * 210u;
+    let at = rb + (s >> 3u) * 105u;
     let upper = (s >> 2u) & 1u;
-    let quarter = s & 3u;
-    let sc = half(bo + 192u + upper * 8u + quarter * 2u);
-    h.at = vec2<u32>(
-        (bo + upper * 64u + (quarter & 1u) * 32u) >> 2u,
-        (bo + 128u + upper * 32u) >> 2u);
-    h.shift = vec2<u32>((quarter >> 1u) * 4u, quarter * 2u);
-    h.odd = (bo & 2u) != 0u;
-    h.scale = 64.0 * half_float(bo + 208u) * vec2<f32>(
-        f32(bitcast<i32>(sc << 24u) >> 24u), f32(bitcast<i32>(sc << 16u) >> 24u));
+    let bits = at + 64u + upper * 16u;
+    let middle = B0[(bits >> 3u) + 1u];
+    h.next_b = join(B0[bits >> 3u], middle, bits & 7u);
+    h.more = join(middle, B0[(bits >> 3u) + 2u], bits & 7u);
+    // The scales, and `d` in the half word after them.
+    let end = B0[(at + 104u) >> 3u];
+    let scales = join(B0[(at + 96u) >> 3u], end, at & 7u);
+    h.info = vec4<u32>(select(scales.zw, scales.xy, upper == 0u), 0u, 0u);
+    h.d.x = 64.0 * unpack2x16float(end[(at >> 1u) & 3u] >> ((at & 1u) * 16u)).x;
+    begin_a(&h, at + upper * 32u, start / 2u);
     return h;
 }
-fn four_q6k(h: Head, k: u32) -> vec4<f32> {
-    let v = word(h.at.x + k, h.odd) >> h.shift.x;
-    let b = word(h.at.y + k, h.odd) >> h.shift.y;
+fn load_q6k(h: ptr<function, Head>, step: u32) {
+    if ((step & 1u) == 0u) {
+        load_a(h, step / 2u);
+    } else {
+        (*h).a = (*h).a >> vec4<u32>(4u);
+    }
+    let part = part_q6k(step);
+    (*h).b = select((*h).more, (*h).next_b, (part & 1u) == 0u) >> vec4<u32>(part & 6u);
+    (*h).scale = (*h).d.x * signed_byte((*h).info.xy, part);
+    (*h).add = -1.5 * (*h).scale;
+}
+fn part_q6k(step: u32) -> u32 {
+    return (step & 1u) * 4u + (step >> 1u);
+}
+fn four_q6k(h: Head, c: u32) -> vec4<f32> {
+    let v = h.a[c];
+    let b = h.b[c];
     let f = bitcast<vec4<f32>>(
         (vec4<u32>(v << 17u, v << 9u, v << 1u, v >> 7u) & vec4<u32>(0x1e0000u))
             | (vec4<u32>(b << 21u, b << 13u, b << 5u, b >> 3u) & vec4<u32>(0x600000u))
-            | ONE) - vec4<f32>(1.5);
-    return pick(h.scale, k) * f;
+            | ONE);
+    return h.scale * f + vec4<f32>(h.add);
 }
 
 // IQ4_XS: 136-byte super-blocks of eight sub-blocks with 6-bit scales (low
 // nibbles, then high bits) and nibbles that index a fixed table.
-fn head_iq4_xs(rb: u32, s: u32) -> Head {
+const SPAN_iq4_xs: u32 = 4u;
+fn head_iq4_xs(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bb = rb + (s >> 3u) * 34u;
-    let j = s & 7u;
-    let first = B0[bb];
-    let scale = ((B0[bb + 1u] >> (j * 4u)) & 15u) | (((first >> (16u + j * 2u)) & 3u) << 4u);
-    h.at.x = bb + 2u + j * 4u;
-    h.scale.x = 256.0 * unpack2x16float(first).x * f32(i32(scale) - 32);
+    let at = 2u * (rb + (s >> 3u) * 34u);
+    h.first = s & 7u;
+    let scales = pair(at);
+    h.info = vec4<u32>(scales, 0u, 0u);
+    h.d.x = 256.0 * unpack2x16float(scales.x).x;
+    begin_a(&h, at + 4u + h.first * 8u, start / 2u);
     return h;
 }
-fn four_iq4_xs(h: Head, k: u32) -> vec4<f32> {
-    return h.scale.x * iq4_values(B0[h.at.x + (k & 3u)] >> (k & 4u));
+fn load_iq4_xs(h: ptr<function, Head>, step: u32) {
+    if ((step & 1u) == 0u) {
+        load_a(h, step / 2u);
+    } else {
+        (*h).a = (*h).a >> vec4<u32>(4u);
+    }
+    let j = (*h).first + step / 2u;
+    let info = (*h).info.xy;
+    let scale = ((info.y >> (j * 4u)) & 15u) | (((info.x >> (16u + j * 2u)) & 3u) << 4u);
+    (*h).scale = (*h).d.x * f32(i32(scale) - 32);
+    (*h).add = -1.5 * (*h).scale;
+}
+fn part_iq4_xs(step: u32) -> u32 {
+    return step;
+}
+fn four_iq4_xs(h: Head, c: u32) -> vec4<f32> {
+    return h.scale * iq4_values(h.a[c]) + vec4<f32>(h.add);
 }
 
 // IQ3_XXS: 98-byte super-blocks. A byte selects four magnitudes; a word per
 // segment holds a 4-bit scale and four 7-bit sign masks.
-fn head_iq3_xxs(rb: u32, s: u32) -> Head {
+const SPAN_iq3_xxs: u32 = 1u;
+fn head_iq3_xxs(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bo = rb * 2u + (s >> 3u) * 98u;
+    let at = rb + (s >> 3u) * 49u;
     let j = s & 7u;
-    let odd = (bo & 2u) == 0u;
-    let at = (bo + 2u + j * 8u) >> 2u;
-    h.q = vec2<u32>(word(at, odd), word(at + 1u, odd));
-    h.bits = word((bo + 66u + j * 4u) >> 2u, odd);
-    h.scale.x = 128.0 * half_float(bo) * (0.5 + f32(h.bits >> 28u));
+    h.info = vec4<u32>(pair(at + 1u + j * 4u), pair(at + 33u + j * 2u));
+    h.scale = 128.0 * half_float(at) * (0.5 + f32(h.info.z >> 28u));
     return h;
 }
-fn four_iq3_xxs(h: Head, k: u32) -> vec4<f32> {
-    let entry = (select(h.q.y, h.q.x, k < 4u) >> ((k & 3u) * 8u)) & 255u;
-    let signs = sign_bits(h.bits >> (7u * (k >> 1u)), k);
-    return h.scale.x * with_signs(TABLES[GRID_IQ3_XXS + entry], signs);
+fn load_iq3_xxs(h: ptr<function, Head>, step: u32) {
+    (*h).k = step * 4u;
+}
+fn part_iq3_xxs(step: u32) -> u32 {
+    return step;
+}
+fn four_iq3_xxs(h: Head, c: u32) -> vec4<f32> {
+    let k = h.k + c;
+    let entry = (h.info[k >> 2u] >> (c * 8u)) & 255u;
+    let signs = sign_bits(h.info.z >> (7u * (k >> 1u)), k);
+    return h.scale * with_signs(TABLES[GRID_IQ3_XXS + entry], signs);
 }
 
 // IQ2_XXS: 66-byte super-blocks. A byte selects eight magnitudes.
-fn head_iq2_xxs(rb: u32, s: u32) -> Head {
+const SPAN_iq2_xxs: u32 = 1u;
+fn head_iq2_xxs(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bo = rb * 2u + (s >> 3u) * 66u;
-    let odd = (bo & 2u) == 0u;
-    let at = (bo + 2u + (s & 7u) * 8u) >> 2u;
-    h.q.x = word(at, odd);
-    h.bits = word(at + 1u, odd);
-    h.scale.x = 64.0 * half_float(bo) * (0.5 + f32(h.bits >> 28u));
+    let at = rb + (s >> 3u) * 33u;
+    h.info = vec4<u32>(pair(at + 1u + (s & 7u) * 4u), 0u, 0u);
+    h.scale = 64.0 * half_float(at) * (0.5 + f32(h.info.y >> 28u));
     return h;
 }
-fn four_iq2_xxs(h: Head, k: u32) -> vec4<f32> {
+fn load_iq2_xxs(h: ptr<function, Head>, step: u32) {
+    (*h).k = step * 4u;
+}
+fn part_iq2_xxs(step: u32) -> u32 {
+    return step;
+}
+fn four_iq2_xxs(h: Head, c: u32) -> vec4<f32> {
+    let k = h.k + c;
     let l = k >> 1u;
-    let entry = (h.q.x >> (l * 8u)) & 255u;
-    let signs = sign_bits(h.bits >> (7u * l), k);
-    return h.scale.x * with_signs(TABLES[GRID_IQ2_XXS + entry * 2u + (k & 1u)], signs);
+    let entry = (h.info.x >> (l * 8u)) & 255u;
+    let signs = sign_bits(h.info.y >> (7u * l), k);
+    return h.scale * with_signs(TABLES[GRID_IQ2_XXS + entry * 2u + (k & 1u)], signs);
 }
 
 // IQ2_XS: 74-byte super-blocks. Nine bits select eight magnitudes, seven more
 // are signs; 4-bit scales for 16 weights.
-fn head_iq2_xs(rb: u32, s: u32) -> Head {
+const SPAN_iq2_xs: u32 = 1u;
+fn head_iq2_xs(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bo = rb * 2u + (s >> 3u) * 74u;
+    let at = rb + (s >> 3u) * 37u;
     let j = s & 7u;
-    let odd = (bo & 2u) == 0u;
-    let at = (bo + 2u + j * 8u) >> 2u;
-    let sc = half(bo + 66u + (j & 6u)) >> ((j & 1u) * 8u);
-    h.q = vec2<u32>(word(at, odd), word(at + 1u, odd));
-    h.scale = 64.0 * half_float(bo)
+    let sc = half(at + 33u + (j >> 1u)) >> ((j & 1u) * 8u);
+    h.info = vec4<u32>(pair(at + 1u + j * 4u), 0u, 0u);
+    h.d = 64.0 * half_float(at)
         * (vec2<f32>(0.5) + vec2<f32>(vec2<u32>(sc & 15u, (sc >> 4u) & 15u)));
     return h;
 }
-fn four_iq2_xs(h: Head, k: u32) -> vec4<f32> {
-    let w = select(h.q.y, h.q.x, k < 4u) >> (((k >> 1u) & 1u) * 16u);
+fn load_iq2_xs(h: ptr<function, Head>, step: u32) {
+    (*h).k = step * 4u;
+    (*h).scale = (*h).d[step];
+}
+fn part_iq2_xs(step: u32) -> u32 {
+    return step;
+}
+fn four_iq2_xs(h: Head, c: u32) -> vec4<f32> {
+    let k = h.k + c;
+    let w = h.info[k >> 2u] >> (((k >> 1u) & 1u) * 16u);
     let magnitudes = TABLES[GRID_IQ2_XS + (w & 511u) * 2u + (k & 1u)];
-    return pick(h.scale, k) * with_signs(magnitudes, sign_bits(w >> 9u, k));
+    return h.scale * with_signs(magnitudes, sign_bits(w >> 9u, k));
 }
 
 // IQ3_S: 110-byte super-blocks. Nine bits select four magnitudes, the ninth ones are
 // apart; a sign bit per weight and 4-bit scales for 32 weights.
-fn head_iq3_s(rb: u32, s: u32) -> Head {
+const SPAN_iq3_s: u32 = 1u;
+fn head_iq3_s(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bo = rb * 2u + (s >> 3u) * 110u;
+    let at = rb + (s >> 3u) * 55u;
     let j = s & 7u;
-    let odd = (bo & 2u) == 0u;
-    let at = (bo + 2u + j * 8u) >> 2u;
-    h.q = vec2<u32>(word(at, odd), word(at + 1u, odd));
-    h.shift.x = half(bo + 66u + (j & 6u)) >> ((j & 1u) * 8u);
-    h.bits = word((bo + 74u + j * 4u) >> 2u, odd);
-    let sc = (half(bo + 106u + (j >> 2u) * 2u) >> ((j & 3u) * 4u)) & 15u;
-    h.scale.x = 256.0 * half_float(bo) * f32(2u * sc + 1u);
+    let ninth = half(at + 33u + (j >> 1u)) >> ((j & 1u) * 8u);
+    h.info = vec4<u32>(pair(at + 1u + j * 4u), pair(at + 37u + j * 2u).x, ninth);
+    let sc = (half(at + 53u + (j >> 2u)) >> ((j & 3u) * 4u)) & 15u;
+    h.scale = 256.0 * half_float(at) * f32(2u * sc + 1u);
     return h;
 }
-fn four_iq3_s(h: Head, k: u32) -> vec4<f32> {
-    let entry = ((select(h.q.y, h.q.x, k < 4u) >> ((k & 3u) * 8u)) & 255u)
-        | (((h.shift.x >> k) & 1u) << 8u);
-    return h.scale.x * with_signs(TABLES[GRID_IQ3_S + entry], h.bits >> (k * 4u));
+fn load_iq3_s(h: ptr<function, Head>, step: u32) {
+    (*h).k = step * 4u;
+}
+fn part_iq3_s(step: u32) -> u32 {
+    return step;
+}
+fn four_iq3_s(h: Head, c: u32) -> vec4<f32> {
+    let k = h.k + c;
+    let entry = ((h.info[k >> 2u] >> (c * 8u)) & 255u) | (((h.info.w >> k) & 1u) << 8u);
+    return h.scale * with_signs(TABLES[GRID_IQ3_S + entry], h.info.z >> (k * 4u));
 }
 
 // IQ2_S: 82-byte super-blocks. Ten bits select eight magnitudes; a sign bit per
 // weight and 4-bit scales for 16 weights.
-fn head_iq2_s(rb: u32, s: u32) -> Head {
+const SPAN_iq2_s: u32 = 1u;
+fn head_iq2_s(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
-    let bo = rb * 2u + (s >> 3u) * 82u;
+    let at = rb + (s >> 3u) * 41u;
     let j = s & 7u;
-    let odd = (bo & 2u) == 0u;
-    let sc = half(bo + 74u + (j & 6u)) >> ((j & 1u) * 8u);
-    h.q.x = word((bo + 2u + j * 4u) >> 2u, odd);
-    h.shift.x = half(bo + 66u + (j & 6u)) >> ((j & 1u) * 8u);
-    h.bits = word((bo + 34u + j * 4u) >> 2u, odd);
-    h.scale = 64.0 * half_float(bo)
+    let high = half(at + 33u + (j >> 1u)) >> ((j & 1u) * 8u);
+    let sc = half(at + 37u + (j >> 1u)) >> ((j & 1u) * 8u);
+    h.info = vec4<u32>(pair(at + 1u + j * 2u).x, pair(at + 17u + j * 2u).x, high, 0u);
+    h.d = 64.0 * half_float(at)
         * (vec2<f32>(0.5) + vec2<f32>(vec2<u32>(sc & 15u, (sc >> 4u) & 15u)));
     return h;
 }
-fn four_iq2_s(h: Head, k: u32) -> vec4<f32> {
+fn load_iq2_s(h: ptr<function, Head>, step: u32) {
+    (*h).k = step * 4u;
+    (*h).scale = (*h).d[step];
+}
+fn part_iq2_s(step: u32) -> u32 {
+    return step;
+}
+fn four_iq2_s(h: Head, c: u32) -> vec4<f32> {
+    let k = h.k + c;
     let l = k >> 1u;
-    let entry = ((h.q.x >> (l * 8u)) & 255u) | (((h.shift.x >> (l * 2u)) & 3u) << 8u);
+    let entry = ((h.info.x >> (l * 8u)) & 255u) | (((h.info.z >> (l * 2u)) & 3u) << 8u);
     let magnitudes = TABLES[GRID_IQ2_S + entry * 2u + (k & 1u)];
-    return pick(h.scale, k) * with_signs(magnitudes, h.bits >> (k * 4u));
+    return h.scale * with_signs(magnitudes, h.info.y >> (k * 4u));
 }
 
 // IQ1_M: 56-byte super-blocks. Eleven bits select eight values of -1, 0 and 1,
 // another one the sign of an offset of 1/8; 3-bit scales for 16 weights.
-fn head_iq1_m(rb: u32, s: u32) -> Head {
+const SPAN_iq1_m: u32 = 1u;
+fn head_iq1_m(rb: u32, s: u32, start: u32) -> Head {
     var h: Head;
     let bb = rb + (s >> 3u) * 14u;
     let j = s & 7u;
-    let a = B0[bb + 12u];
-    let b = B0[bb + 13u];
-    let d = unpack2x16float(((a >> 12u) & 0xfu) | ((a >> 24u) & 0xf0u)
-        | ((b >> 4u) & 0xf00u) | ((b >> 16u) & 0xf000u)).x;
-    let sc = (select(b, a, j < 4u) >> (((j >> 1u) & 1u) * 16u)) >> ((j & 1u) * 6u);
-    h.q.x = B0[bb + j];
-    h.bits = B0[bb + 8u + (j >> 1u)] >> ((j & 1u) * 16u);
-    h.scale = d * vec2<f32>(vec2<u32>(2u * (sc & 7u) + 1u, 2u * ((sc >> 3u) & 7u) + 1u));
+    let end = pair(2u * bb + 24u);
+    let d = unpack2x16float(((end.x >> 12u) & 0xfu) | ((end.x >> 24u) & 0xf0u)
+        | ((end.y >> 4u) & 0xf00u) | ((end.y >> 16u) & 0xf000u)).x;
+    let sc = (select(end.y, end.x, j < 4u) >> (((j >> 1u) & 1u) * 16u)) >> ((j & 1u) * 6u);
+    let high = word(bb + 8u + (j >> 1u)) >> ((j & 1u) * 16u);
+    h.info = vec4<u32>(word(bb + j), high, 0u, 0u);
+    h.d = d * vec2<f32>(vec2<u32>(2u * (sc & 7u) + 1u, 2u * ((sc >> 3u) & 7u) + 1u));
     return h;
 }
-fn four_iq1_m(h: Head, k: u32) -> vec4<f32> {
+fn load_iq1_m(h: ptr<function, Head>, step: u32) {
+    (*h).k = step * 4u;
+    (*h).scale = (*h).d[step];
+}
+fn part_iq1_m(step: u32) -> u32 {
+    return step;
+}
+fn four_iq1_m(h: Head, c: u32) -> vec4<f32> {
+    let k = h.k + c;
     let l = k >> 1u;
-    let high = h.bits >> (l * 4u);
-    let entry = ((h.q.x >> (l * 8u)) & 255u) | ((high & 7u) << 8u);
+    let high = h.info.y >> (l * 4u);
+    let entry = ((h.info.x >> (l * 8u)) & 255u) | ((high & 7u) << 8u);
     let delta = select(0.125, -0.125, (high & 8u) != 0u);
-    let values = 256.0 * signed_bytes(TABLES[GRID_IQ1 + entry * 2u + (k & 1u)]);
-    return pick(h.scale, k) * (values + vec4<f32>(delta));
+    let values = signed_bytes(TABLES[GRID_IQ1 + entry * 2u + (k & 1u)]) - vec4<f32>(1.5);
+    return h.scale * (256.0 * values + vec4<f32>(delta));
 }

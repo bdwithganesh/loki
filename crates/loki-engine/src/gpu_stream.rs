@@ -11,7 +11,6 @@
 //! integrated GPU or a small CPU move it by themselves. Without a suitable GPU or
 //! with weight types that have no kernel here, the CPU does everything.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -20,7 +19,7 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 
 use crate::gpu_context::{Placement, Resize};
-use crate::gpu_gemm::{self, GROUP_ROWS, GROUP_TOKENS};
+use crate::gpu_gemm::{self, Groups, GROUP_TOKENS, UNIT_BYTES};
 use crate::gpu_mapped::MappedBuffer;
 use crate::host_experts::{EvalScratch, ExpertActivation, ExpertShape, HostExperts, RoutedExpert};
 use crate::EngineError;
@@ -154,9 +153,10 @@ struct Stage {
     bindings: [wgpu::BindGroup; 2],
 }
 
+/// Kernels for both sizes of [`Groups`].
 struct Pipelines {
-    gate_up: wgpu::ComputePipeline,
-    down: wgpu::ComputePipeline,
+    gate_up: [wgpu::ComputePipeline; 2],
+    down: [wgpu::ComputePipeline; 2],
 }
 
 struct Gpu {
@@ -290,6 +290,7 @@ impl ExpertStream {
     /// `expert_bytes`.
     pub(crate) fn vram_bytes(n_embd: usize, n_ff: usize, expert_bytes: u64, tokens: usize) -> u64 {
         let row = |values: usize| (tokens * values * 4) as u64;
+        // Rounding up the sizes of the matrices adds next to nothing.
         let stage = WEIGHTS_AT as u64 + expert_bytes + tokens as u64 * 8;
         // Inputs, the sums of the CPU and one per expert of a group.
         (2 + TOGETHER as u64) * row(n_embd) + TOGETHER as u64 * row(n_ff) + STAGES as u64 * stage
@@ -447,11 +448,10 @@ impl Job<'_> {
         }
     }
 
-    /// Word offsets of the matrices from the start of the weights, and the end.
-    fn offsets(&self) -> [u32; 4] {
-        let [gate, up, down] = self
-            .shapes
-            .map(|shape| (shape.rows * shape.row_bytes / 4) as u32);
+    /// Offsets in bytes of the matrices from the start of the weights, and of the
+    /// routes after them.
+    fn offsets(&self) -> [usize; 4] {
+        let [gate, up, down] = self.shapes.map(matrix_bytes);
         [0, gate, gate + up, gate + up + down]
     }
 
@@ -465,12 +465,12 @@ impl Job<'_> {
         let [first, ..] = self.shapes;
         [
             tokens as u32,
-            routes,
+            (routes / UNIT_BYTES) as u32,
             first.cols as u32,
             first.rows as u32,
-            gate,
-            up,
-            down,
+            (gate / 4) as u32,
+            (up / 4) as u32,
+            (down / 4) as u32,
             activation,
             f32::to_bits(limit),
             0,
@@ -481,7 +481,7 @@ impl Job<'_> {
 
     /// Bytes of a stage with an expert and `tokens` routes.
     fn stage_bytes(&self, tokens: usize) -> usize {
-        WEIGHTS_AT + weight_bytes(&self.shapes) + tokens * 8
+        WEIGHTS_AT + weight_bytes(&self.shapes) + (tokens * 8).next_multiple_of(UNIT_BYTES)
     }
 
     /// Write an expert with its parameters and routes to a stage.
@@ -489,7 +489,7 @@ impl Job<'_> {
         let params = self.params(work.tokens.len());
         stage[..PARAM_WORDS * 4].copy_from_slice(bytemuck::cast_slice(&params));
         let weights = &mut stage[WEIGHTS_AT..];
-        let [gate, up, down, routes] = self.offsets().map(|at| at as usize * 4);
+        let [gate, up, down, routes] = self.offsets();
         self.host
             .for_each_ready(self.layer, &[work.expert], |ready| {
                 for (_, view) in ready {
@@ -510,11 +510,12 @@ impl Job<'_> {
     }
 }
 
+fn matrix_bytes(shape: ExpertShape) -> usize {
+    (shape.rows * shape.row_bytes).next_multiple_of(UNIT_BYTES)
+}
+
 fn weight_bytes(shapes: &[ExpertShape; 3]) -> usize {
-    shapes
-        .iter()
-        .map(|shape| shape.rows * shape.row_bytes)
-        .sum()
+    shapes.iter().copied().map(matrix_bytes).sum()
 }
 
 fn bind_sums(
@@ -702,7 +703,9 @@ impl Gpu {
                 Ok((sums, add))
             })
             .collect::<Result<Vec<_>, EngineError>>()?;
-        let bytes = shapes.iter().map(weight_bytes).max().unwrap_or(0) + WEIGHTS_AT + tokens * 8;
+        let bytes = shapes.iter().map(weight_bytes).max().unwrap_or(0)
+            + WEIGHTS_AT
+            + (tokens * 8).next_multiple_of(UNIT_BYTES);
         let memories = |direct: bool| {
             (0..STAGES)
                 .map(|_| Memory::new(device, &resize, bytes, direct))
@@ -729,7 +732,7 @@ impl Gpu {
                         };
                         let resources = [
                             part(0, PARAM_WORDS * 4),
-                            part(WEIGHTS_AT, (bytes - WEIGHTS_AT).next_multiple_of(4)),
+                            part(WEIGHTS_AT, bytes - WEIGHTS_AT),
                             from.as_entire_binding(),
                             to.as_entire_binding(),
                             tables.as_entire_binding(),
@@ -766,23 +769,29 @@ impl Gpu {
         if self.pipelines.contains_key(&kinds) {
             return Ok(());
         }
-        let module = job
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("loki-expert-stream"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(gpu_gemm::experts(kinds))),
-            });
-        let [gate_up, down] = ["gate_up", "down"].map(|entry| {
+        let modules = Groups::ALL.map(|groups| {
+            let source = gpu_gemm::experts(kinds, groups);
+            job.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("loki-expert-stream"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+        });
+        let pipeline = |module: &wgpu::ShaderModule, entry: &str| {
             job.device
                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
                     layout: Some(&self.layout),
-                    module: &module,
+                    module,
                     entry_point: entry,
                     compilation_options: Default::default(),
                 })
-        });
-        self.pipelines.insert(kinds, Pipelines { gate_up, down });
+        };
+        let pipelines = Pipelines {
+            gate_up: modules.each_ref().map(|module| pipeline(module, "gate_up")),
+            down: modules.each_ref().map(|module| pipeline(module, "down")),
+        };
+        self.pipelines.insert(kinds, pipelines);
         Ok(())
     }
 
@@ -860,18 +869,19 @@ impl Gpu {
             .ok_or_else(|| stream_err("missing kernels"))?;
         let [gate, _, down] = &job.shapes;
         let mut pass = encoder.begin_compute_pass(&Default::default());
-        for (part, pipeline, rows) in [
+        for (part, pipelines, rows) in [
             (0, &pipelines.gate_up, gate.rows),
             (1, &pipelines.down, down.rows),
         ] {
-            pass.set_pipeline(pipeline);
+            let mut set = None;
             for (stage, tokens) in self.stages[first..].iter().zip(tokens) {
+                let groups = Groups::of(rows * TOGETHER, *tokens);
+                if set.replace(groups) != Some(groups) {
+                    pass.set_pipeline(&pipelines[groups as usize]);
+                }
                 pass.set_bind_group(0, &stage.bindings[part], &[]);
-                pass.dispatch_workgroups(
-                    tokens.div_ceil(GROUP_TOKENS) as u32,
-                    rows.div_ceil(GROUP_ROWS) as u32,
-                    1,
-                );
+                let (x, y, z) = groups.grid(*tokens, rows, 1);
+                pass.dispatch_workgroups(x, y, z);
             }
         }
         Ok(())
@@ -1250,7 +1260,7 @@ pub(crate) mod tests {
                 activation,
             };
             gpu.prepare(&job).unwrap();
-            let bytes = f64::from(job.offsets()[3]) * 4.0;
+            let bytes = job.offsets()[3] as f64;
             let work = |expert: usize, tokens: usize| Work {
                 expert: expert as u32,
                 tokens: (0..tokens as u32).map(|t| (t, 1.0)).collect(),

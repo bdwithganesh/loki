@@ -17,8 +17,7 @@ fn dense(
     for (var i: u32 = lane; i < quads; i = i + 64u) {
         let v = X[x + i];
         for (var r: u32 = 0u; r < 4u; r = r + 1u) {
-            let at = weights + r * P.cols + i * 4u;
-            let w = vec4<u32>(B0[at], B0[at + 1u], B0[at + 2u], B0[at + 3u]);
+            let w = B0[(weights + r * P.cols) / 4u + i];
             part[r] += dot(bitcast<vec4<f32>>(w), v);
         }
     }
