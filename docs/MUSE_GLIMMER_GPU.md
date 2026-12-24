@@ -33,7 +33,7 @@ bit-identical to the previous release.
 | Hybrid hidden-state handoff | readback | - | After GPU layer `split-1`, the residual stream (`hidden` f32, 6,656 values for the real model) is copied to a mapped readback buffer and passed to `MuseGlimmerRunner::forward_from_hidden` |
 | Hybrid CPU tail layers `split..n_layer` | - | Yes | Existing CPU kernels (`matvec_view`, centered norms, RoPE, attention, SwiGLU, final norm/head); `MuseGlimmerRunner::new_range` owns only tail-layer KV (`SlotState::new_range`) |
 | Sampling, tokenizer, chat rendering, stop ids | - | Yes | Unchanged CPU paths; logits read back once per final token |
-| Batched prompt prefill / token GEMM | - | - | **Not implemented**: prompt prefill loops token-by-token over the same GPU/hybrid forward path (sequential); documented as a remaining limit |
+| Batched prompt prefill / token GEMM | Yes | Yes | Up to 256 tokens per pass; a prefix on the GPU hands the hidden states of all of them to the processor, which takes up to 128 together |
 
 There is no silent CPU fallback for a "GPU" op. `ModelInfo.muse_glimmer.gpu`
 reports the layout, backend (`"gpu"` or `"hybrid"`), layer split, KV/scratch
@@ -318,17 +318,14 @@ Honest reading / roofline:
   all-RAM ~3-4 tok/s, 12 GiB-budget hybrid ~8-10 tok/s, 14 GiB-budget hybrid
   ~12-17 tok/s in these single runs, full GPU on ≥24 GB cards expected
   modestly higher but unmeasured here.
-- Prompt prefill is sequential per token (no batched GEMM yet): 166-token chat
+- When these runs were made, prompts were read token by token (now up to 256 tokens
+  together, see [`PERFORMANCE.md`](PERFORMANCE.md) for current numbers): 166-token chat
   prompt ran 9.44-10.22 s (16.2-17.6 tok/s) vs CPU 63.94 s first run, with high variance
   (one contended chat prompt run took 26.8 s). Decode tokens match CPU exactly
   on the real checkpoint (recorded raw France and chat golden).
 
 ## Remaining limits / TODOs
 
-- **Batched prefill / token GEMM** is not implemented for Muse-Glimmer; prompt
-  processing uses the per-token GEMV path. Adding a batched token-tile
-  GEMV/GEMM plus chunked causal/sliding-ring attention is the main prompt-speed
-  follow-up.
 - **Smaller budgets**: every layer that does not fit runs on the CPU and costs far more
   than on the GPU; a smaller `--ctx-size` frees KV memory for layers.
 - **Deferred features unchanged**: DFlash2 drafting,

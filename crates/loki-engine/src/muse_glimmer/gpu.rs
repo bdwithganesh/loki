@@ -658,11 +658,7 @@ pub(crate) fn estimate_fixed_bytes(
     let scratch_slot = align_up_u64(act.bytes, 256)
         .saturating_add(align_up_u64(readback_elems(cfg, full) * 4, 256))
         .saturating_add(MUSE_UNIFORM_ARENA_RESERVE_BYTES);
-    let prompts = if full {
-        prompt::estimated_bytes(cfg)
-    } else {
-        0
-    };
+    let prompts = prompt::estimated_bytes(cfg);
     let scratch_total = scratch_slot.saturating_mul(slots).saturating_add(prompts);
     let _total = weights
         .saturating_add(aux)
@@ -2416,7 +2412,7 @@ impl MuseGlimmerGpuRunner {
         let mut done = 0;
         while done < tokens.len() {
             let (rest, pos) = (&tokens[done..], start_pos + done);
-            if let Some(count) = self.prefill_chunk(rest, pos, need_last_logits)? {
+            if let Some((count, _)) = self.prefill_chunk(rest, pos, need_last_logits)? {
                 done += count;
                 continue;
             }
@@ -2441,14 +2437,15 @@ impl MuseGlimmerGpuRunner {
         }
     }
 
-    /// Run the first of `tokens` through the layers together and return how many:
-    /// `None` if there are too few, or the kernels for that cannot be used.
+    /// Run the first of `tokens` through the layers together and return how many, with
+    /// their hidden states if there are layers on the processor. `None` if there are too
+    /// few, or the kernels for that cannot be used.
     fn prefill_chunk(
         &mut self,
         tokens: &[u32],
         pos: usize,
         need_last_logits: bool,
-    ) -> Result<Option<usize>, EngineError> {
+    ) -> Result<Option<(usize, Vec<f32>)>, EngineError> {
         if tokens.len() < prompt::WORTH_TOKENS {
             return Ok(None);
         }
@@ -2459,7 +2456,7 @@ impl MuseGlimmerGpuRunner {
             return Ok(None);
         };
         let count = tokens.len().min(pass.tokens);
-        let want_logits = need_last_logits && count == tokens.len();
+        let want_logits = shared.full_gpu && need_last_logits && count == tokens.len();
         let n_embd = shared.cfg.n_embd;
         let mut x = vec![0.0f32; count * n_embd];
         for (i, row) in x.chunks_exact_mut(n_embd).enumerate() {
@@ -2499,8 +2496,13 @@ impl MuseGlimmerGpuRunner {
         if want_logits {
             self.read_logits()?;
         }
+        let hidden = if shared.full_gpu {
+            Vec::new()
+        } else {
+            pass.read_hidden(&shared, count)?
+        };
         self.pos = pos + count;
-        Ok(Some(count))
+        Ok(Some((count, hidden)))
     }
 
     /// Normalised embedding of the token at `pos`, or the row of its image.
@@ -3249,15 +3251,59 @@ impl MuseGlimmerHybridRunner {
                 return Err(EngineError::InvalidToken(token));
             }
         }
-        for (i, &token) in tokens.iter().enumerate() {
-            let want = need_last_logits && i + 1 == tokens.len();
-            self.forward_inner(token, start_pos + i, want)?;
+        let mut done = 0;
+        while done < tokens.len() {
+            let (rest, pos) = (&tokens[done..], start_pos + done);
+            match self.prefill_chunk(rest, pos, need_last_logits) {
+                Ok(Some(0)) => return Ok(None),
+                Ok(Some(count)) => done += count,
+                Ok(None) => {
+                    self.forward_inner(rest[0], pos, need_last_logits && rest.len() == 1)?;
+                    done += 1;
+                }
+                Err(error) => {
+                    self.reset();
+                    return Err(error);
+                }
+            }
         }
         Ok(if need_last_logits {
             Some(self.cpu.logits().to_vec())
         } else {
             None
         })
+    }
+
+    /// Run the first of `tokens` through all layers together and return how many: 0 if
+    /// the request was cancelled, `None` if they have to go one by one.
+    fn prefill_chunk(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        need_last_logits: bool,
+    ) -> Result<Option<usize>, EngineError> {
+        if self.cpu.position() != pos {
+            return Err(gpu_err(format!(
+                "position mismatch: expected {pos}, cpu tail is at {}",
+                self.cpu.position()
+            )));
+        }
+        let Some((count, hidden)) = self.gpu.prefill_chunk(tokens, pos, false)? else {
+            return Ok(None);
+        };
+        let want = need_last_logits && count == tokens.len();
+        if self.cpu.forward_from_hidden(&hidden, pos, want)? {
+            return Ok(Some(count));
+        }
+        // The layers on the processor may have stopped anywhere.
+        let done = self.cpu.position();
+        self.gpu.pos = done;
+        Ok(Some(0))
+    }
+
+    /// Prompt tokens that go through the layers together.
+    pub fn prompt_chunk(&self) -> usize {
+        self.gpu.prompt_chunk()
     }
 }
 

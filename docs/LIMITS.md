@@ -13,7 +13,7 @@ Loki is developed on Windows 11 with an NVIDIA card (Vulkan).
 | Windows x64, NVIDIA, Vulkan | everything, with real models of every family |
 | Windows x64, Direct3D 12 | Llama and Qwen3 with real models. The six models with an engine of their own (below) need Vulkan or Metal, because the Direct3D shader compiler rejects some of their kernels |
 | AMD integrated GPU, Vulkan | the kernels and three small models |
-| macOS on Apple silicon, Metal | the test suite, GPU tests included, for every change; no large models |
+| macOS on Apple silicon, Metal | the test suite, GPU tests included, for every change. The GPU of the test computer is a virtual and very slow one: speed on a real Mac is unknown. No large models |
 | Linux x64 and ARM64 | the test suite without a GPU for every change; no GPU, no large models |
 
 There are kernels for AVX-512, AVX2 and ARM (NEON, faster with the dot products that most
@@ -28,8 +28,8 @@ grids (IQ1 to IQ3) in models whose width is not a multiple of 256.
 - Loki uses one GPU. Several cards are not combined.
 - One request with a model that does not fit onto the GPU uses the whole computer. Further
   requests take turns with it.
-- Muse-Glimmer reads prompts token by token on the processor and when it is divided between GPU
-  and processor. It is quick only when all of it is on the GPU (15 GB of video memory).
+- When Muse-Glimmer is divided, GPU and processor take turns, also while they read a prompt.
+  With all of it on the GPU (15 GB of video memory) it is several times as fast.
 
 ## Models with an engine of their own
 

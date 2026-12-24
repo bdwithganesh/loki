@@ -47,36 +47,6 @@ pub fn rms_norm_heads_inplace(
     }
 }
 
-/// Interleaved (adjacent-pair) rotary embedding in place over `heads` heads.
-///
-/// Pairs are `(2i, 2i + 1)` with `angle = pos * inv_freq[i]`:
-/// `x0' = x0*cos - x1*sin`, `x1' = x0*sin + x1*cos`. This is the GGML NORM
-/// layout stored in the GGUF projections; the full-attention NoPE layers skip
-/// this call entirely.
-pub fn rope_interleaved_inplace(
-    x: &mut [f32],
-    heads: usize,
-    head_dim: usize,
-    pos: usize,
-    inv_freq: &[f32],
-) {
-    debug_assert_eq!(x.len(), heads * head_dim);
-    let half = inv_freq.len();
-    debug_assert_eq!(half * 2, head_dim);
-    let pos = pos as f32;
-    for h in 0..heads {
-        let head = &mut x[h * head_dim..(h + 1) * head_dim];
-        for i in 0..half {
-            let angle = pos * inv_freq[i];
-            let (sin, cos) = angle.sin_cos();
-            let x0 = head[2 * i];
-            let x1 = head[2 * i + 1];
-            head[2 * i] = x0 * cos - x1 * sin;
-            head[2 * i + 1] = x0 * sin + x1 * cos;
-        }
-    }
-}
-
 /// Multiply `out` elementwise by `sigmoid(gate)` (raw gate projection).
 pub fn sigmoid_mul_inplace(out: &mut [f32], gate: &[f32]) {
     debug_assert_eq!(out.len(), gate.len());
@@ -160,74 +130,6 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_rope_matches_hf_rotate_half_on_unpermuted_head() {
-        // Explicit split-half HF rotate_half on a head vector, compared with
-        // the GGUF un-permuted vector rotated by adjacent pairs.
-        let head_dim = 8usize;
-        let pos = 13usize;
-        let inv = rope_inv_freq(500_000.0, head_dim);
-        let hf: Vec<f32> = (0..head_dim)
-            .map(|i| ((i * 5 + 1) % 11) as f32 * 0.07 - 0.3)
-            .collect();
-        // HF split-half: out[j] = x[j]*c - x[j+half]*s; out[j+half] = x[j+half]*c + x[j]*s
-        let half = head_dim / 2;
-        let mut want = vec![0.0f32; head_dim];
-        for j in 0..half {
-            let angle = pos as f32 * inv[j];
-            let (s, c) = angle.sin_cos();
-            want[j] = hf[j] * c - hf[j + half] * s;
-            want[j + half] = hf[j + half] * c + hf[j] * s;
-        }
-        // Un-permute HF rows into interleaved GGUF rows: [x0, x_half, x1, x_half+1, ...]
-        let mut gguf = vec![0.0f32; head_dim];
-        for j in 0..half {
-            gguf[2 * j] = hf[j];
-            gguf[2 * j + 1] = hf[j + half];
-        }
-        // Applying interleaved rotation to the GGUF vector and re-permuting
-        // back to HF layout must equal the split-half result.
-        let mut rotated = gguf.clone();
-        rope_interleaved_inplace(&mut rotated, 1, head_dim, pos, &inv);
-        let mut back = vec![0.0f32; head_dim];
-        for j in 0..half {
-            back[j] = rotated[2 * j];
-            back[j + half] = rotated[2 * j + 1];
-        }
-        for i in 0..head_dim {
-            assert!(
-                (back[i] - want[i]).abs() < 1e-5,
-                "{i}: {} vs {}",
-                back[i],
-                want[i]
-            );
-        }
-        // Rotation preserves per-pair norm.
-        for j in 0..half {
-            let a = rotated[2 * j];
-            let b = rotated[2 * j + 1];
-            let pa = gguf[2 * j];
-            let pb = gguf[2 * j + 1];
-            assert!((a * a + b * b - (pa * pa + pb * pb)).abs() < 1e-5);
-        }
-    }
-
-    #[test]
-    fn rope_applies_per_head_and_leaves_other_heads_independent() {
-        let head_dim = 4usize;
-        let inv = rope_inv_freq(10_000.0, head_dim);
-        let mut x = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let mut one = x.clone();
-        rope_interleaved_inplace(&mut one, 2, head_dim, 3, &inv);
-        for h in 0..2 {
-            let mut head = x[h * head_dim..(h + 1) * head_dim].to_vec();
-            rope_interleaved_inplace(&mut head, 1, head_dim, 3, &inv);
-            assert_eq!(&one[h * head_dim..(h + 1) * head_dim], &head[..]);
-        }
-        x.truncate(0);
-        let _ = x;
-    }
-
-    #[test]
     fn gate_swiglu_softcap_and_window_formulas() {
         let mut out = [1.0f32, 2.0, -3.0];
         let gate = [0.0f32, 100.0, -100.0];
@@ -259,7 +161,6 @@ mod tests {
         let mut huge = [1000.0f32, -1000.0];
         softcap_logits(&mut huge, mult, 20.0);
         assert!((huge[0] - 20.0).abs() < 1e-4 && (huge[1] + 20.0).abs() < 1e-4);
-
         assert_eq!(window_start(0, 2048), 0);
         assert_eq!(window_start(1, 2048), 0);
         assert_eq!(window_start(2047, 2048), 0);

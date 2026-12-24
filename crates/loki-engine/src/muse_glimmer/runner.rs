@@ -5,15 +5,18 @@ use std::sync::Arc;
 use loki_gguf::GgufFile;
 
 use crate::config::{join_rotary_pairs, KvCacheType};
-use crate::forward::{mat_view, matvec_view};
+use crate::cpu_attention::{self, Attention, Cached};
+use crate::cpu_products::{multiply, Inputs};
+use crate::forward::{add_in_place, mat_view, Rotations, Vectors, CPU_BATCH_MAX};
 use crate::muse_glimmer::config::MuseGlimmerConfig;
 use crate::muse_glimmer::ops::{
-    rms_norm_heads_inplace, rms_norm_none, rope_interleaved_inplace, rope_inv_freq,
-    sigmoid_mul_inplace, softcap_logits, swiglu_inplace, window_start,
+    rms_norm_heads_inplace, rms_norm_none, rope_inv_freq, sigmoid_mul_inplace, softcap_logits,
+    swiglu_inplace,
 };
 use crate::muse_glimmer::state::SlotState;
+use crate::par::parallel_for;
 use crate::prompt_images::PromptImages;
-use crate::qwen4exp::ops::{rms_norm, softmax_inplace};
+use crate::qwen4exp::ops::rms_norm;
 use crate::EngineError;
 
 fn read_vec(gguf: &GgufFile, name: &str, expected: usize) -> Result<Vec<f32>, EngineError> {
@@ -74,7 +77,8 @@ impl RunnerWeights {
     }
 }
 
-/// Reusable forward scratch buffers (allocated once per slot).
+/// Activations of a pass, `[token][value]` each. They grow with the longest one.
+#[derive(Default)]
 struct Scratch {
     x: Vec<f32>,
     h: Vec<f32>,
@@ -82,34 +86,65 @@ struct Scratch {
     k: Vec<f32>,
     v: Vec<f32>,
     gate: Vec<f32>,
-    attn_out: Vec<f32>,
+    attn: Vec<f32>,
     proj: Vec<f32>,
     ffn_gate: Vec<f32>,
     ffn_up: Vec<f32>,
-    scores: Vec<f32>,
+    inputs: Inputs,
+    rotations: Rotations,
+    attention: cpu_attention::Scratch,
 }
 
 impl Scratch {
-    fn new(cfg: &MuseGlimmerConfig, capacity: usize) -> Self {
-        Self {
-            x: vec![0.0; cfg.n_embd],
-            h: vec![0.0; cfg.n_embd],
-            q: vec![0.0; cfg.q_dim()],
-            k: vec![0.0; cfg.kv_dim()],
-            v: vec![0.0; cfg.kv_dim()],
-            gate: vec![0.0; cfg.q_dim()],
-            attn_out: vec![0.0; cfg.q_dim()],
-            proj: vec![0.0; cfg.n_embd],
-            ffn_gate: vec![0.0; cfg.n_ff],
-            ffn_up: vec![0.0; cfg.n_ff],
-            scores: vec![0.0; capacity],
+    fn reserve(&mut self, cfg: &MuseGlimmerConfig, tokens: usize) {
+        for (buffer, len) in [
+            (&mut self.x, cfg.n_embd),
+            (&mut self.h, cfg.n_embd),
+            (&mut self.q, cfg.q_dim()),
+            (&mut self.k, cfg.kv_dim()),
+            (&mut self.v, cfg.kv_dim()),
+            (&mut self.gate, cfg.q_dim()),
+            (&mut self.attn, cfg.q_dim()),
+            (&mut self.proj, cfg.n_embd),
+            (&mut self.ffn_gate, cfg.n_ff),
+            (&mut self.ffn_up, cfg.n_ff),
+        ] {
+            if buffer.len() < tokens * len {
+                buffer.resize(tokens * len, 0.0);
+            }
         }
     }
 }
 
-fn mv(gguf: &GgufFile, name: &str, x: &[f32], out: &mut [f32]) -> Result<(), EngineError> {
-    let view = mat_view(gguf, name)?;
-    matvec_view(&view, 0, x, out)
+/// `out[token] = matrix * input[token]` for matrices with the same input, which
+/// `fill(token, input)` computes from what is left of `input`.
+fn products(
+    gguf: &GgufFile,
+    inputs: &mut Inputs,
+    names: &[&str],
+    outs: &mut [&mut [f32]],
+    input: &mut [f32],
+    count: usize,
+    fill: &(dyn Fn(usize, &mut [f32]) + Sync),
+) -> Result<(), EngineError> {
+    let views = names
+        .iter()
+        .map(|name| mat_view(gguf, name))
+        .collect::<Result<Vec<_>, _>>()?;
+    inputs.prepare(&views, count);
+    let len = input.len() / count;
+    let (vectors, prepared) = (Vectors::new(input, len), &*inputs);
+    parallel_for(count, |token| {
+        // SAFETY: every task has its own token.
+        unsafe {
+            let input = vectors.get(token);
+            fill(token, input);
+            prepared.set(token, input);
+        }
+    });
+    let outs = outs.iter_mut().map(|out| &mut **out);
+    let mut pairs: Vec<_> = views.into_iter().zip(outs).collect();
+    multiply(&mut pairs, inputs)
 }
 
 /// CPU runner for one sequence slot of a Muse-Glimmer model.
@@ -166,7 +201,8 @@ impl MuseGlimmerRunner {
         let inv_freq = rope_inv_freq(cfg.rope_theta, cfg.rope_dim);
         let logits = vec![0.0f32; cfg.n_vocab];
         let state = SlotState::try_new_range(&cfg, capacity, start_layer, cfg.n_layer)?;
-        let scratch = Scratch::new(&cfg, capacity);
+        let mut scratch = Scratch::default();
+        scratch.reserve(&cfg, 1);
         Ok(Self {
             gguf,
             cfg,
@@ -220,7 +256,6 @@ impl MuseGlimmerRunner {
         // While shrinking, some layers may already be small.
         self.capacity = self.capacity.min(capacity);
         self.state.resize(&self.cfg, capacity)?;
-        self.scratch.scores = vec![0.0; capacity];
         self.capacity = capacity;
         Ok(())
     }
@@ -317,15 +352,20 @@ impl MuseGlimmerRunner {
                 return Err(EngineError::InvalidToken(token));
             }
         }
-        for (i, &token) in tokens.iter().enumerate() {
-            let want = need_last_logits && i + 1 == tokens.len();
-            self.forward_inner(token, start_pos + i, want)?;
+        let mut pos = start_pos;
+        let mut last_len = 0;
+        for chunk in tokens.chunks(self.chunk()) {
+            if !self.pass(chunk, pos)? {
+                return Ok(None);
+            }
+            pos += chunk.len();
+            last_len = chunk.len();
         }
-        Ok(if need_last_logits {
-            Some(self.logits.clone())
-        } else {
-            None
-        })
+        if !need_last_logits {
+            return Ok(None);
+        }
+        self.last_logits(last_len - 1)?;
+        Ok(Some(self.logits.clone()))
     }
 
     /// Greedy-verification batch: feed `tokens` at `start_pos..` and return
@@ -367,11 +407,24 @@ impl MuseGlimmerRunner {
             .checked_mul(n_vocab)
             .ok_or_else(|| EngineError::Inference("muse-glimmer verify size overflow".into()))?;
         let mut rows = vec![0.0f32; out_len];
-        for (i, &token) in tokens.iter().enumerate() {
-            self.forward_inner(token, start_pos + i, true)?;
-            rows[i * n_vocab..(i + 1) * n_vocab].copy_from_slice(&self.logits);
+        let size = self.chunk();
+        let mut pos = start_pos;
+        for (chunk, logits) in tokens.chunks(size).zip(rows.chunks_mut(size * n_vocab)) {
+            self.pass(chunk, pos)?;
+            self.head(0, chunk.len(), logits)?;
+            pos += chunk.len();
         }
         Ok(rows)
+    }
+
+    /// Tokens that go through the layers together at most. The ring of a sliding layer
+    /// keeps the window of the first one while the last one is stored.
+    fn chunk(&self) -> usize {
+        let rings = self.state.layers.iter();
+        rings
+            .filter(|layer| layer.sliding && layer.ring_len < self.capacity)
+            .map(|layer| layer.ring_len - layer.window + 1)
+            .fold(CPU_BATCH_MAX, usize::min)
     }
 
     fn forward_inner(
@@ -395,42 +448,56 @@ impl MuseGlimmerRunner {
                 capacity: self.capacity,
             });
         }
-        let gguf = Arc::clone(&self.gguf);
-        // Embedding lookup followed by a weightless RMS norm (no gain).
-        let embed = gguf
-            .tensor_row_f32("token_embd.weight", token as usize)
-            .map_err(|e| {
-                EngineError::Inference(format!(
-                    "muse-glimmer: embedding lookup for token {token} failed: {e}"
-                ))
-            })?;
-        if embed.len() != self.cfg.n_embd {
-            return Err(EngineError::Inference(format!(
-                "muse-glimmer: embedding row has {} values, expected {}",
-                embed.len(),
-                self.cfg.n_embd
-            )));
+        self.pass(&[token], pos)?;
+        if need_logits {
+            self.last_logits(0)?;
         }
-        let embed = self.images.row(pos).unwrap_or(&embed);
-        rms_norm_none(embed, self.cfg.rms_eps, &mut self.scratch.x);
-        self.run_layers_from_x(pos, need_logits)?;
         Ok(())
     }
 
-    /// Execute the CPU-tail layers starting from a pre-computed residual
-    /// stream (the GPU prefix output in a hybrid runner). The runner must be
-    /// positioned at `pos`; on success the position advances to `pos + 1`.
+    /// Run `tokens` from position `pos` on through the layers. `false` if the request
+    /// was cancelled: the position is as before then.
+    fn pass(&mut self, tokens: &[u32], pos: usize) -> Result<bool, EngineError> {
+        self.scratch.reserve(&self.cfg, tokens.len());
+        let rows = self.scratch.x.chunks_exact_mut(self.cfg.n_embd);
+        for (i, (&token, row)) in tokens.iter().zip(rows).enumerate() {
+            // Embedding lookup followed by a weightless RMS norm (no gain).
+            let embed = self
+                .gguf
+                .tensor_row_f32("token_embd.weight", token as usize)
+                .map_err(|e| {
+                    EngineError::Inference(format!(
+                        "muse-glimmer: embedding lookup for token {token} failed: {e}"
+                    ))
+                })?;
+            if embed.len() != self.cfg.n_embd {
+                return Err(EngineError::Inference(format!(
+                    "muse-glimmer: embedding row has {} values, expected {}",
+                    embed.len(),
+                    self.cfg.n_embd
+                )));
+            }
+            let embed = self.images.row(pos + i).unwrap_or(&embed);
+            rms_norm_none(embed, self.cfg.rms_eps, row);
+        }
+        self.run_layers(tokens.len(), pos)
+    }
+
+    /// Run the layers of a CPU tail for the hidden states `[token][n_embd]` that the GPU
+    /// computed for the tokens from position `pos` on. `false` if the request was
+    /// cancelled.
     pub(crate) fn forward_from_hidden(
         &mut self,
         hidden: &[f32],
         pos: usize,
-        need_logits: bool,
-    ) -> Result<(), EngineError> {
-        if hidden.len() != self.cfg.n_embd {
+        need_last_logits: bool,
+    ) -> Result<bool, EngineError> {
+        let n_embd = self.cfg.n_embd;
+        let count = hidden.len() / n_embd;
+        if count == 0 || hidden.len() != count * n_embd {
             return Err(EngineError::Inference(format!(
-                "muse-glimmer: hidden input has {} values, expected {}",
+                "muse-glimmer: hidden input has {} values, expected {n_embd} per token",
                 hidden.len(),
-                self.cfg.n_embd
             )));
         }
         if pos != self.state.pos {
@@ -439,24 +506,35 @@ impl MuseGlimmerRunner {
                 self.state.pos
             )));
         }
-        if pos >= self.capacity {
+        if pos + count > self.capacity {
             return Err(EngineError::ContextLengthExceeded {
-                needed: pos + 1,
+                needed: pos + count,
                 capacity: self.capacity,
             });
         }
-        self.scratch.x.copy_from_slice(hidden);
-        self.run_layers_from_x(pos, need_logits)
+        let mut pos = pos;
+        let mut last_len = 0;
+        for rows in hidden.chunks(self.chunk() * n_embd) {
+            let count = rows.len() / n_embd;
+            self.scratch.reserve(&self.cfg, count);
+            self.scratch.x[..rows.len()].copy_from_slice(rows);
+            if !self.run_layers(count, pos)? {
+                return Ok(false);
+            }
+            pos += count;
+            last_len = count;
+        }
+        if need_last_logits {
+            self.last_logits(last_len - 1)?;
+        }
+        Ok(true)
     }
 
-    fn run_layers_from_x(&mut self, pos: usize, need_logits: bool) -> Result<(), EngineError> {
-        let gguf = Arc::clone(&self.gguf);
-        let cfg = &self.cfg;
-        let start_layer = self.start_layer;
-        let state = &mut self.state;
-        let weights = &self.weights;
-        let logits = &mut self.logits;
-        let inv_freq = &self.inv_freq;
+    /// Run the hidden states of `count` tokens in `scratch.x` through the layers.
+    /// `false` if the request was cancelled: the position is as before then.
+    fn run_layers(&mut self, count: usize, pos: usize) -> Result<bool, EngineError> {
+        let gguf = &*self.gguf;
+        let (cfg, state) = (&self.cfg, &mut self.state);
         let Scratch {
             x,
             h,
@@ -464,135 +542,171 @@ impl MuseGlimmerRunner {
             k,
             v,
             gate,
-            attn_out,
+            attn,
             proj,
             ffn_gate,
             ffn_up,
-            scores,
+            inputs,
+            rotations,
+            attention,
         } = &mut self.scratch;
+        let (hidden, ff) = (cfg.n_embd, cfg.n_ff);
+        let (q_dim, kv_dim, head_dim) = (cfg.q_dim(), cfg.kv_dim(), cfg.head_dim);
+        let (h, proj) = (&mut h[..count * hidden], &mut proj[..count * hidden]);
+        let (q, attn) = (&mut q[..count * q_dim], &mut attn[..count * q_dim]);
+        let (k, v) = (&mut k[..count * kv_dim], &mut v[..count * kv_dim]);
+        let gate = &mut gate[..count * q_dim];
+        let (ffn_gate, ffn_up) = (&mut ffn_gate[..count * ff], &mut ffn_up[..count * ff]);
+        let (eps, post_eps) = (cfg.rms_eps, cfg.post_norm_eps);
+        rotations.set(&self.inv_freq, 1.0, pos, count);
 
-        let hidden = cfg.n_embd;
-        let hd = cfg.head_dim;
-        let n_head = cfg.n_head;
-        let n_head_kv = cfg.n_head_kv;
-        let kv_dim = cfg.kv_dim();
-        let group = n_head / n_head_kv;
-        let rms_eps = cfg.rms_eps;
-        let post_eps = cfg.post_norm_eps;
-        let scale = 1.0 / (hd as f32).sqrt();
-
-        for layer in start_layer..cfg.n_layer {
-            let p = format!("blk.{layer}.");
-            let lw = &weights.layers[layer];
+        // SAFETY of all uses of `Vectors`: every task has its own token.
+        let x = Vectors::new(&mut x[..count * hidden], hidden);
+        for layer in self.start_layer..cfg.n_layer {
+            // On a slow processor, a pass takes seconds.
+            if count > 1 && crate::cancel::requested() {
+                return Ok(false);
+            }
+            let name = |part: &str| format!("blk.{layer}.{part}.weight");
+            let gains = &self.weights.layers[layer];
             let sliding = cfg.sliding[layer];
-
-            // Pre-attention RMSNorm (centered gain stored as 1 + w).
-            rms_norm(x, &lw.attn_norm, rms_eps, h);
-
-            // Q/K/V projections.
-            mv(&gguf, &format!("{p}attn_q.weight"), h, q)?;
-            mv(&gguf, &format!("{p}attn_k.weight"), h, k)?;
-            mv(&gguf, &format!("{p}attn_v.weight"), h, v)?;
-            if cfg.source_rotary_split_half {
-                for head in q.chunks_exact_mut(hd).chain(k.chunks_exact_mut(hd)) {
-                    join_rotary_pairs(head, 1);
-                }
+            products(
+                gguf,
+                inputs,
+                &[
+                    &name("attn_q"),
+                    &name("attn_k"),
+                    &name("attn_v"),
+                    &name("attn_gate"),
+                ],
+                &mut [q, k, v, gate],
+                h,
+                count,
+                &|token, h| rms_norm(unsafe { x.get(token) }, &gains.attn_norm, eps, h),
+            )?;
+            {
+                let (q, k) = (Vectors::new(q, q_dim), Vectors::new(k, kv_dim));
+                parallel_for(count, |token| {
+                    let (q, k) = unsafe { (q.get(token), k.get(token)) };
+                    if cfg.source_rotary_split_half {
+                        let heads = q.chunks_exact_mut(head_dim);
+                        for head in heads.chain(k.chunks_exact_mut(head_dim)) {
+                            join_rotary_pairs(head, 1);
+                        }
+                    }
+                    // The query gain absorbs qk_scale_factor = 3.87; the key gain is 1.
+                    rms_norm_heads_inplace(q, cfg.n_head, head_dim, &gains.attn_q_norm, eps);
+                    rms_norm_heads_inplace(k, cfg.n_head_kv, head_dim, &gains.attn_k_norm, eps);
+                    // Layers with full attention do not know the positions.
+                    if sliding {
+                        rotations.apply(q, token, head_dim, true);
+                        rotations.apply(k, token, head_dim, true);
+                    }
+                });
             }
-
-            // Per-head scaleless QK norm with stored gain vectors (the query
-            // gain absorbs qk_scale_factor = 3.87; the key gain is 1.0).
-            rms_norm_heads_inplace(q, n_head, hd, &lw.attn_q_norm, rms_eps);
-            rms_norm_heads_inplace(k, n_head_kv, hd, &lw.attn_k_norm, rms_eps);
-
-            // Sliding layers use interleaved RoPE; full-attention layers are NoPE.
-            if sliding {
-                rope_interleaved_inplace(q, n_head, hd, pos, inv_freq);
-                rope_interleaved_inplace(k, n_head_kv, hd, pos, inv_freq);
+            let rows = k.chunks_exact(kv_dim).zip(v.chunks_exact(kv_dim));
+            for (token, (k, v)) in rows.enumerate() {
+                state.store(pos + token, layer, k, v);
             }
-
-            state.store(pos, layer, k, v);
-            let layer_kv = &state.layers[layer - start_layer];
-
-            // Output gate projection from the pre-attention normed input.
-            mv(&gguf, &format!("{p}attn_gate.weight"), h, gate)?;
-
-            let start = if sliding {
-                window_start(pos, cfg.sliding_window)
-            } else {
-                0
+            let cache = &state.layers[layer - self.start_layer];
+            let attend = Attention {
+                keys: Cached::F32(&cache.k),
+                values: Cached::F32(&cache.v),
+                heads: cfg.n_head,
+                kv_heads: cfg.n_head_kv,
+                key_len: head_dim,
+                value_len: head_dim,
+                rows: cache.ring_len,
+                window: if sliding { cache.window } else { usize::MAX },
             };
-            let len = pos - start + 1;
-            if len > scores.len() {
-                return Err(EngineError::Inference(
-                    "muse-glimmer: attention span exceeds scratch buffer".into(),
-                ));
+            attend.run(q, pos, attn, attention);
+            let gate = Vectors::new(gate, q_dim);
+            products(
+                gguf,
+                inputs,
+                &[&name("attn_output")],
+                &mut [proj],
+                attn,
+                count,
+                &|token, attn| sigmoid_mul_inplace(attn, unsafe { gate.get(token) }),
+            )?;
+            {
+                let proj = Vectors::new(proj, hidden);
+                products(
+                    gguf,
+                    inputs,
+                    &[&name("ffn_gate"), &name("ffn_up")],
+                    &mut [ffn_gate, ffn_up],
+                    h,
+                    count,
+                    &|token, h| {
+                        let (x, proj) = unsafe { (x.get(token), proj.get(token)) };
+                        rms_norm(proj, &gains.post_attention_norm, post_eps, h);
+                        add_in_place(x, h);
+                        rms_norm(x, &gains.ffn_norm, eps, h);
+                    },
+                )?;
             }
-            for head in 0..n_head {
-                let kvh = head / group;
-                let qh = &q[head * hd..(head + 1) * hd];
-                for (idx, j) in (start..=pos).enumerate() {
-                    let slot = layer_kv.slot(j);
-                    let base = slot * kv_dim + kvh * hd;
-                    let kvec = &layer_kv.k[base..base + hd];
-                    let mut dot = 0.0f32;
-                    for d in 0..hd {
-                        dot += qh[d] * kvec[d];
-                    }
-                    scores[idx] = dot * scale;
-                }
-                softmax_inplace(&mut scores[..len]);
-                let out = &mut attn_out[head * hd..(head + 1) * hd];
-                out.fill(0.0);
-                for (idx, j) in (start..=pos).enumerate() {
-                    let slot = layer_kv.slot(j);
-                    let base = slot * kv_dim + kvh * hd;
-                    let vvec = &layer_kv.v[base..base + hd];
-                    let w = scores[idx];
-                    for d in 0..hd {
-                        out[d] += w * vvec[d];
-                    }
-                }
-            }
-            sigmoid_mul_inplace(attn_out, gate);
-            mv(&gguf, &format!("{p}attn_output.weight"), attn_out, proj)?;
-
-            // Post-attention RMSNorm (eps 1e-8) then residual add.
-            rms_norm(proj, &lw.post_attention_norm, post_eps, h);
-            for i in 0..hidden {
-                x[i] += h[i];
-            }
-
-            // Pre-FFN RMSNorm, SwiGLU MLP, post-FFN RMSNorm (eps 1e-8), residual.
-            rms_norm(x, &lw.ffn_norm, rms_eps, h);
-            mv(&gguf, &format!("{p}ffn_gate.weight"), h, ffn_gate)?;
-            mv(&gguf, &format!("{p}ffn_up.weight"), h, ffn_up)?;
-            swiglu_inplace(ffn_gate, ffn_up);
-            mv(&gguf, &format!("{p}ffn_down.weight"), ffn_gate, proj)?;
-            rms_norm(proj, &lw.post_ffw_norm, post_eps, h);
-            for i in 0..hidden {
-                x[i] += h[i];
-            }
+            let up = Vectors::new(ffn_up, ff);
+            products(
+                gguf,
+                inputs,
+                &[&name("ffn_down")],
+                &mut [proj],
+                ffn_gate,
+                count,
+                &|token, gate| swiglu_inplace(gate, unsafe { up.get(token) }),
+            )?;
+            let (h, proj) = (Vectors::new(h, hidden), Vectors::new(proj, hidden));
+            parallel_for(count, |token| {
+                let (x, h, proj) = unsafe { (x.get(token), h.get(token), proj.get(token)) };
+                rms_norm(proj, &gains.post_ffw_norm, post_eps, h);
+                add_in_place(x, h);
+            });
         }
+        state.pos = pos + count;
+        Ok(true)
+    }
 
-        if need_logits {
-            rms_norm(x, &weights.output_norm, rms_eps, h);
-            mv(&gguf, "output.weight", h, logits)?;
-            match (cfg.logit_scale, cfg.final_logit_softcap) {
-                (Some(m), Some(cap)) => softcap_logits(logits, m, cap),
-                (Some(m), None) => {
-                    for value in logits.iter_mut() {
-                        *value *= m;
-                    }
+    /// Logits after the token at `index` of the last pass.
+    fn last_logits(&mut self, index: usize) -> Result<(), EngineError> {
+        let mut logits = std::mem::take(&mut self.logits);
+        let result = self.head(index, 1, &mut logits);
+        self.logits = logits;
+        result
+    }
+
+    /// Logits of `count` tokens of the last pass from `first` on.
+    fn head(&mut self, first: usize, count: usize, logits: &mut [f32]) -> Result<(), EngineError> {
+        let cfg = &self.cfg;
+        let Scratch { x, h, inputs, .. } = &mut self.scratch;
+        let x = &x[first * cfg.n_embd..][..count * cfg.n_embd];
+        products(
+            &self.gguf,
+            inputs,
+            &["output.weight"],
+            &mut [&mut *logits],
+            &mut h[..count * cfg.n_embd],
+            count,
+            &|token, h| {
+                let x = &x[token * cfg.n_embd..][..cfg.n_embd];
+                rms_norm(x, &self.weights.output_norm, cfg.rms_eps, h);
+            },
+        )?;
+        match (cfg.logit_scale, cfg.final_logit_softcap) {
+            (Some(m), Some(cap)) => softcap_logits(logits, m, cap),
+            (Some(m), None) => {
+                for value in logits.iter_mut() {
+                    *value *= m;
                 }
-                (None, Some(cap)) => {
-                    for value in logits.iter_mut() {
-                        *value = cap * (*value / cap).tanh();
-                    }
-                }
-                (None, None) => {}
             }
+            (None, Some(cap)) => {
+                for value in logits.iter_mut() {
+                    *value = cap * (*value / cap).tanh();
+                }
+            }
+            (None, None) => {}
         }
-        state.pos = pos + 1;
         Ok(())
     }
 }

@@ -84,6 +84,8 @@ pub(super) struct PromptPass {
     plain: wgpu::BindGroup,
     /// Matrices of each layer in [`GpuLayer::matrices`] order.
     weights: Vec<Vec<wgpu::BindGroup>>,
+    /// The hidden states for the layers on the processor, if there are any.
+    hidden: Option<wgpu::Buffer>,
     in_flight: InFlight,
 }
 
@@ -145,7 +147,6 @@ impl PromptPass {
         }
         // A ring keeps the window of the first token while the last one is stored.
         let fits = tokens <= cfg.ring_margin() + 1
-            && shared.full_gpu
             && gpu_attention::fits(cfg.head_dim, group)
             && cfg.rope_dim == cfg.head_dim
             && divisions.iter().all(|(_, division)| division.is_some())
@@ -174,6 +175,14 @@ impl PromptPass {
         let bytes = (tokens * floats_per_token(cfg) * 4) as u64;
         let scratch = resize.allocate("muse-prompt", bytes, Placement::Vram)?;
         drop(resize);
+        let hidden = (!shared.full_gpu).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("muse-prompt-hidden"),
+                size: (tokens * cfg.n_embd * 4) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        });
         let ops = (shared.gpu_layers * OPS_PER_LAYER) as u64;
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("muse-prompt-params"),
@@ -247,6 +256,7 @@ impl PromptPass {
             regions,
             plain,
             weights,
+            hidden,
             scratch,
             params,
             kernels,
@@ -320,6 +330,10 @@ impl PromptPass {
                 if let Some(finish) = finish.take() {
                     finish(&mut encoder, &self.scratch, last)?;
                 }
+                if let Some(hidden) = &self.hidden {
+                    let bytes = std::mem::size_of_val(x) as u64;
+                    encoder.copy_buffer_to_buffer(&self.scratch, at, hidden, 0, bytes);
+                }
             }
             queue.write_buffer(&self.params, sent as u64, &params.data[sent..]);
             sent = params.data.len();
@@ -329,6 +343,17 @@ impl PromptPass {
                 .push(device, queue.submit(Some(encoder.finish())));
         }
         Ok(())
+    }
+
+    /// The hidden states `[token][n_embd]` of the `tokens` that ran last.
+    pub(super) fn read_hidden(
+        &self,
+        shared: &MuseGlimmerGpuShared,
+        tokens: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        let hidden = self.hidden.as_ref();
+        let hidden = hidden.ok_or_else(|| gpu_err("all layers are on the GPU"))?;
+        map_readback_f32(&shared.device, hidden, tokens * shared.cfg.n_embd)
     }
 
     fn encode_layer<'a>(

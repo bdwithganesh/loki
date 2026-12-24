@@ -532,7 +532,8 @@ fn run_golden_case(spec: &TinySpec, case: &serde_json::Value, capacity: usize) {
         max_abs
     );
 
-    // 2. Sequential prompt final logits == prefill_batch == chunked prefill (bitwise).
+    // 2. Token by token, the whole prompt and chunks of it end with the same logits, up to
+    // the order in which products are added.
     let mut sequential = tiny_runner(spec, capacity);
     let mut seq_logits = Vec::new();
     for (pos, &token) in prompt.iter().enumerate() {
@@ -543,7 +544,7 @@ fn run_golden_case(spec: &TinySpec, case: &serde_json::Value, capacity: usize) {
         .prefill_batch(&prompt, 0, true)
         .unwrap()
         .expect("batch logits");
-    assert_eq!(seq_logits, batch_logits);
+    assert!(max_abs_diff(&seq_logits, &batch_logits) < 2e-6);
     let mut chunked = tiny_runner(spec, capacity);
     let chunk_sizes = [1usize, 3, 7, 19, 2, 5];
     let mut start = 0usize;
@@ -562,7 +563,7 @@ fn run_golden_case(spec: &TinySpec, case: &serde_json::Value, capacity: usize) {
         start = end;
         chunk_idx += 1;
     }
-    assert_eq!(last.expect("chunk logits"), seq_logits);
+    assert!(max_abs_diff(&last.expect("chunk logits"), &seq_logits) < 2e-6);
     assert_eq!(runner.position(), prompt.len());
 
     // 3. Reset yields identical logits again.
@@ -1776,7 +1777,7 @@ fn gpu_checkpoints_continue_like_a_fresh_runner() {
 /// their buffers have grown.
 #[cfg(feature = "gpu")]
 #[test]
-fn gpu_prompt_chunks_match_single_tokens() {
+fn prompt_chunks_match_single_tokens() {
     let wide = TinySpec {
         n_head: 4,
         n_head_kv: 2,
@@ -1793,53 +1794,67 @@ fn gpu_prompt_chunks_match_single_tokens() {
             GgmlType::IQ4_XS
         }
     }];
-    for (spec, chunk) in [(quant_spec(), 64), (wide, 256)] {
+    for (spec, chunk_of_model) in [(quant_spec(), 64), (wide, 256)] {
         for format in formats {
             let bytes = quant_gguf_bytes_with(&spec, GgmlType::IQ4_XS, GgmlType::Q6_K, format);
             let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
             let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
-            let runner = |capacity| {
+            let text: Vec<u32> = (0..1000).map(|i| (i * i / 7 + i * 5) % 64).collect();
+            macro_rules! check {
+                ($name:literal, $runner:expr, $chunk:expr) => {
+                    let (runner, chunk) = ($runner, $chunk);
+                    let mut single = runner(1000).unwrap();
+                    let rows: Vec<Vec<f32>> = (0..text.len())
+                        .map(|pos| single.forward_token(text[pos], pos).unwrap().to_vec())
+                        .collect();
+                    let mut long = runner(400).unwrap();
+                    let check = |got: &[f32], pos: usize| {
+                        let size = rows[pos].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                        let difference = max_abs_diff(got, &rows[pos]);
+                        let name = $name;
+                        assert!(difference <= 2e-3 * size, "{name} at {pos}: {difference}");
+                    };
+                    for (start, end) in [(0, 390), (390, 393), (393, 397), (397, 860), (860, 990)] {
+                        if end > 400 {
+                            long.resize(1000).unwrap();
+                        }
+                        let logits = long.prefill_batch(&text[start..end], start, true).unwrap();
+                        assert_eq!(chunk(&long), chunk_of_model);
+                        check(&logits.unwrap(), end - 1);
+                        assert_eq!(long.position(), end);
+                    }
+                    for pos in 990..1000 {
+                        check(long.forward_token(text[pos], pos).unwrap(), pos);
+                    }
+                    // Without the logits, and back by a few tokens.
+                    long.reset();
+                    assert!(long
+                        .prefill_batch(&text[..700], 0, false)
+                        .unwrap()
+                        .is_none());
+                    long.rewind(690).unwrap();
+                    let logits = long.prefill_batch(&text[690..720], 690, true).unwrap();
+                    check(&logits.unwrap(), 719);
+                };
+            }
+            let cpu = |capacity| MuseGlimmerRunner::new(Arc::clone(&gguf), cfg.clone(), capacity);
+            check!("processor", cpu, |_: &MuseGlimmerRunner| chunk_of_model);
+            let gpu = |capacity| {
                 let gguf = Arc::clone(&gguf);
                 MuseGlimmerGpuRunner::new(gguf, cfg.clone(), capacity, spec.n_layer, None)
             };
-            let mut single = match runner(1000) {
+            match gpu(8) {
                 Err(e) if is_gpu_unavailable(&e) => {
-                    eprintln!("skipping gpu_prompt_chunks_match_single_tokens: {e}");
-                    return;
+                    eprintln!("skipping the GPU part of prompt_chunks_match_single_tokens: {e}");
+                    continue;
                 }
-                runner => runner.unwrap(),
-            };
-            let text: Vec<u32> = (0..1000).map(|i| (i * i / 7 + i * 5) % 64).collect();
-            let rows: Vec<Vec<f32>> = (0..text.len())
-                .map(|pos| single.forward_token(text[pos], pos).unwrap().to_vec())
-                .collect();
-            let mut long = runner(400).unwrap();
-            let check = |got: &[f32], pos: usize| {
-                let size = rows[pos].iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                let difference = max_abs_diff(got, &rows[pos]);
-                assert!(difference <= 2e-3 * size, "position {pos}: {difference}");
-            };
-            for (start, end) in [(0, 390), (390, 393), (393, 397), (397, 860), (860, 990)] {
-                if end > 400 {
-                    long.resize(1000).unwrap();
-                }
-                let logits = long.prefill_batch(&text[start..end], start, true).unwrap();
-                assert_eq!(long.prompt_chunk(), chunk);
-                check(&logits.unwrap(), end - 1);
-                assert_eq!(long.position(), end);
+                runner => drop(runner.unwrap()),
             }
-            for pos in 990..1000 {
-                check(long.forward_token(text[pos], pos).unwrap(), pos);
-            }
-            // Without the logits, and back by a few tokens.
-            long.reset();
-            assert!(long
-                .prefill_batch(&text[..700], 0, false)
-                .unwrap()
-                .is_none());
-            long.rewind(690).unwrap();
-            let logits = long.prefill_batch(&text[690..720], 690, true).unwrap();
-            check(&logits.unwrap(), 719);
+            check!("GPU", gpu, MuseGlimmerGpuRunner::prompt_chunk);
+            let both = |capacity| {
+                MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg.clone(), capacity, 2, None)
+            };
+            check!("both", both, MuseGlimmerHybridRunner::prompt_chunk);
         }
     }
 }
@@ -2354,9 +2369,9 @@ fn gpu_planner_matrix_and_head_buffer_limits() {
 #[test]
 fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
     // muse-glimmer treats --gpu-layers all/omitted/auto as the VRAM planner:
-    // with a 3 MiB budget the tiny quantized model fits exactly two GPU layers
-    // (2 MiB scratch reserve + two layers; the embedding stays on the host)
-    // and runs as a hybrid.
+    // with a 6 MiB budget the tiny quantized model fits exactly two GPU layers
+    // (scratch reserve, buffers for prompts and two layers; the embedding stays on the
+    // host) and runs as a hybrid.
     let spec = quant_spec();
     let bytes = quant_gguf_bytes(&spec);
     let file = temp_gguf(&bytes, "gpu-all-alias");
@@ -2366,7 +2381,7 @@ fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
             context_size: Some(16),
             device: Device::Gpu,
             gpu_layers: GpuLayers::All,
-            vram_budget_mib: Some(3),
+            vram_budget_mib: Some(6),
             prompt_cache: false,
             ..EngineOptions::default()
         },
@@ -2376,7 +2391,7 @@ fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
             eprintln!("skipping gpu_synthetic_all_alias_plans_hybrid_and_offload_none: {e}");
             return;
         }
-        Err(e) => panic!("3 MiB planner load failed: {e}"),
+        Err(e) => panic!("6 MiB planner load failed: {e}"),
     };
     let info = engine.info();
     assert!(
@@ -2396,7 +2411,7 @@ fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
     assert_eq!(summary.backend, "hybrid");
     assert_eq!(summary.gpu_layers, 2);
     assert_eq!(summary.cpu_layers, spec.n_layer - 2);
-    assert_eq!(summary.vram_budget_mib, 3);
+    assert_eq!(summary.vram_budget_mib, 6);
     assert!(!summary.output_head_on_gpu);
 }
 

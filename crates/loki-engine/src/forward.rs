@@ -497,6 +497,8 @@ impl KvCache {
             kv_heads: cfg.n_head_kv,
             key_len: cfg.key_len,
             value_len: cfg.value_len,
+            rows: self.capacity,
+            window: usize::MAX,
         }
     }
 }
@@ -1301,14 +1303,14 @@ impl<'a> Matrix<'a> {
 }
 
 /// A buffer of vectors that are written by different threads.
-struct Vectors {
+pub(crate) struct Vectors {
     data: SendPtr,
     count: usize,
     len: usize,
 }
 
 impl Vectors {
-    fn new(data: &mut [f32], len: usize) -> Self {
+    pub(crate) fn new(data: &mut [f32], len: usize) -> Self {
         Self {
             count: data.len() / len.max(1),
             data: SendPtr(data.as_mut_ptr()),
@@ -1319,14 +1321,14 @@ impl Vectors {
     /// # Safety
     /// The buffer is alive, and nobody else uses the vector at the same time.
     #[allow(clippy::mut_from_ref)]
-    unsafe fn get(&self, index: usize) -> &mut [f32] {
+    pub(crate) unsafe fn get(&self, index: usize) -> &mut [f32] {
         assert!(index < self.count);
         // SAFETY: in bounds, the rest is up to the caller.
         unsafe { std::slice::from_raw_parts_mut(self.data.get().add(index * self.len), self.len) }
     }
 }
 
-fn add_in_place(a: &mut [f32], b: &[f32]) {
+pub(crate) fn add_in_place(a: &mut [f32], b: &[f32]) {
     for (x, y) in a.iter_mut().zip(b.iter()) {
         *x += *y;
     }
@@ -1354,13 +1356,13 @@ pub(crate) fn silu(x: f32) -> f32 {
 
 /// Rotations of the heads for the tokens of a pass: `[token][cosines, sines]`.
 #[derive(Default)]
-struct Rotations {
+pub(crate) struct Rotations {
     pairs: usize,
     values: Vec<f32>,
 }
 
 impl Rotations {
-    fn set(&mut self, freqs: &[f32], factor: f32, start: usize, tokens: usize) {
+    pub(crate) fn set(&mut self, freqs: &[f32], factor: f32, start: usize, tokens: usize) {
         self.pairs = freqs.len();
         self.values.clear();
         for pos in start..start + tokens {
@@ -1375,7 +1377,7 @@ impl Rotations {
     }
 
     /// Rotate the heads of `v` for `token`.
-    fn apply(&self, v: &mut [f32], token: usize, head_dim: usize, adjacent_pairs: bool) {
+    pub(crate) fn apply(&self, v: &mut [f32], token: usize, head_dim: usize, adjacent_pairs: bool) {
         let pairs = self.pairs;
         let (cos, sin) = self.values[2 * token * pairs..][..2 * pairs].split_at(pairs);
         for head in v.chunks_exact_mut(head_dim) {

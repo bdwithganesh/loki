@@ -1269,6 +1269,8 @@ impl RunnerBackend {
             RunnerBackend::DeepSeekV41Gpu(r) => r.prompt_chunk().max(PREFILL_PIECE),
             #[cfg(feature = "gpu")]
             RunnerBackend::MuseGlimmerGpu(r) => r.prompt_chunk().max(PREFILL_PIECE),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.prompt_chunk().max(PREFILL_PIECE),
             _ => PREFILL_PIECE,
         }
     }

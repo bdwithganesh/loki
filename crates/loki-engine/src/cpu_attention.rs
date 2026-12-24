@@ -26,6 +26,7 @@ const TOKENS: usize = 8;
 #[derive(Clone, Copy)]
 pub(crate) enum Cached<'a> {
     F16(&'a [f16]),
+    F32(&'a [f32]),
     /// Every head of a position is multiplied with a scale.
     I8(&'a [i8], &'a [f32]),
 }
@@ -38,6 +39,10 @@ pub(crate) struct Attention<'a> {
     pub(crate) kv_heads: usize,
     pub(crate) key_len: usize,
     pub(crate) value_len: usize,
+    /// Positions that fit into the cache. The one after them takes the place of the first.
+    pub(crate) rows: usize,
+    /// A token sees itself and the ones before it, this many in all.
+    pub(crate) window: usize,
 }
 
 /// Intermediate results of [`Attention::run`], reused between calls.
@@ -68,19 +73,24 @@ const NOTHING: [f32; 2] = [f32::NEG_INFINITY, 0.0];
 
 impl Cached<'_> {
     /// Convert `rows` positions of `head` from `first` on into rows of `stride` values,
-    /// zeros at their ends, and ask for the ones after them.
+    /// zeros at their ends, and ask for the ones after them. The cache is a ring of
+    /// `ring` positions.
+    #[allow(clippy::too_many_arguments)]
     fn load(
         self,
         first: usize,
         rows: usize,
+        ring: usize,
         head: usize,
         heads: usize,
         len: usize,
         out: &mut [f32],
     ) {
         let stride = len.next_multiple_of(WIDEST);
-        for (row, out) in out.chunks_exact_mut(stride).take(rows).enumerate() {
-            let index = (first + row) * heads + head;
+        let mut place = first % ring;
+        for out in out.chunks_exact_mut(stride).take(rows) {
+            let index = place * heads + head;
+            place = if place + 1 == ring { 0 } else { place + 1 };
             let at = index * len;
             let ahead = (index + 8 * heads) * len;
             out[len..].fill(0.0);
@@ -88,6 +98,10 @@ impl Cached<'_> {
                 Self::F16(all) => {
                     prefetch(all, ahead, len);
                     convert_f16_to_f32(&all[at..at + len], &mut out[..len]);
+                }
+                Self::F32(all) => {
+                    prefetch(all, ahead, len);
+                    out[..len].copy_from_slice(&all[at..at + len]);
                 }
                 Self::I8(all, scales) => {
                     prefetch(all, ahead, len);
@@ -173,7 +187,9 @@ impl Attention<'_> {
                 unsafe { out.write(to + i, sum / total) };
             }
         };
-        let spans = (start + tokens).div_ceil(SPAN);
+        // Spans before the window of the first token are left out.
+        let first_span = (start + 1).saturating_sub(self.window) / SPAN;
+        let spans = (start + tokens).div_ceil(SPAN) - first_span;
         if tokens > 1 {
             let tiles = tokens.div_ceil(TOKENS);
             parallel_chunks(tiles * self.kv_heads, 1, |task| {
@@ -199,7 +215,7 @@ impl Attention<'_> {
                     let (all, part) = flat_mut(&mut sums).split_at_mut(count * value_stride);
                     let (all_totals, part_totals) = totals.split_at_mut(count);
                     for span in 0..spans {
-                        work.span = span * SPAN;
+                        work.span = (first_span + span) * SPAN;
                         self.span(work, queries, part, part_totals, local);
                         // SAFETY: the version is one for this computer.
                         unsafe { merge(all, all_totals, part, part_totals) };
@@ -249,7 +265,7 @@ impl Attention<'_> {
                 token: 0,
                 tokens: 1,
                 start,
-                span: span * SPAN,
+                span: (first_span + span) * SPAN,
             };
             let (sums, totals) = part(index, group);
             LOCAL.with_borrow_mut(|local| self.span(work, queries, sums, totals, local));
@@ -282,8 +298,11 @@ impl Attention<'_> {
         let value_stride = self.value_len.next_multiple_of(WIDEST);
         let count = work.tokens * work.group;
         let end = (work.start + work.token + work.tokens).min(work.span + SPAN);
+        // The first position that the first token sees.
+        let oldest = (work.start + work.token + 1).saturating_sub(self.window);
+        let begin = work.span + oldest.saturating_sub(work.span) / BLOCK * BLOCK;
         sums[..count * value_stride].fill(0.0);
-        if end <= work.span {
+        if end <= begin {
             totals[..count].fill(NOTHING);
             return;
         }
@@ -297,11 +316,12 @@ impl Attention<'_> {
             &queries[((work.token + token) * self.heads + work.head) * query_stride..]
                 [..work.group * query_stride]
         };
-        for first in (work.span..end).step_by(BLOCK) {
+        for first in (begin..end).step_by(BLOCK) {
             let count = BLOCK.min(end - first);
             self.keys.load(
                 first,
                 count,
+                self.rows,
                 work.kv_head,
                 self.kv_heads,
                 self.key_len,
@@ -316,17 +336,27 @@ impl Attention<'_> {
             }
         }
         for (i, (scores, total)) in scores.chunks_exact_mut(SPAN).zip(&mut *totals).enumerate() {
-            // A token does not see the ones after it.
-            let last = work.start + work.token + i / work.group;
-            let used = (last + 1).saturating_sub(work.span).min(SPAN);
+            // A token does not see the ones after it, nor those before its window.
+            let next = work.start + work.token + i / work.group + 1;
+            let used = next.saturating_sub(work.span).min(SPAN);
+            let hidden = next.saturating_sub(self.window);
+            let hidden = hidden.saturating_sub(work.span).min(SPAN);
+            if hidden >= used {
+                scores.fill(0.0);
+                *total = NOTHING;
+                continue;
+            }
+            scores[..hidden].fill(f32::NEG_INFINITY);
             // SAFETY: the version is one for this computer.
             unsafe { weigh(scores, used, total) };
+            scores[..hidden].fill(0.0);
         }
-        for first in (work.span..end).step_by(BLOCK) {
+        for first in (begin..end).step_by(BLOCK) {
             let positions = BLOCK.min(end - first);
             self.values.load(
                 first,
                 positions,
+                self.rows,
                 work.kv_head,
                 self.kv_heads,
                 self.value_len,
@@ -490,6 +520,8 @@ mod tests {
                 kv_heads: heads,
                 key_len: len,
                 value_len: len,
+                rows: usize::MAX,
+                window: usize::MAX,
             };
             let mut out = vec![0.0; all * len];
             attention.run(&queries, 0, &mut out, &mut Scratch::default());
@@ -513,7 +545,8 @@ mod tests {
             let row = |all: &[f32], pos: usize, len: usize| {
                 all[(pos * a.kv_heads + kv_head) * len..][..len].to_vec()
             };
-            let scores: Vec<f64> = (0..=last)
+            let oldest = (last + 1).saturating_sub(a.window);
+            let scores: Vec<f64> = (oldest..=last)
                 .map(|pos| {
                     let k = row(k, pos, a.key_len);
                     let dot: f64 = q.iter().zip(k).map(|(q, k)| f64::from(q * k)).sum();
@@ -525,7 +558,9 @@ mod tests {
             let total: f64 = weights.iter().sum();
             for i in 0..a.value_len {
                 let value = |pos: usize| f64::from(row(v, pos, a.value_len)[i]);
-                let sum: f64 = (0..=last).map(|pos| weights[pos] * value(pos)).sum();
+                let sum: f64 = (oldest..=last)
+                    .map(|pos| weights[pos - oldest] * value(pos))
+                    .sum();
                 out.push((sum / total) as f32);
             }
         }
@@ -568,6 +603,8 @@ mod tests {
                     kv_heads,
                     key_len,
                     value_len,
+                    rows: positions,
+                    window: usize::MAX,
                 };
                 let (q_len, o_len) = (heads * key_len, heads * value_len);
                 let mut scratch = Scratch::default();
@@ -586,6 +623,56 @@ mod tests {
                     let q = &q[start * q_len..][..count * q_len];
                     attention.run(q, start, &mut out, &mut scratch);
                     assert_eq!(out, single[start * o_len..][..count * o_len]);
+                }
+            }
+        }
+    }
+
+    /// A cache that has only room for a window and the tokens of a pass.
+    #[test]
+    fn windows_and_rings_match_a_plain_softmax() {
+        let (heads, kv_heads, len, positions, most) = (4, 2, 20, 900, 64);
+        let k = noise(positions * kv_heads * len, 1);
+        let v = noise(positions * kv_heads * len, 2);
+        let q = noise(positions * heads * len, 3);
+        let (kv_len, q_len) = (kv_heads * len, heads * len);
+        let mut scratch = Scratch::default();
+        for window in [1, 4, SPAN - 1, SPAN, SPAN + 1, 300] {
+            let rows = window + most - 1;
+            // What is in the ring after the token at `last`. Older values are gone.
+            let ring = |all: &[f32], last: usize| {
+                let mut ring = vec![1e6; rows * kv_len];
+                for pos in (last + 1).saturating_sub(rows)..=last {
+                    ring[pos % rows * kv_len..][..kv_len]
+                        .copy_from_slice(&all[pos * kv_len..][..kv_len]);
+                }
+                ring
+            };
+            for (start, count) in [(0, 1), (0, most), (200, most), (250, 9), (836, most)] {
+                let (keys, values) = (ring(&k, start + count - 1), ring(&v, start + count - 1));
+                let attention = Attention {
+                    keys: Cached::F32(&keys),
+                    values: Cached::F32(&values),
+                    heads,
+                    kv_heads,
+                    key_len: len,
+                    value_len: len,
+                    rows,
+                    window,
+                };
+                let mut out = vec![0.0; count * q_len];
+                let queries = &q[start * q_len..][..count * q_len];
+                attention.run(queries, start, &mut out, &mut scratch);
+                for (i, out) in out.chunks(q_len).enumerate() {
+                    let pos = start + i;
+                    let query = &q[pos * q_len..][..q_len];
+                    let expected = expected(&attention, query, &k, &v, pos);
+                    for (a, b) in out.iter().zip(&expected) {
+                        assert!((a - b).abs() < 1e-5, "window {window} at {pos}: {a} {b}");
+                    }
+                    let mut single = vec![0.0; q_len];
+                    attention.run(query, pos, &mut single, &mut scratch);
+                    assert_eq!(out, single, "window {window} at {pos}");
                 }
             }
         }

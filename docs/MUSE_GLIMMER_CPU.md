@@ -381,18 +381,18 @@ final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
 ## Deferred / limits
 
 - DFlash2 drafter/speculative execution,
-  adapter/LoRA files, MTP, batched prompt prefill/GEMM. CPU prompt-lookup/draft-GGUF
+  adapter/LoRA files, MTP. CPU prompt-lookup/draft-GGUF
   speculative decoding is supported; GPU/hybrid falls back to standard decode.
 - GPU/hybrid execution is implemented in
   [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md); the CPU path described here is
   unchanged. F16/int8 KV, paged KV, slot snapshots and persistent prompt caches
   remain deferred.
-- The CPU token loop is sequential; each token streams the full ~14.2 GiB
-  weights from the mmap/OS cache. Full-model logit reference is not available
+- Every generated token streams the full ~14.2 GiB weights from the mmap/OS cache; up to
+  128 tokens of a prompt share one pass. Full-model logit reference is not available
   locally; synthetic HF oracle parity, tokenizer and chat goldens are exact.
-- Engine/CLI-layer ATEM output parsing (raw decoded markup remains in `loki
-  run`/`loki chat` and `/completion`); `loki serve` OpenAI/Anthropic endpoints
-  parse ATEM output, reasoning content and tool calls. Also deferred:
+- `/completion` returns the raw decoded markup. The OpenAI/Anthropic endpoints of
+  `loki serve` parse ATEM output, reasoning content and tool calls, and `loki run` and
+  `loki chat` split thoughts from answers. Deferred:
   `ThinkParser`-style raw-prompt splitting for ATEM on the engine stream path.
 - Hugging Face SafeTensors / PyTorch `.bin` directory loading or conversion for
   `muse_glimmer`; only GGUF is supported.

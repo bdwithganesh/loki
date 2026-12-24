@@ -58,6 +58,16 @@ slowly than an RTX 4080.
 | 5500 | 31 of 36 | 528 | 41 |
 | 4000 | 22 of 36 | 264 | 23 |
 
+Muse-Glimmer 1.5 30B in the same way:
+
+| `--vram-budget-mib` | Layers on the GPU | Prompt tokens/s | Answer tokens/s |
+|---|---:|---:|---:|
+| default | all 52 | 281 | 33.7 |
+| 12000 | 46 | 175 | 14.9 |
+| 8000 | 30 | 75 | 6.9 |
+| 5000 | 19 | 53 | 4.2 |
+| processor only | 0 | 34 | 4.2 |
+
 The GPU inside the 7950X (two compute units) generates 12.5 tokens/s with Qwen3-0.6B and the
 sixteen cores 88. Without a graphics card, `--device auto` measures both and takes the faster one.
 
@@ -87,6 +97,8 @@ first one of a few hundred tokens (two runs for the new version):
 | Qwen3-8B, processor | 14 | 118 |
 | Qwen3-8B, 4000 MiB of video memory | 17 | 264 |
 | Muse-Glimmer 1.5 30B | 29 | 281 |
+| Muse-Glimmer 1.5 30B, 8000 MiB of video memory | 7.5 | 75 |
+| Muse-Glimmer 1.5 30B, processor | 4.2 | 34 |
 | MiMo-V2.6-Flash | 13.6 | 177 |
 | GLM-5.3-Flash | 8.9 | 170 |
 | MiniMax-M3.1-Flash | 9.6 | 155 |
@@ -133,6 +145,8 @@ Ideas that could still help, none of them built yet:
 
 - drafts for the four largest models, which share routed experts between guesses
 - integer dot products and cooperative matrices, which WebGPU's shader language does not offer yet
+- the GPU reading the next part of a prompt while the processor works on the last one, when a
+  dense model is divided between them
 - one shared prefix for several conversations
 - a cache in 8 bits for the models with an engine of their own
 - products of bytes for `Q8_0` and the other formats with small blocks on ARM, and the matrix
