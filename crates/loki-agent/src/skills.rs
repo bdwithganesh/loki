@@ -258,6 +258,10 @@ mod tests {
             ("Build me a landing page for a bakery in Pune", "web-design"),
             ("mere cafe ke liye ek website bana do", "web-design"),
             ("Make a snake game I can play in the browser", "web-app"),
+            (
+                "Build a page that splits a restaurant bill between friends",
+                "web-app",
+            ),
             ("Write a function that merges two sorted lists", "coding"),
             ("Fix the bug in src/parser.rs", "coding"),
             (

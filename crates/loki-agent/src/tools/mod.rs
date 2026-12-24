@@ -529,9 +529,9 @@ impl Toolbox {
                 };
                 let content = before + content;
                 folder.write(path, &content).map(|()| {
-                    let lines = content.lines().count();
                     format!(
-                        "Saved {path}, {lines} lines.{}",
+                        "Saved {path}, {}.{}",
+                        size(path, &content),
                         problems(&self.sandbox, path, &content)
                     )
                 })
@@ -540,7 +540,11 @@ impl Toolbox {
                 let path = text("path");
                 let done = folder.edit(path, text("old"), text("new"));
                 done.and_then(|()| folder.read(path)).map(|content| {
-                    format!("Changed {path}.{}", problems(&self.sandbox, path, &content))
+                    format!(
+                        "Changed {path}, now {}.{}",
+                        size(path, &content),
+                        problems(&self.sandbox, path, &content)
+                    )
                 })
             }
             "run_command" => return command::run(folder.root(), text("command")),
@@ -564,6 +568,27 @@ impl Toolbox {
             Err(error) => Outcome::bad(error.to_string()),
         }
     }
+}
+
+/// How long a file is. Models are asked about the length of their texts, and count badly.
+fn size(path: &str, content: &str) -> String {
+    let some = |count: usize, one: &str| match count {
+        1 => format!("1 {one}"),
+        _ => format!("{count} {one}s"),
+    };
+    let lines = some(content.lines().count(), "line");
+    let ending = path.rsplit('.').next().unwrap_or_default();
+    if !["txt", "md"].contains(&ending.to_ascii_lowercase().as_str()) {
+        return lines;
+    }
+    let is_word = |word: &&str| word.contains(char::is_alphanumeric);
+    let words = content.split_whitespace().filter(is_word).count();
+    let letters = content.chars().filter(|c| c.is_alphabetic()).count();
+    format!(
+        "{lines}, {}, {}",
+        some(words, "word"),
+        some(letters, "letter")
+    )
 }
 
 fn picture(path: &str) -> Option<&'static str> {
@@ -692,8 +717,14 @@ pub fn shorten(text: &str, most: usize) -> String {
 
 fn list(folder: &Folder, below: &str) -> String {
     let below = below.trim().trim_matches(['/', '.', '\\']);
-    let files: Vec<_> = folder
-        .list()
+    let all = folder.list();
+    if let Some(file) = all.iter().find(|file| file.path == below) {
+        return format!(
+            "{below} is a file of {} bytes. read_file shows it.",
+            file.bytes
+        );
+    }
+    let files: Vec<_> = all
         .into_iter()
         .filter(|file| below.is_empty() || file.path.starts_with(&format!("{below}/")))
         .collect();
@@ -918,6 +949,28 @@ mod tests {
     }
 
     #[test]
+    fn the_length_of_a_text_is_measured() {
+        let folder = Temporary::new("length");
+        let tools = toolbox(&folder);
+        let run = |name: &str, arguments: Value| tools.run(name, &arguments, 14_000);
+        let poem = json!({"path": "p.txt", "content": "Rain, rain – go\naway!"});
+        let saved = run("write_file", poem);
+        assert_eq!(saved.text, "Saved p.txt, 2 lines, 4 words, 14 letters.");
+        let longer = json!({"path": "p.txt", "old": "away!", "new": "away now"});
+        let changed = run("edit_file", longer);
+        assert_eq!(
+            changed.text,
+            "Changed p.txt, now 2 lines, 5 words, 17 letters."
+        );
+        let listed = run("list_files", json!({"folder": "p.txt"}));
+        assert!(
+            listed.text.starts_with("p.txt is a file of"),
+            "{}",
+            listed.text
+        );
+    }
+
+    #[test]
     fn files_and_programs_work_together() {
         let folder = Temporary::new("together");
         let tools = toolbox(&folder);
@@ -934,7 +987,10 @@ mod tests {
         let broken = json!({"path": "p.html", "content": "<script>let a = ;</script>"});
         assert!(run("write_file", broken).text.contains("syntax error"));
         let changed = json!({"path": "p.html", "old": "= ;", "new": "= 1;"});
-        assert_eq!(run("edit_file", changed).text, "Changed p.html.");
+        assert_eq!(
+            run("edit_file", changed).text,
+            "Changed p.html, now 1 line."
+        );
         assert!(!run("read_file", json!({"path": "p.png"})).ok);
 
         // A folder of the user is changed only by tools that ask.

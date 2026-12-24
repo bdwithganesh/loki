@@ -137,7 +137,7 @@ pub fn run(
     let system = if options.plain {
         tools.only = Some(Vec::new());
         own
-    } else if model.is_small() {
+    } else if model.is_small() || model.context() < ROOM_FOR_ALL {
         let needed = needed_tools(&tools, messages);
         let any = !needed.is_empty();
         tools.only = Some(needed);
@@ -348,6 +348,9 @@ struct Work<'a> {
 }
 
 const TIGHTEST: usize = 4;
+/// All instructions and tools take about 2000 tokens. In a shorter context than this, which
+/// many agents at the same time have, they would leave too little for the work.
+const ROOM_FOR_ALL: usize = 6144;
 /// An answer that took longer is not solved again.
 const PATIENCE: Duration = Duration::from_secs(45);
 const AGAIN: &str = "You have made this call before, with the same result.";
@@ -1176,6 +1179,7 @@ mod tests {
     struct Script {
         replies: Mutex<Vec<Result<Reply, ModelError>>>,
         asked: Mutex<Vec<Vec<Value>>>,
+        context: usize,
     }
 
     impl Script {
@@ -1184,6 +1188,7 @@ mod tests {
             Self {
                 replies: Mutex::new(replies),
                 asked: Mutex::default(),
+                context: 8192,
             }
         }
     }
@@ -1202,7 +1207,7 @@ mod tests {
         }
 
         fn context(&self) -> usize {
-            8192
+            self.context
         }
     }
 
@@ -1460,6 +1465,23 @@ mod tests {
         messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": "No errors."}));
         let finished = work(&script, &tools, &mut messages, &mut user);
         assert_eq!(finished.text, "It is there.");
+    }
+
+    #[test]
+    fn a_short_context_gets_only_what_the_request_needs() {
+        let system = |context| {
+            let mut tools = Toolbox::new(Sandbox::Here);
+            tools.page = true;
+            let mut script = Script::new(vec![says("Hello.")]);
+            script.context = context;
+            let mut messages = asks("Hello, who are you?");
+            work(&script, &tools, &mut messages, &mut Someone::default());
+            let asked = script.asked.lock().unwrap();
+            let system = &asked[0][0];
+            (system["role"] == "system").then(|| system.to_string().len())
+        };
+        assert!(system(9216).is_some_and(|length| length > 500));
+        assert_eq!(system(3072), None);
     }
 
     #[test]

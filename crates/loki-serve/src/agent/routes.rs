@@ -366,8 +366,8 @@ pub async fn agent(
             Ok(Err(ModelError::Stopped)) => json!({"type": "stopped"}),
             Ok(Err(ModelError::TooLong)) => json!({
                 "type": "error",
-                "message": "The chat is too long for the context of this model. Start a new one, \
-                            or start the server with a larger --ctx-size.",
+                "message": "This chat has become too long for its memory. Start a new one, or give \
+                            chats more memory: in the settings under Model, or with --ctx-size.",
             }),
             Ok(Err(ModelError::Other(message))) => json!({"type": "error", "message": message}),
             Err(_) => json!({"type": "error", "message": "The harness failed. See the log of the server."}),

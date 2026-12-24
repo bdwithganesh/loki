@@ -665,7 +665,7 @@ fn mend(code: &str) -> String {
     code.to_owned()
 }
 
-/// Write line breaks inside of texts in quotes as `\n`.
+/// Write line breaks inside of texts in quotes as `\n`, and mark apostrophes inside of words.
 fn join_texts(code: &str) -> String {
     let mut joined = String::with_capacity(code.len() + 16);
     let mut quote: Option<char> = None;
@@ -681,6 +681,12 @@ fn join_texts(code: &str) -> String {
             (Some(_), '\n') => {
                 joined.push_str("\\n");
                 continue;
+            }
+            (Some('\''), '\'')
+                if joined.ends_with(char::is_alphabetic)
+                    && characters.peek().is_some_and(|c| c.is_alphabetic()) =>
+            {
+                joined.push('\\');
             }
             (Some(open), c) if c == open => quote = None,
             (None, '"' | '\'' | '`') => quote = Some(c),
@@ -863,10 +869,15 @@ mod tests {
             ("print('a\nb'.split('\n').length)", "2\n"),
             ("// it's\nprint(\"x\n\")}}", "x\n\n"),
             ("print(`a\nb`.length)", "3\n"),
+            (
+                "print('Nature's lullaby', 'it's')",
+                "Nature's lullaby it's\n",
+            ),
         ] {
             assert_eq!(run(&mend(broken)).text, right, "{broken}");
         }
         assert_eq!(mend("let = ;"), "let = ;");
+        assert_eq!(mend("print('a'in {a: 1})"), "print('a'in {a: 1})");
         assert!(run("const fs = require('fs'); fs").ok);
     }
 

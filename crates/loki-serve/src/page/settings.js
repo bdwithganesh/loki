@@ -112,8 +112,9 @@ function showPane(key) {
       const text = `${SECTIONS[option.section][0]} ${option.label} ${option.help ?? ""}`.toLowerCase();
       return words.every((word) => text.includes(word));
     });
-    pane.replaceChildren(el("h2", {}, "Found"), ...found.map(optionLine),
-      found.length ? "" : el("p", { className: "quiet" }, "No setting has these words. How a model is loaded is set under Model."));
+    const loading = loadLinesWith(words);
+    pane.replaceChildren(el("h2", {}, "Found"), ...found.map(optionLine), ...loading,
+      found.length || loading.length ? "" : el("p", { className: "quiet" }, "No setting has these words."));
     return;
   }
   const [title, about] = SECTIONS[panel.section];
@@ -250,6 +251,19 @@ function loadForm(model, loaded) {
   return el("div", { className: "inside" }, facts.length ? el("p", { className: "quiet" }, facts.join("; ")) : null,
     ...(now?.warnings ?? []).map((warning) => el("p", { className: "quiet" }, warning)),
     ...lines, el("p", { className: "buttons" }, load, standard));
+}
+
+/** What can be set about loading the model in use, as far as it has all of the words. */
+function loadLinesWith(words) {
+  const { about } = panel;
+  const model = about?.models.find(({ id }) => id === about.model);
+  if (!model) return [];
+  const form = loadForm(model, true);
+  const lines = [...form.querySelectorAll(".line")].filter((node) => {
+    const text = `model ${node.querySelector(".words").textContent}`.toLowerCase();
+    return words.every((word) => text.includes(word));
+  });
+  return lines.length ? [el("h3", {}, `How ${model.name} is loaded`), ...lines, form.querySelector(".buttons")] : [];
 }
 
 async function useModel(id, choices) {
