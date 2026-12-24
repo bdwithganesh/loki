@@ -7456,6 +7456,23 @@ mod tests {
         }
     }
 
+    /// Makes every request wait, as if a leader was at work, until `let_go`.
+    fn hold(core: &CoordCore<u64>) {
+        core.lock().leader_active = true;
+    }
+
+    /// Waits for `n` requests and lets one of them lead. How fast the threads start does not
+    /// matter then: all of them are there when the leader looks for others.
+    fn let_go(core: &CoordCore<u64>, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while core.lock().pending.iter().flatten().count() < n {
+            assert!(Instant::now() < deadline, "the requests did not arrive");
+            std::thread::yield_now();
+        }
+        core.lock().leader_active = false;
+        core.cv.notify_all();
+    }
+
     #[test]
     fn coord_single_waiter_uses_solo_path() {
         let core = CoordCore::<u64>::new(4);
@@ -7474,16 +7491,14 @@ mod tests {
     fn coord_batches_concurrent_waiters() {
         let n = 6usize;
         let core = std::sync::Arc::new(CoordCore::<u64>::new(n));
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n + 1));
+        hold(&core);
         let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<usize>>::new()));
         let results = std::thread::scope(|s| {
             let mut handles = Vec::new();
             for slot in 0..n {
                 let core = std::sync::Arc::clone(&core);
-                let barrier = std::sync::Arc::clone(&barrier);
                 let batches = std::sync::Arc::clone(&batches);
                 handles.push(s.spawn(move || {
-                    barrier.wait();
                     core.coordinate(
                         slot,
                         creq(slot as u64 + 1),
@@ -7503,11 +7518,7 @@ mod tests {
                     )
                 }));
             }
-            // Mark every slot as a recently active peer just before release.
-            for slot in 0..n {
-                core.note_activity(slot);
-            }
-            barrier.wait();
+            let_go(&core, n);
             handles
                 .into_iter()
                 .map(|h| h.join().unwrap())
@@ -7588,14 +7599,12 @@ mod tests {
     fn coord_errors_and_panics_do_not_wedge() {
         // Multi-batch error propagates to every row and releases the leader.
         let core = std::sync::Arc::new(CoordCore::<u64>::new(2));
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        hold(&core);
         let results = std::thread::scope(|s| {
             let mut hs = Vec::new();
             for slot in 0..2usize {
                 let core = std::sync::Arc::clone(&core);
-                let barrier = std::sync::Arc::clone(&barrier);
                 hs.push(s.spawn(move || {
-                    barrier.wait();
                     core.coordinate(
                         slot,
                         creq(slot as u64),
@@ -7604,9 +7613,7 @@ mod tests {
                     )
                 }));
             }
-            core.note_activity(0);
-            core.note_activity(1);
-            barrier.wait();
+            let_go(&core, 2);
             hs.into_iter()
                 .map(|h| h.join().unwrap())
                 .collect::<Vec<_>>()
@@ -7624,14 +7631,12 @@ mod tests {
 
         // Panicking multi closure is caught, reported to all rows and releases leader.
         let core = std::sync::Arc::new(CoordCore::<u64>::new(2));
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        hold(&core);
         let results = std::thread::scope(|s| {
             let mut hs = Vec::new();
             for slot in 0..2usize {
                 let core = std::sync::Arc::clone(&core);
-                let barrier = std::sync::Arc::clone(&barrier);
                 hs.push(s.spawn(move || {
-                    barrier.wait();
                     core.coordinate(
                         slot,
                         creq(slot as u64),
@@ -7642,9 +7647,7 @@ mod tests {
                     )
                 }));
             }
-            core.note_activity(0);
-            core.note_activity(1);
-            barrier.wait();
+            let_go(&core, 2);
             hs.into_iter()
                 .map(|h| h.join().unwrap())
                 .collect::<Vec<_>>()
