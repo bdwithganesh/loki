@@ -818,7 +818,7 @@ impl SamplingArgs {
 
 #[derive(Args, Debug)]
 struct RunArgs {
-    /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin), Hugging Face model directory, or file name inside the models directory. A repository on Hugging Face (owner/name:Q4_K_M) or a catalog id (see `loki models`) is downloaded first if it is not there.
     model: String,
     /// What to ask the model. It gets the question as a chat message.
     #[arg(conflicts_with_all = ["prompt", "messages"])]
@@ -860,7 +860,7 @@ struct RunArgs {
 
 #[derive(Args, Debug)]
 struct ServeArgs {
-    /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin), Hugging Face model directory, or file name inside the models directory. A repository on Hugging Face (owner/name:Q4_K_M) or a catalog id (see `loki models`) is downloaded first if it is not there.
     model: String,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -971,7 +971,7 @@ struct TokenizeArgs {
 
 #[derive(Args, Debug)]
 struct ChatArgs {
-    /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin), Hugging Face model directory, or file name inside the models directory. A repository on Hugging Face (owner/name:Q4_K_M) or a catalog id (see `loki models`) is downloaded first if it is not there.
     model: String,
     #[arg(long)]
     system: Option<String>,
@@ -988,7 +988,7 @@ struct ChatArgs {
 
 #[derive(Args, Debug)]
 struct BenchArgs {
-    /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin), Hugging Face model directory, or file name inside the models directory. A repository on Hugging Face (owner/name:Q4_K_M) or a catalog id (see `loki models`) is downloaded first if it is not there.
     model: String,
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
@@ -2179,7 +2179,10 @@ async fn main() -> Result<()> {
             download::ensure(&args.model, &models_dir).await?;
             cmd_chat(args, &models_dir, resolve(&rt)?)
         }
-        Commands::Bench(args) => cmd_bench(args, &models_dir, resolve(&rt)?),
+        Commands::Bench(args) => {
+            download::ensure(&args.model, &models_dir).await?;
+            cmd_bench(args, &models_dir, resolve(&rt)?)
+        }
         Commands::Quantize(args) => cmd_quantize(args, &models_dir),
         Commands::Convert(args) => cmd_convert(args, &models_dir, rt),
     }

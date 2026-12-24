@@ -524,7 +524,7 @@ pub async fn load_snapshot(State(state): State<AppState>) -> Response {
         "uptime_seconds": state.uptime_seconds(),
         "capacity": {
             "max_concurrency": max_concurrency,
-            "max_pending_requests": 0,
+            "max_pending_requests": state.max_queue(),
             "max_admitted_requests": max_concurrency,
             "max_context": n_ctx,
             "kv_capacity_tokens": n_ctx,
@@ -536,7 +536,7 @@ pub async fn load_snapshot(State(state): State<AppState>) -> Response {
             "running": active,
             "prefilling": 0,
             "decode_ready": active,
-            "waiting": 0,
+            "waiting": state.waiting_requests(),
             "materializing": 0,
         },
         "counters": {

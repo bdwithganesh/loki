@@ -54,6 +54,23 @@ pub fn slower_than_the_processor() -> Option<&'static str> {
     answer.as_deref()
 }
 
+/// The reason why the GPU cannot run the kernels of the models that have an engine of
+/// their own. The compiler of Direct3D 12 rejects some of them.
+pub fn lacks_an_interface() -> Option<&'static str> {
+    static ANSWER: OnceLock<Option<String>> = OnceLock::new();
+    let answer = ANSWER.get_or_init(|| {
+        let (_, info) = crate::gpu::pick_adapter().ok()?;
+        (info.backend == "Dx12").then(|| {
+            format!(
+                "this model needs Vulkan or Metal, and {} only offers Direct3D 12; a current \
+                 driver from the maker of the GPU usually adds Vulkan",
+                info.name
+            )
+        })
+    });
+    answer.as_deref()
+}
+
 /// A `Q4_K` matrix that no GPU can compress. Its values do not matter.
 fn weights() -> Vec<u8> {
     let row = COLS / GgmlType::Q4_K.block_size() * GgmlType::Q4_K.type_size();

@@ -9,8 +9,8 @@ use std::num::NonZeroU64;
 use bytemuck::Pod;
 
 use super::{
-    div_ceil, make_pipeline_entry, push_batch_params, BatchState, CopyLastParams, EmbedParams,
-    GpuShared, KvParams, MatvecParams, NormParams, ResNormParams, RopeBatchParams, NO_BIAS, WG,
+    div_ceil, push_batch_params, BatchState, Compiler, CopyLastParams, EmbedParams, GpuShared,
+    KvParams, MatvecParams, NormParams, Pipeline, ResNormParams, RopeBatchParams, NO_BIAS, WG,
 };
 use crate::config::KvCacheType;
 use crate::gpu_attention::{self, AttendParams, QUERIES};
@@ -30,9 +30,9 @@ const PRODUCTS_PER_SUBMIT: u64 = 1 << 34;
 
 pub(super) struct PromptPipelines {
     /// For each kind of weights, for few and for many rows.
-    matrix: Vec<[wgpu::ComputePipeline; 2]>,
-    gate: wgpu::ComputePipeline,
-    attend: wgpu::ComputePipeline,
+    matrix: Vec<[Pipeline; 2]>,
+    gate: Pipeline,
+    attend: Pipeline,
     /// Tokens per workgroup of `attend`.
     batch: usize,
 }
@@ -201,19 +201,27 @@ impl GpuShared {
             batch,
             super::ATTENTION_BINDINGS,
         );
-        let pipeline = |source: &str, entry: &str| {
-            let label = format!("loki-prompt-{entry}");
-            make_pipeline_entry(&self.device, &self._batch_layout, &label, source, entry)
-        };
-        PromptPipelines {
-            matrix: kinds
-                .iter()
-                .map(|[kind]| Groups::ALL.map(|groups| pipeline(&matrices(kind, groups), "matrix")))
-                .collect(),
-            gate: pipeline(&matrices(kinds[0][0], Groups::Small), "gate"),
-            attend: pipeline(&attention, "attend"),
-            batch,
-        }
+        std::thread::scope(|scope| {
+            let compiler = Compiler {
+                scope,
+                device: &self.device,
+                layout: &self._batch_layout,
+            };
+            let pipeline = |source: &str, entry: &str| {
+                compiler.entry(&format!("loki-prompt-{entry}"), source, entry)
+            };
+            PromptPipelines {
+                matrix: kinds
+                    .iter()
+                    .map(|[kind]| {
+                        Groups::ALL.map(|groups| pipeline(&matrices(kind, groups), "matrix"))
+                    })
+                    .collect(),
+                gate: pipeline(&matrices(kinds[0][0], Groups::Small), "gate"),
+                attend: pipeline(&attention, "attend"),
+                batch,
+            }
+        })
     }
 
     /// Buffers for chunks of `tokens` of a sequence with the cache `kv`. The last

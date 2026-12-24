@@ -726,31 +726,31 @@ struct Step {
 
 struct Pipelines {
     /// One for each combination in [`stored::Kinds`].
-    matvec: Vec<wgpu::ComputePipeline>,
-    qkv: Vec<wgpu::ComputePipeline>,
-    rmsnorm: wgpu::ComputePipeline,
-    qk_norm: wgpu::ComputePipeline,
-    rope_kv: wgpu::ComputePipeline,
-    attn: wgpu::ComputePipeline,
+    matvec: Vec<Pipeline>,
+    qkv: Vec<Pipeline>,
+    rmsnorm: Pipeline,
+    qk_norm: Pipeline,
+    rope_kv: Pipeline,
+    attn: Pipeline,
     /// `part` and `join` of `attention.wgsl`, if they fit the model.
-    split_attn: Option<[wgpu::ComputePipeline; 2]>,
-    gate_up: Vec<wgpu::ComputePipeline>,
-    residual_rmsnorm: wgpu::ComputePipeline,
-    embed: wgpu::ComputePipeline,
+    split_attn: Option<[Pipeline; 2]>,
+    gate_up: Vec<Pipeline>,
+    residual_rmsnorm: Pipeline,
+    embed: Pipeline,
 }
 
 /// Pipelines compiled against the batched-prefill bind group layout.
 struct BatchPipelines {
     /// One for each combination in [`stored::Kinds`].
-    matvec: Vec<wgpu::ComputePipeline>,
-    gate_up: Vec<wgpu::ComputePipeline>,
-    embed: wgpu::ComputePipeline,
-    rmsnorm: wgpu::ComputePipeline,
-    resnorm: wgpu::ComputePipeline,
-    rope: wgpu::ComputePipeline,
-    kv: wgpu::ComputePipeline,
-    attn: wgpu::ComputePipeline,
-    copy_last: wgpu::ComputePipeline,
+    matvec: Vec<Pipeline>,
+    gate_up: Vec<Pipeline>,
+    embed: Pipeline,
+    rmsnorm: Pipeline,
+    resnorm: Pipeline,
+    rope: Pipeline,
+    kv: Pipeline,
+    attn: Pipeline,
+    copy_last: Pipeline,
 }
 
 #[derive(Clone, Copy)]
@@ -985,12 +985,12 @@ struct MdLayout {
 
 /// Pipelines compiled against the multi-slot decode bind group layouts.
 struct MdPipelines {
-    rope_kv: wgpu::ComputePipeline,
-    attn: wgpu::ComputePipeline,
-    qk_norm: wgpu::ComputePipeline,
+    rope_kv: Pipeline,
+    attn: Pipeline,
+    qk_norm: Pipeline,
     /// One for each combination in [`stored::Kinds`].
-    qkv: Vec<wgpu::ComputePipeline>,
-    gate_up: Vec<wgpu::ComputePipeline>,
+    qkv: Vec<Pipeline>,
+    gate_up: Vec<Pipeline>,
 }
 
 #[derive(Clone, Copy)]
@@ -1626,11 +1626,55 @@ fn matvec_grid(rows: usize) -> (u32, u32) {
     row_grid(rows.div_ceil(MATVEC_ROWS_PER_WG))
 }
 
-fn create_instance() -> wgpu::Instance {
-    wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        ..Default::default()
+/// The graphics interfaces to use: Vulkan, Direct3D 12 and Metal, or the one that
+/// `LOKI_GPU_BACKEND` names.
+pub(crate) fn backends() -> wgpu::Backends {
+    backends_named(&std::env::var("LOKI_GPU_BACKEND").unwrap_or_default())
+}
+
+fn backends_named(names: &str) -> wgpu::Backends {
+    let named = names
+        .split(',')
+        .map(|name| match name.trim().to_ascii_lowercase().as_str() {
+            "vulkan" => wgpu::Backends::VULKAN,
+            "dx12" => wgpu::Backends::DX12,
+            "metal" => wgpu::Backends::METAL,
+            _ => wgpu::Backends::empty(),
+        })
+        .collect::<wgpu::Backends>();
+    if named.is_empty() {
+        wgpu::Backends::PRIMARY
+    } else {
+        named
+    }
+}
+
+/// The adapters of [`backends`], software renderers excepted.
+pub(crate) fn adapters() -> Vec<(wgpu::Adapter, wgpu::AdapterInfo)> {
+    let direct3d = wgpu::Backends::DX12;
+    let flags = wgpu::InstanceFlags::default();
+    [
+        (backends() - direct3d, flags),
+        // Its shader compiler takes minutes to optimize kernels, which the driver does
+        // once more anyway. This flag keeps it from trying.
+        (backends() & direct3d, flags | wgpu::InstanceFlags::DEBUG),
+    ]
+    .into_iter()
+    .filter(|(backends, _)| !backends.is_empty())
+    .flat_map(|(backends, flags)| {
+        let descriptor = wgpu::InstanceDescriptor {
+            backends,
+            flags,
+            ..Default::default()
+        };
+        wgpu::Instance::new(descriptor).enumerate_adapters(backends)
     })
+    .map(|adapter| {
+        let info = adapter.get_info();
+        (adapter, info)
+    })
+    .filter(|(_, info)| info.device_type != wgpu::DeviceType::Cpu)
+    .collect()
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -1653,68 +1697,86 @@ pub(crate) fn adapter_name_matches_filter(name: &str, filter: &str) -> bool {
 /// set used by `create_gpu_device` (so availability probes cannot succeed on
 /// a GL-only adapter that device creation would reject).
 pub fn list_adapters() -> Vec<GpuAdapterInfo> {
-    let instance = create_instance();
-    instance
-        .enumerate_adapters(wgpu::Backends::PRIMARY)
+    adapters()
         .into_iter()
-        .filter_map(|a| {
-            let info = a.get_info();
-            if info.device_type == wgpu::DeviceType::Cpu {
-                return None;
-            }
-            Some(GpuAdapterInfo {
-                name: info.name,
-                backend: format!("{:?}", info.backend),
-                device_type: format!("{:?}", info.device_type),
-                vendor: info.vendor,
-                device: info.device,
-                driver: info.driver,
-                driver_info: info.driver_info,
-            })
-        })
+        .map(|(_, info)| info.into())
         .collect()
 }
 
-pub(crate) fn pick_adapter() -> Result<(wgpu::Adapter, GpuAdapterInfo), String> {
-    let instance = create_instance();
-    let mut adapters: Vec<(wgpu::Adapter, GpuAdapterInfo)> = instance
-        .enumerate_adapters(wgpu::Backends::PRIMARY)
-        .into_iter()
-        .filter_map(|a| {
-            let info = a.get_info();
-            if info.device_type == wgpu::DeviceType::Cpu {
-                return None;
-            }
-            Some((
-                a,
-                GpuAdapterInfo {
-                    name: info.name,
-                    backend: format!("{:?}", info.backend),
-                    device_type: format!("{:?}", info.device_type),
-                    vendor: info.vendor,
-                    device: info.device,
-                    driver: info.driver,
-                    driver_info: info.driver_info,
-                },
-            ))
-        })
-        .collect();
-    if let Ok(filter) = std::env::var("LOKI_GPU_ADAPTER") {
-        adapters.retain(|(_, info)| adapter_name_matches_filter(&info.name, &filter));
+impl From<wgpu::AdapterInfo> for GpuAdapterInfo {
+    fn from(info: wgpu::AdapterInfo) -> Self {
+        Self {
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            vendor: info.vendor,
+            device: info.device,
+            driver: info.driver,
+            driver_info: info.driver_info,
+        }
     }
-    adapters.sort_by_key(|(a, info)| {
-        let dt = match a.get_info().device_type {
-            wgpu::DeviceType::DiscreteGpu => 3,
-            wgpu::DeviceType::IntegratedGpu => 2,
-            wgpu::DeviceType::VirtualGpu => 1,
-            _ => 0,
+}
+
+/// All adapters that `LOKI_GPU_ADAPTER` allows, the best one first.
+pub(crate) fn ranked_adapters() -> Vec<(wgpu::Adapter, wgpu::AdapterInfo)> {
+    let filter = std::env::var("LOKI_GPU_ADAPTER").unwrap_or_default();
+    let mut adapters = adapters();
+    adapters.retain(|(_, info)| adapter_name_matches_filter(&info.name, &filter));
+    adapters.sort_by_key(|(_, info)| {
+        let kind = match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            _ => 3,
         };
-        let backend_bonus = if info.backend == "Vulkan" { 1 } else { 0 };
-        (dt, backend_bonus)
+        (kind, info.backend != wgpu::Backend::Vulkan)
     });
-    adapters.pop().ok_or_else(|| {
+    adapters
+}
+
+pub(crate) fn pick_adapter() -> Result<(wgpu::Adapter, GpuAdapterInfo), String> {
+    let best = ranked_adapters().into_iter().next();
+    let (adapter, info) = best.ok_or_else(|| {
         "no suitable GPU adapter found (set LOKI_GPU_ADAPTER to choose one)".to_string()
-    })
+    })?;
+    Ok((adapter, info.into()))
+}
+
+/// A pipeline of a [`Compiler`].
+struct Pipeline(Arc<std::sync::OnceLock<wgpu::ComputePipeline>>);
+
+impl std::ops::Deref for Pipeline {
+    type Target = wgpu::ComputePipeline;
+
+    fn deref(&self) -> &wgpu::ComputePipeline {
+        self.0.get().expect("used after the end of the scope")
+    }
+}
+
+/// Compiles pipelines at the same time, which are ready at the end of `scope`. Some
+/// drivers need seconds for one of them.
+struct Compiler<'scope, 'env> {
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    device: &'env wgpu::Device,
+    layout: &'env wgpu::PipelineLayout,
+}
+
+impl Compiler<'_, '_> {
+    fn pipeline(&self, label: &str, source: &str) -> Pipeline {
+        self.entry(label, source, "main")
+    }
+
+    fn entry(&self, label: &str, source: &str, entry: &str) -> Pipeline {
+        let (device, layout) = (self.device, self.layout);
+        let [label, source, entry] = [label, source, entry].map(str::to_owned);
+        let compiled = Arc::new(std::sync::OnceLock::new());
+        let result = compiled.clone();
+        self.scope.spawn(move || {
+            let pipeline = make_pipeline_entry(device, layout, &label, &source, &entry);
+            result.get_or_init(|| pipeline);
+        });
+        Pipeline(compiled)
+    }
 }
 
 fn make_pipeline(
@@ -2875,117 +2937,105 @@ impl GpuShared {
         let embed_kind = kinds.kind(0);
         let embed_single = SINGLE_MATRICES.embed(embed_kind);
         let embed_batch = BATCH_MATRICES.embed(embed_kind);
-        let pipelines = Pipelines {
-            matvec: kinds
-                .matvec
-                .iter()
-                .map(|&kinds| {
-                    let own;
-                    let source = match weight_format {
-                        GpuWeightFormat::Auto => {
-                            own = SINGLE_MATRICES.matvec(kinds);
-                            &own
-                        }
-                        GpuWeightFormat::F16 => include_str!("shaders/matvec_f16.wgsl"),
-                        GpuWeightFormat::Q8_0 => include_str!("shaders/matvec_q8.wgsl"),
-                        GpuWeightFormat::F32 => include_str!("shaders/matvec.wgsl"),
-                    };
-                    make_pipeline(&device, &layout, "loki-matvec", source)
-                })
-                .collect(),
-            qkv: kinds
-                .qkv
-                .iter()
-                .map(|&kinds| {
-                    let own;
-                    let source = match weight_format {
-                        GpuWeightFormat::Auto => {
-                            own = SINGLE_MATRICES.qkv(kinds);
-                            &own
-                        }
-                        GpuWeightFormat::F16 => include_str!("shaders/qkv_fused_f16.wgsl"),
-                        GpuWeightFormat::Q8_0 => include_str!("shaders/qkv_fused_q8.wgsl"),
-                        GpuWeightFormat::F32 => include_str!("shaders/qkv_fused.wgsl"),
-                    };
-                    make_pipeline(&device, &layout, "loki-qkv-fused", source)
-                })
-                .collect(),
-            rmsnorm: make_pipeline(
-                &device,
-                &layout,
-                "loki-rmsnorm",
-                include_str!("shaders/rmsnorm.wgsl"),
-            ),
-            qk_norm: make_pipeline(
-                &device,
-                &layout,
-                "loki-qk-norm",
-                include_str!("shaders/qk_norm.wgsl"),
-            ),
-            rope_kv: make_pipeline(
-                &device,
-                &layout,
-                "loki-rope-kv",
-                match kv_type {
-                    KvCacheType::F16 => include_str!("shaders/rope_kv_store.wgsl"),
-                    KvCacheType::Int8 => include_str!("shaders/rope_kv_store_i8.wgsl"),
-                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
-                },
-            ),
-            attn: make_pipeline(
-                &device,
-                &layout,
-                "loki-attn-fused",
-                match kv_type {
-                    KvCacheType::F16 => concat!(
-                        include_str!("shaders/attn_fused.wgsl"),
-                        include_str!("shaders/attn_values.wgsl")
-                    ),
-                    KvCacheType::Int8 => include_str!("shaders/attn_fused_i8.wgsl"),
-                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
-                },
-            ),
-            split_attn: split_attn.then(|| {
-                let source =
-                    gpu_attention::source(cfg.key_len, cfg.gqa_group(), 1, ATTENTION_BINDINGS);
-                ["part", "join"]
-                    .map(|entry| make_pipeline_entry(&device, &layout, entry, &source, entry))
-            }),
-            gate_up: kinds
-                .gate_up
-                .iter()
-                .map(|&kinds| {
-                    let own;
-                    let source = match weight_format {
-                        GpuWeightFormat::Auto => {
-                            own = SINGLE_MATRICES.gate_up(kinds);
-                            &own
-                        }
-                        GpuWeightFormat::F16 => include_str!("shaders/gate_up_silu_f16.wgsl"),
-                        GpuWeightFormat::Q8_0 => include_str!("shaders/gate_up_silu_q8.wgsl"),
-                        GpuWeightFormat::F32 => include_str!("shaders/gate_up_silu.wgsl"),
-                    };
-                    make_pipeline(&device, &layout, "loki-gate-up-silu", source)
-                })
-                .collect(),
-            residual_rmsnorm: make_pipeline(
-                &device,
-                &layout,
-                "loki-residual-rmsnorm",
-                include_str!("shaders/residual_rmsnorm.wgsl"),
-            ),
-            embed: make_pipeline(
-                &device,
-                &layout,
-                "loki-embed",
-                match weight_format {
-                    GpuWeightFormat::Auto => &embed_single,
-                    GpuWeightFormat::F16 => include_str!("shaders/embed_f16.wgsl"),
-                    GpuWeightFormat::Q8_0 => include_str!("shaders/embed_q8.wgsl"),
-                    GpuWeightFormat::F32 => include_str!("shaders/embed.wgsl"),
-                },
-            ),
-        };
+        let pipelines = std::thread::scope(|scope| {
+            let compiler = Compiler {
+                scope,
+                device: &device,
+                layout: &layout,
+            };
+            Pipelines {
+                matvec: kinds
+                    .matvec
+                    .iter()
+                    .map(|&kinds| {
+                        let own;
+                        let source = match weight_format {
+                            GpuWeightFormat::Auto => {
+                                own = SINGLE_MATRICES.matvec(kinds);
+                                &own
+                            }
+                            GpuWeightFormat::F16 => include_str!("shaders/matvec_f16.wgsl"),
+                            GpuWeightFormat::Q8_0 => include_str!("shaders/matvec_q8.wgsl"),
+                            GpuWeightFormat::F32 => include_str!("shaders/matvec.wgsl"),
+                        };
+                        compiler.pipeline("loki-matvec", source)
+                    })
+                    .collect(),
+                qkv: kinds
+                    .qkv
+                    .iter()
+                    .map(|&kinds| {
+                        let own;
+                        let source = match weight_format {
+                            GpuWeightFormat::Auto => {
+                                own = SINGLE_MATRICES.qkv(kinds);
+                                &own
+                            }
+                            GpuWeightFormat::F16 => include_str!("shaders/qkv_fused_f16.wgsl"),
+                            GpuWeightFormat::Q8_0 => include_str!("shaders/qkv_fused_q8.wgsl"),
+                            GpuWeightFormat::F32 => include_str!("shaders/qkv_fused.wgsl"),
+                        };
+                        compiler.pipeline("loki-qkv-fused", source)
+                    })
+                    .collect(),
+                rmsnorm: compiler.pipeline("loki-rmsnorm", include_str!("shaders/rmsnorm.wgsl")),
+                qk_norm: compiler.pipeline("loki-qk-norm", include_str!("shaders/qk_norm.wgsl")),
+                rope_kv: compiler.pipeline(
+                    "loki-rope-kv",
+                    match kv_type {
+                        KvCacheType::F16 => include_str!("shaders/rope_kv_store.wgsl"),
+                        KvCacheType::Int8 => include_str!("shaders/rope_kv_store_i8.wgsl"),
+                        KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
+                    },
+                ),
+                attn: compiler.pipeline(
+                    "loki-attn-fused",
+                    match kv_type {
+                        KvCacheType::F16 => concat!(
+                            include_str!("shaders/attn_fused.wgsl"),
+                            include_str!("shaders/attn_values.wgsl")
+                        ),
+                        KvCacheType::Int8 => include_str!("shaders/attn_fused_i8.wgsl"),
+                        KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
+                    },
+                ),
+                split_attn: split_attn.then(|| {
+                    let source =
+                        gpu_attention::source(cfg.key_len, cfg.gqa_group(), 1, ATTENTION_BINDINGS);
+                    ["part", "join"].map(|entry| compiler.entry(entry, &source, entry))
+                }),
+                gate_up: kinds
+                    .gate_up
+                    .iter()
+                    .map(|&kinds| {
+                        let own;
+                        let source = match weight_format {
+                            GpuWeightFormat::Auto => {
+                                own = SINGLE_MATRICES.gate_up(kinds);
+                                &own
+                            }
+                            GpuWeightFormat::F16 => include_str!("shaders/gate_up_silu_f16.wgsl"),
+                            GpuWeightFormat::Q8_0 => include_str!("shaders/gate_up_silu_q8.wgsl"),
+                            GpuWeightFormat::F32 => include_str!("shaders/gate_up_silu.wgsl"),
+                        };
+                        compiler.pipeline("loki-gate-up-silu", source)
+                    })
+                    .collect(),
+                residual_rmsnorm: compiler.pipeline(
+                    "loki-residual-rmsnorm",
+                    include_str!("shaders/residual_rmsnorm.wgsl"),
+                ),
+                embed: compiler.pipeline(
+                    "loki-embed",
+                    match weight_format {
+                        GpuWeightFormat::Auto => &embed_single,
+                        GpuWeightFormat::F16 => include_str!("shaders/embed_f16.wgsl"),
+                        GpuWeightFormat::Q8_0 => include_str!("shaders/embed_q8.wgsl"),
+                        GpuWeightFormat::F32 => include_str!("shaders/embed.wgsl"),
+                    },
+                ),
+            }
+        });
 
         // --- Batched prefill bind group layout: binding 2 has a dynamic offset
         // into a uniform params arena, binding 3 is the per-chunk BatchState. ---
@@ -3069,97 +3119,91 @@ impl GpuShared {
             bind_group_layouts: &[&batch_bgl],
             push_constant_ranges: &[],
         });
-        let batch_pipelines = BatchPipelines {
-            matvec: kinds
-                .matvec
-                .iter()
-                .map(|&kinds| {
-                    let own;
-                    let source = match weight_format {
-                        GpuWeightFormat::Auto => {
-                            own = BATCH_MATRICES.matvec(kinds);
-                            &own
-                        }
-                        GpuWeightFormat::F16 => include_str!("shaders/matvec_batch_f16.wgsl"),
-                        GpuWeightFormat::Q8_0 => include_str!("shaders/matvec_batch_q8.wgsl"),
-                        GpuWeightFormat::F32 => include_str!("shaders/matvec_batch_f32.wgsl"),
-                    };
-                    make_pipeline(&device, &batch_layout, "loki-batch-matvec", source)
-                })
-                .collect(),
-            gate_up: kinds
-                .gate_up
-                .iter()
-                .map(|&kinds| {
-                    let own;
-                    let source = match weight_format {
-                        GpuWeightFormat::Auto => {
-                            own = BATCH_MATRICES.gate_up(kinds);
-                            &own
-                        }
-                        GpuWeightFormat::F16 => include_str!("shaders/gate_up_silu_batch_f16.wgsl"),
-                        GpuWeightFormat::Q8_0 => include_str!("shaders/gate_up_silu_batch_q8.wgsl"),
-                        GpuWeightFormat::F32 => include_str!("shaders/gate_up_silu_batch_f32.wgsl"),
-                    };
-                    make_pipeline(&device, &batch_layout, "loki-batch-gate-up-silu", source)
-                })
-                .collect(),
-            embed: make_pipeline(
-                &device,
-                &batch_layout,
-                "loki-batch-embed",
-                match weight_format {
-                    GpuWeightFormat::Auto => &embed_batch,
-                    GpuWeightFormat::F16 => include_str!("shaders/embed_batch_f16.wgsl"),
-                    GpuWeightFormat::Q8_0 => include_str!("shaders/embed_batch_q8.wgsl"),
-                    GpuWeightFormat::F32 => include_str!("shaders/embed_batch_f32.wgsl"),
-                },
-            ),
-            rmsnorm: make_pipeline(
-                &device,
-                &batch_layout,
-                "loki-batch-rmsnorm",
-                include_str!("shaders/rmsnorm.wgsl"),
-            ),
-            resnorm: make_pipeline(
-                &device,
-                &batch_layout,
-                "loki-batch-resnorm",
-                include_str!("shaders/residual_rmsnorm_batch.wgsl"),
-            ),
-            rope: make_pipeline(
-                &device,
-                &batch_layout,
-                "loki-batch-rope",
-                include_str!("shaders/rope_batch.wgsl"),
-            ),
-            kv: make_pipeline(
-                &device,
-                &batch_layout,
-                "loki-batch-kv",
-                match kv_type {
-                    KvCacheType::F16 => include_str!("shaders/kv_store_batch.wgsl"),
-                    KvCacheType::Int8 => include_str!("shaders/kv_store_batch_i8.wgsl"),
-                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
-                },
-            ),
-            attn: make_pipeline(
-                &device,
-                &batch_layout,
-                "loki-batch-attn",
-                match kv_type {
-                    KvCacheType::F16 => include_str!("shaders/attn_batch.wgsl"),
-                    KvCacheType::Int8 => include_str!("shaders/attn_batch_i8.wgsl"),
-                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
-                },
-            ),
-            copy_last: make_pipeline(
-                &device,
-                &batch_layout,
-                "loki-batch-copy-last",
-                include_str!("shaders/copy_last_norm.wgsl"),
-            ),
-        };
+        let batch_pipelines = std::thread::scope(|scope| {
+            let compiler = Compiler {
+                scope,
+                device: &device,
+                layout: &batch_layout,
+            };
+            BatchPipelines {
+                matvec: kinds
+                    .matvec
+                    .iter()
+                    .map(|&kinds| {
+                        let own;
+                        let source = match weight_format {
+                            GpuWeightFormat::Auto => {
+                                own = BATCH_MATRICES.matvec(kinds);
+                                &own
+                            }
+                            GpuWeightFormat::F16 => include_str!("shaders/matvec_batch_f16.wgsl"),
+                            GpuWeightFormat::Q8_0 => include_str!("shaders/matvec_batch_q8.wgsl"),
+                            GpuWeightFormat::F32 => include_str!("shaders/matvec_batch_f32.wgsl"),
+                        };
+                        compiler.pipeline("loki-batch-matvec", source)
+                    })
+                    .collect(),
+                gate_up: kinds
+                    .gate_up
+                    .iter()
+                    .map(|&kinds| {
+                        let own;
+                        let source = match weight_format {
+                            GpuWeightFormat::Auto => {
+                                own = BATCH_MATRICES.gate_up(kinds);
+                                &own
+                            }
+                            GpuWeightFormat::F16 => {
+                                include_str!("shaders/gate_up_silu_batch_f16.wgsl")
+                            }
+                            GpuWeightFormat::Q8_0 => {
+                                include_str!("shaders/gate_up_silu_batch_q8.wgsl")
+                            }
+                            GpuWeightFormat::F32 => {
+                                include_str!("shaders/gate_up_silu_batch_f32.wgsl")
+                            }
+                        };
+                        compiler.pipeline("loki-batch-gate-up-silu", source)
+                    })
+                    .collect(),
+                embed: compiler.pipeline(
+                    "loki-batch-embed",
+                    match weight_format {
+                        GpuWeightFormat::Auto => &embed_batch,
+                        GpuWeightFormat::F16 => include_str!("shaders/embed_batch_f16.wgsl"),
+                        GpuWeightFormat::Q8_0 => include_str!("shaders/embed_batch_q8.wgsl"),
+                        GpuWeightFormat::F32 => include_str!("shaders/embed_batch_f32.wgsl"),
+                    },
+                ),
+                rmsnorm: compiler
+                    .pipeline("loki-batch-rmsnorm", include_str!("shaders/rmsnorm.wgsl")),
+                resnorm: compiler.pipeline(
+                    "loki-batch-resnorm",
+                    include_str!("shaders/residual_rmsnorm_batch.wgsl"),
+                ),
+                rope: compiler.pipeline("loki-batch-rope", include_str!("shaders/rope_batch.wgsl")),
+                kv: compiler.pipeline(
+                    "loki-batch-kv",
+                    match kv_type {
+                        KvCacheType::F16 => include_str!("shaders/kv_store_batch.wgsl"),
+                        KvCacheType::Int8 => include_str!("shaders/kv_store_batch_i8.wgsl"),
+                        KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
+                    },
+                ),
+                attn: compiler.pipeline(
+                    "loki-batch-attn",
+                    match kv_type {
+                        KvCacheType::F16 => include_str!("shaders/attn_batch.wgsl"),
+                        KvCacheType::Int8 => include_str!("shaders/attn_batch_i8.wgsl"),
+                        KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
+                    },
+                ),
+                copy_last: compiler.pipeline(
+                    "loki-batch-copy-last",
+                    include_str!("shaders/copy_last_norm.wgsl"),
+                ),
+            }
+        });
 
         let e = cfg.n_embd;
         let q_dim = cfg.q_dim();
@@ -3743,76 +3787,75 @@ impl GpuShared {
             bind_group_layouts: &[&md_qkv_bgl],
             push_constant_ranges: &[],
         });
-        let pipelines = MdPipelines {
-            rope_kv: make_pipeline(
-                device,
-                &md_layout,
-                "loki-md-rope-kv",
-                match self.kv_type {
-                    KvCacheType::F16 => include_str!("shaders/md_rope_kv.wgsl"),
-                    KvCacheType::Int8 => include_str!("shaders/md_rope_kv_i8.wgsl"),
-                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
-                },
-            ),
-            attn: make_pipeline(
-                device,
-                &md_layout,
-                "loki-md-attn",
-                match self.kv_type {
-                    KvCacheType::F16 => concat!(
-                        include_str!("shaders/md_attn.wgsl"),
-                        include_str!("shaders/attn_values.wgsl")
-                    ),
-                    KvCacheType::Int8 => include_str!("shaders/md_attn_i8.wgsl"),
-                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
-                },
-            ),
-            qk_norm: make_pipeline(
-                device,
-                &md_layout,
-                "loki-md-qk-norm",
-                include_str!("shaders/md_qk_norm.wgsl"),
-            ),
-            qkv: self
-                .kinds
-                .qkv
-                .iter()
-                .map(|&kinds| {
-                    let own;
-                    let source = match self.weight_format {
-                        GpuWeightFormat::Auto => {
-                            own = MD_MATRICES.qkv(kinds);
-                            &own
-                        }
-                        GpuWeightFormat::F16 => include_str!("shaders/md_qkv_batch_f16.wgsl"),
-                        GpuWeightFormat::Q8_0 => include_str!("shaders/md_qkv_batch_q8.wgsl"),
-                        GpuWeightFormat::F32 => include_str!("shaders/md_qkv_batch_f32.wgsl"),
-                    };
-                    make_pipeline(device, &md_qkv_layout, "loki-md-qkv", source)
-                })
-                .collect(),
-            // 256-thread multi-row gate+up+SwiGLU matching solo accumulation
-            // order (the 128-thread prefill tile kernel is not bit-identical
-            // to solo decode, which int8 KV quantization can amplify).
-            gate_up: self
-                .kinds
-                .gate_up
-                .iter()
-                .map(|&kinds| {
-                    let own;
-                    let source = match self.weight_format {
-                        GpuWeightFormat::Auto => {
-                            own = BATCH_MATRICES.gate_up(kinds);
-                            &own
-                        }
-                        GpuWeightFormat::F16 => include_str!("shaders/md_gate_up_f16.wgsl"),
-                        GpuWeightFormat::Q8_0 => include_str!("shaders/md_gate_up_q8.wgsl"),
-                        GpuWeightFormat::F32 => include_str!("shaders/md_gate_up_f32.wgsl"),
-                    };
-                    make_pipeline(device, &self._batch_layout, "loki-md-gate-up", source)
-                })
-                .collect(),
-        };
+        let pipelines = std::thread::scope(|scope| {
+            let [cache, qkv, batch] =
+                [&md_layout, &md_qkv_layout, &self._batch_layout].map(|layout| Compiler {
+                    scope,
+                    device,
+                    layout,
+                });
+            MdPipelines {
+                rope_kv: cache.pipeline(
+                    "loki-md-rope-kv",
+                    match self.kv_type {
+                        KvCacheType::F16 => include_str!("shaders/md_rope_kv.wgsl"),
+                        KvCacheType::Int8 => include_str!("shaders/md_rope_kv_i8.wgsl"),
+                        KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
+                    },
+                ),
+                attn: cache.pipeline(
+                    "loki-md-attn",
+                    match self.kv_type {
+                        KvCacheType::F16 => concat!(
+                            include_str!("shaders/md_attn.wgsl"),
+                            include_str!("shaders/attn_values.wgsl")
+                        ),
+                        KvCacheType::Int8 => include_str!("shaders/md_attn_i8.wgsl"),
+                        KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
+                    },
+                ),
+                qk_norm: cache.pipeline("loki-md-qk-norm", include_str!("shaders/md_qk_norm.wgsl")),
+                qkv: self
+                    .kinds
+                    .qkv
+                    .iter()
+                    .map(|&kinds| {
+                        let own;
+                        let source = match self.weight_format {
+                            GpuWeightFormat::Auto => {
+                                own = MD_MATRICES.qkv(kinds);
+                                &own
+                            }
+                            GpuWeightFormat::F16 => include_str!("shaders/md_qkv_batch_f16.wgsl"),
+                            GpuWeightFormat::Q8_0 => include_str!("shaders/md_qkv_batch_q8.wgsl"),
+                            GpuWeightFormat::F32 => include_str!("shaders/md_qkv_batch_f32.wgsl"),
+                        };
+                        qkv.pipeline("loki-md-qkv", source)
+                    })
+                    .collect(),
+                // 256-thread multi-row gate+up+SwiGLU matching solo accumulation
+                // order (the 128-thread prefill tile kernel is not bit-identical
+                // to solo decode, which int8 KV quantization can amplify).
+                gate_up: self
+                    .kinds
+                    .gate_up
+                    .iter()
+                    .map(|&kinds| {
+                        let own;
+                        let source = match self.weight_format {
+                            GpuWeightFormat::Auto => {
+                                own = BATCH_MATRICES.gate_up(kinds);
+                                &own
+                            }
+                            GpuWeightFormat::F16 => include_str!("shaders/md_gate_up_f16.wgsl"),
+                            GpuWeightFormat::Q8_0 => include_str!("shaders/md_gate_up_q8.wgsl"),
+                            GpuWeightFormat::F32 => include_str!("shaders/md_gate_up_f32.wgsl"),
+                        };
+                        batch.pipeline("loki-md-gate-up", source)
+                    })
+                    .collect(),
+            }
+        });
 
         // Row-major activation arena: `[MD_MAX_ROWS, dim]` per region.
         let mut total_floats: usize = 0;
@@ -4497,7 +4540,7 @@ impl GpuShared {
         rows: usize,
     ) {
         let special = op.kind.is_special();
-        let (pipeline, gx, gy, gz) = match op.kind {
+        let (pipeline, gx, gy, gz): (&wgpu::ComputePipeline, _, _, _) = match op.kind {
             MdKind::Embed { gx } => (&batch_pipes.embed, gx, rows as u32, 1),
             MdKind::Matvec { gx, gy, kernel } => (
                 &batch_pipes.matvec[kernel],
@@ -6503,7 +6546,7 @@ impl GpuRunner {
     ) {
         let paged = shared.paged.as_ref();
         let pipes = &shared.batch_pipelines;
-        let (pipeline, gx, gy, gz) = match op.kind {
+        let (pipeline, gx, gy, gz): (&wgpu::ComputePipeline, _, _, _) = match op.kind {
             BatchStepKind::Kv { gx } if op.paged_kv => (
                 &paged
                     .expect("paged KV batch op without paged state")
@@ -7196,6 +7239,18 @@ mod tests {
     /// WGSL sets a variable without an initial value to zero whenever its
     /// declaration runs, but the shader compiler does so only once per call. In a
     /// loop, such a variable would keep the values of the previous round.
+    #[test]
+    fn graphics_interfaces_can_be_chosen() {
+        use wgpu::Backends;
+        assert_eq!(backends_named(""), Backends::PRIMARY);
+        assert_eq!(backends_named("opengl"), Backends::PRIMARY);
+        assert_eq!(backends_named("DX12"), Backends::DX12);
+        assert_eq!(
+            backends_named("vulkan, metal"),
+            Backends::VULKAN | Backends::METAL
+        );
+    }
+
     #[test]
     fn shader_variables_in_loops_have_initial_values() {
         let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");

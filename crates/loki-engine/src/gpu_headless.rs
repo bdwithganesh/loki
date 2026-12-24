@@ -25,48 +25,6 @@ impl HeadlessGpu {
     }
 }
 
-/// Enumerate non-CPU adapters in preference order, honoring `LOKI_GPU_ADAPTER`.
-fn ranked_adapters() -> Vec<(wgpu::Adapter, wgpu::AdapterInfo)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        ..Default::default()
-    });
-    let mut adapters: Vec<(wgpu::Adapter, wgpu::AdapterInfo)> = instance
-        .enumerate_adapters(wgpu::Backends::all())
-        .into_iter()
-        .filter_map(|a| {
-            let info = a.get_info();
-            if info.device_type == wgpu::DeviceType::Cpu {
-                return None;
-            }
-            Some((a, info))
-        })
-        .collect();
-    if let Ok(filter) = std::env::var("LOKI_GPU_ADAPTER") {
-        let needle = filter.trim().to_ascii_lowercase();
-        if !needle.is_empty() {
-            adapters.retain(|(_, info)| info.name.to_ascii_lowercase().contains(&needle));
-        }
-    }
-    // Same ranking as `gpu::pick_adapter`: device type first, Vulkan wins ties.
-    adapters.sort_by_key(|(_, info)| {
-        let dt = match info.device_type {
-            wgpu::DeviceType::DiscreteGpu => 3,
-            wgpu::DeviceType::IntegratedGpu => 2,
-            wgpu::DeviceType::VirtualGpu => 1,
-            _ => 0,
-        };
-        let backend_bonus = if info.backend == wgpu::Backend::Vulkan {
-            1
-        } else {
-            0
-        };
-        (dt, backend_bonus)
-    });
-    adapters.reverse();
-    adapters
-}
-
 /// Open the highest-ranked available adapter and request a device with its native limits.
 ///
 /// Returns `None` when wgpu exposes no non-CPU adapter or every `request_device` fails.
@@ -86,7 +44,7 @@ fn open_inner(required_limits: Option<wgpu::Limits>) -> Option<HeadlessGpu> {
     let _init_guard = crate::gpu::GPU_DEVICE_INIT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for (adapter, info) in ranked_adapters() {
+    for (adapter, info) in crate::gpu::ranked_adapters() {
         let limits = required_limits.clone().unwrap_or_else(|| adapter.limits());
         let requested = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {

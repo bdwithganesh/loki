@@ -6616,6 +6616,19 @@ impl Engine {
             && !mimo2
             && !glm5_next
             && gguf.architecture() == Some(DEEPSEEK_V41_ARCH);
+        #[cfg(feature = "gpu")]
+        if options.device != Device::Cpu
+            && (qwen4exp || muse_glimmer || minimaxm3 || mimo2 || glm5_next || deepseek_v41)
+        {
+            match crate::gpu_choice::lacks_an_interface() {
+                Some(reason) if options.device == Device::Auto => {
+                    options.device = Device::Cpu;
+                    warnings.push(format!("running on the CPU: {reason}"));
+                }
+                Some(reason) => return Err(EngineError::UnsupportedFeature(reason.into())),
+                None => {}
+            }
+        }
         push_host_budget_warnings(
             &mut warnings,
             &options,

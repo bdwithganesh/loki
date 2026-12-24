@@ -490,6 +490,11 @@ impl AppState {
         self.inner.waiting.load(Ordering::Relaxed)
     }
 
+    /// Requests that may wait before further ones are turned away.
+    pub fn max_queue(&self) -> usize {
+        self.inner.config.max_queue
+    }
+
     /// Note whether the engine served a request or broke down on it. Requests
     /// that were at fault themselves count as served.
     pub fn note_engine_outcome(&self, served: bool) {
