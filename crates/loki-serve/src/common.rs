@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::Response;
-use loki_engine::EngineError;
+use loki_engine::{ChatMessage, ChatOptions, Engine, EngineError, RenderedChat};
 use serde::Deserialize;
 
 use crate::state::{anthropic_error, openai_error, RequestId};
@@ -302,25 +302,88 @@ fn patch_jinja_string_methods(template: &str) -> String {
     out
 }
 
+/// Render chat messages. Coding tools send several system messages, also in the middle of a
+/// conversation. Templates that refuse them get the same texts in the roles they know.
+pub(crate) fn render_chat_compat_for_generation(
+    engine: &Engine,
+    messages: &[ChatMessage],
+    opts: &ChatOptions,
+) -> Result<RenderedChat, EngineError> {
+    let first = render_with_string_methods(engine, messages, opts);
+    let Err(error @ EngineError::Template(_)) = first else {
+        return first;
+    };
+    for other in [with_one_system(messages), without_system(messages)] {
+        if other.len() != messages.len()
+            || other.iter().zip(messages).any(|(a, b)| a.role != b.role)
+        {
+            if let Ok(rendered) = render_with_string_methods(engine, &other, opts) {
+                return Ok(rendered);
+            }
+        }
+    }
+    Err(error)
+}
+
+/// One system message at the beginning, later ones as messages of the user.
+fn with_one_system(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let leading = messages.iter().take_while(|m| m.role == "system").count();
+    let mut fitted = Vec::with_capacity(messages.len());
+    if leading > 0 {
+        let texts: Vec<&str> = messages[..leading]
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        fitted.push(ChatMessage::new("system", texts.join("\n\n")));
+    }
+    for message in &messages[leading..] {
+        let mut message = message.clone();
+        if message.role == "system" {
+            message.role = "user".to_owned();
+        }
+        fitted.push(message);
+    }
+    fitted
+}
+
+/// The system message as the beginning of what the user says, and never two messages of the
+/// user after each other.
+fn without_system(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut fitted: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for mut message in with_one_system(messages) {
+        if message.role == "system" {
+            message.role = "user".to_owned();
+        }
+        match fitted.last_mut() {
+            Some(last) if last.role == "user" && message.role == "user" => {
+                last.content.push_str("\n\n");
+                last.content.push_str(&message.content);
+            }
+            _ => fitted.push(message),
+        }
+    }
+    fitted
+}
+
 /// Render chat messages, retrying once with Python string-method compatibility
 /// rewrites when the embedded template uses supported `.strip()`/`.lstrip()`/
 /// `.rstrip()` forms that minijinja does not implement (e.g. Qwen3 templates
 /// when tool history contains assistant messages).
-pub(crate) fn render_chat_compat_for_generation(
-    engine: &loki_engine::Engine,
-    messages: &[loki_engine::ChatMessage],
-    opts: &loki_engine::ChatOptions,
-) -> Result<loki_engine::RenderedChat, loki_engine::EngineError> {
+fn render_with_string_methods(
+    engine: &Engine,
+    messages: &[ChatMessage],
+    opts: &ChatOptions,
+) -> Result<RenderedChat, EngineError> {
     match engine.render_chat_for_generation(messages, opts) {
         Ok(rendered) => Ok(rendered),
-        Err(loki_engine::EngineError::Template(msg))
+        Err(EngineError::Template(msg))
             if opts.template.is_none()
                 && (msg.contains("has no method named strip")
                     || msg.contains("has no method named lstrip")
                     || msg.contains("has no method named rstrip")) =>
         {
             let Some(template) = engine.chat_template() else {
-                return Err(loki_engine::EngineError::Template(msg));
+                return Err(EngineError::Template(msg));
             };
             let mut patched = opts.clone();
             patched.template = Some(patch_jinja_string_methods(template));
@@ -333,6 +396,29 @@ pub(crate) fn render_chat_compat_for_generation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_messages_fit_every_template() {
+        let say = |role: &str, text: &str| ChatMessage::new(role, text.to_owned());
+        let messages = [
+            say("system", "A"),
+            say("system", "B"),
+            say("user", "C"),
+            say("system", "D"),
+            say("assistant", "E"),
+            say("user", "F"),
+        ];
+        let told = |messages: Vec<ChatMessage>| {
+            let told = messages
+                .iter()
+                .map(|m| format!("{}: {}", m.role, m.content));
+            told.collect::<Vec<_>>().join(" | ").replace("\n\n", "+")
+        };
+        let one = "system: A+B | user: C | user: D | assistant: E | user: F";
+        assert_eq!(told(with_one_system(&messages)), one);
+        let none = "user: A+B+C+D | assistant: E | user: F";
+        assert_eq!(told(without_system(&messages)), none);
+    }
 
     #[test]
     fn patches_python_strip_methods_for_jinja() {

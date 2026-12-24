@@ -473,7 +473,7 @@ pub async fn get_model(
     Path(id): Path<String>,
 ) -> Response {
     let alias = state.model_alias();
-    if id != alias {
+    if !state.answers_to(&id) {
         return openai_error(
             StatusCode::NOT_FOUND,
             "invalid_request_error",
@@ -580,6 +580,7 @@ pub async fn clear_cache(
         )
             .into_response();
     }
+    state.kept().clear();
     if let Ok(engine) = state.require_engine() {
         let result = tokio::task::spawn_blocking(move || engine.clear_prompt_cache()).await;
         if let Err(e) = result {

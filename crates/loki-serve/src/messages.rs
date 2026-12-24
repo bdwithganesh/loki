@@ -121,7 +121,12 @@ fn extract_text_blocks(value: &Value, what: &str) -> Result<String, String> {
     }
 }
 
-fn extract_tool_result_content(value: Option<&Value>) -> Result<String, String> {
+/// `images` takes the pictures. Without it their place is told in words: a tool may show
+/// pictures to a model that cannot see them, and the conversation has to go on.
+fn extract_tool_result_content(
+    value: Option<&Value>,
+    mut images: Option<&mut Vec<Vec<u8>>>,
+) -> Result<String, String> {
     match value {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.clone()),
@@ -135,10 +140,16 @@ fn extract_tool_result_content(value: Option<&Value>) -> Result<String, String> 
                         })?;
                         out.push_str(text);
                     }
-                    Some("image") => {
-                        return Err(
-                            "image content in tool_result is not supported by this build".into(),
-                        )
+                    Some("image") => match &mut images {
+                        Some(images) => {
+                            let what = format!("tool_result[{idx}]");
+                            out.push_str(&multimodal::anthropic_image_block(block, &what, images)?);
+                        }
+                        None => out.push_str("[A picture. This model cannot see pictures.]"),
+                    },
+                    // Names of tools that a search of the client has found.
+                    Some("tool_reference") => {
+                        out.push_str(block["tool_name"].as_str().unwrap_or_default());
                     }
                     _ => return Err(format!("unsupported content block in tool_result[{idx}]")),
                 }
@@ -149,20 +160,23 @@ fn extract_tool_result_content(value: Option<&Value>) -> Result<String, String> 
     }
 }
 
+#[cfg(test)]
 fn convert_anthropic_messages(req: &MessagesRequest) -> Result<Vec<ChatMessage>, String> {
-    let (messages, _) = convert_anthropic_messages_inner(req, false)?;
+    let (messages, _) = convert_anthropic_messages_inner(req, false, false)?;
     Ok(messages)
 }
 
 fn convert_anthropic_messages_multimodal(
     req: &MessagesRequest,
+    sees: bool,
 ) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
-    convert_anthropic_messages_inner(req, true)
+    convert_anthropic_messages_inner(req, true, sees)
 }
 
 fn convert_anthropic_messages_inner(
     req: &MessagesRequest,
     allow_images: bool,
+    sees: bool,
 ) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
     if req.messages.is_empty() {
         return Err("'messages' must contain at least one message".to_string());
@@ -208,7 +222,10 @@ fn convert_anthropic_messages_inner(
                                             )
                                         })?;
                                     let result_text =
-                                        extract_tool_result_content(block.get("content"))?;
+                                        extract_tool_result_content(
+                                            block.get("content"),
+                                            sees.then_some(&mut images),
+                                        )?;
                                     tool_msgs.push(ChatMessage {
                                         role: "tool".to_string(),
                                         content: result_text,
@@ -451,23 +468,8 @@ struct AnthropicPrompt {
 }
 
 fn prepare_prompt(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPrompt, String> {
-    prepare_prompt_inner(engine, req, false)
-}
-
-fn prepare_prompt_mm(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPrompt, String> {
-    prepare_prompt_inner(engine, req, true)
-}
-
-fn prepare_prompt_inner(
-    engine: &Engine,
-    req: &MessagesRequest,
-    allow_images: bool,
-) -> Result<AnthropicPrompt, String> {
-    let (mut messages, images) = if allow_images {
-        convert_anthropic_messages_multimodal(req)?
-    } else {
-        (convert_anthropic_messages(req)?, Vec::new())
-    };
+    let sees = engine.has_vision();
+    let (mut messages, images) = convert_anthropic_messages_multimodal(req, sees)?;
     let opts = build_anthropic_options(req)?;
     let mut prefill: Option<String> = None;
     if let Some(last) = messages.last() {
@@ -814,7 +816,7 @@ impl StreamState {
                 let delta = json!({
                     "type": "message_delta",
                     "delta": {"stop_reason": reason, "stop_sequence": seq},
-                    "usage": {"output_tokens": output.stats.completion_tokens},
+                    "usage": anthropic_usage(&output.stats),
                 });
                 events.push(anthropic_sse_event("message_delta", delta));
                 events.push(anthropic_sse_event(
@@ -841,7 +843,7 @@ fn sse_response(
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(5))
-            .text("keep-alive"),
+            .event(Event::default().event("ping").data(r#"{"type": "ping"}"#)),
     );
     let mut resp = sse.into_response();
     resp.headers_mut()
@@ -914,7 +916,7 @@ pub async fn messages(
             )
         }
     };
-    let prepared = match prepare_prompt_mm(&engine, &req) {
+    let prepared = match prepare_prompt(&engine, &req) {
         Ok(p) => p,
         Err(msg) => return anthropic_bad(msg, &rid),
     };

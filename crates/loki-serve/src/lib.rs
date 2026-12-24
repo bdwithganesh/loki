@@ -13,6 +13,7 @@ pub mod multimodal;
 pub mod openai;
 mod output;
 mod page;
+pub mod responses;
 pub mod state;
 pub mod stream;
 mod tools;
@@ -57,6 +58,7 @@ pub fn router(state: AppState) -> Router {
         .route("/completions", post(compat::completion))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/completions", post(openai::completions))
+        .route("/v1/responses", post(responses::responses))
         .route("/v1/messages", post(messages::messages))
         .route(
             "/v1/agent",
@@ -87,6 +89,7 @@ pub fn router(state: AppState) -> Router {
         // OpenAI-style base URL.
         .route("/v1/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/v1/completions", post(openai::completions))
+        .route("/v1/v1/responses", post(responses::responses))
         .route("/v1/v1/models", get(compat::list_models))
         .route("/v1/v1/models/{id}", get(compat::get_model))
         .route("/v1/v1/load", get(compat::load_snapshot))

@@ -24,7 +24,9 @@ use crate::common::{
 };
 use crate::multimodal;
 use crate::state::{openai_error, AppState, RequestId};
-use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
+use crate::stream::{
+    collect_generation, guarded_stream, spawn_generation, CancelGuard, GenMessage,
+};
 use crate::tools::{self, ParsedToolCalls, StreamAction, ToolSchemas, ToolStreamParser};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -655,7 +657,7 @@ pub fn ensure_model(
 ) -> Result<(), Response> {
     if let Some(m) = model.filter(|m| !m.is_empty()) {
         let alias = state.model_alias();
-        if m != alias {
+        if !state.answers_to(m) {
             return Err(openai_error(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
@@ -722,7 +724,11 @@ pub(crate) fn sse_response(
             .interval(Duration::from_secs(5))
             .text("keep-alive"),
     );
-    let mut resp = sse.into_response();
+    uncached(sse.into_response())
+}
+
+/// Proxies must pass events on at once.
+pub(crate) fn uncached(mut resp: Response) -> Response {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     resp.headers_mut()
@@ -840,8 +846,7 @@ fn chat_sse_stream(
     created: i64,
     model: String,
     include_usage: bool,
-    tools: Option<ToolSchemas>,
-    arch: Option<&str>,
+    mut parser: Option<ToolStreamParser>,
 ) -> Response {
     let first_json = chat_delta_chunk(
         &id,
@@ -856,13 +861,6 @@ fn chat_sse_stream(
 
     let id_rest = id.clone();
     let model_rest = model.clone();
-    let mut parser = if tools.is_some() || crate::output::is_muse_architecture(arch) {
-        Some(ToolStreamParser::new_with_tool_parsing(
-            arch, "call_", tools,
-        ))
-    } else {
-        None
-    };
     let mut saw_content = false;
     let mut pending_logprobs: Vec<Value> = Vec::new();
     let rest = guarded_stream(rx, guard).flat_map(move |msg| {
@@ -1100,6 +1098,124 @@ fn chat_zero_stream(
     sse_response(stream::iter(chunks))
 }
 
+/// How the text of a model is taken apart into text, thoughts and calls of tools.
+#[derive(Clone)]
+pub(crate) struct OutputForm {
+    arch: Option<String>,
+    /// The tools of the request, if calls of them are looked for.
+    schemas: Option<ToolSchemas>,
+}
+
+impl OutputForm {
+    fn is_muse(&self) -> bool {
+        crate::output::is_muse_architecture(self.arch.as_deref())
+    }
+
+    pub(crate) fn stream_parser(&self, id_prefix: &str) -> Option<ToolStreamParser> {
+        (self.schemas.is_some() || self.is_muse()).then(|| {
+            let arch = self.arch.as_deref();
+            ToolStreamParser::new_with_tool_parsing(arch, id_prefix, self.schemas.clone())
+        })
+    }
+
+    pub(crate) fn parse(&self, content: &str, id_prefix: &str) -> Option<ParsedToolCalls> {
+        (self.schemas.is_some() || self.is_muse()).then(|| {
+            let (arch, schemas) = (self.arch.as_deref(), self.schemas.as_ref());
+            tools::parse_output_for_arch(arch, content, id_prefix, schemas)
+        })
+    }
+}
+
+/// A chat request that has been checked and rendered.
+pub(crate) struct PreparedChat {
+    engine: Engine,
+    request: GenerateRequest,
+    images: Vec<Vec<u8>>,
+    prompt_tokens: usize,
+    /// Nothing is to be generated.
+    zero: bool,
+    pub(crate) output: OutputForm,
+}
+
+pub(crate) fn prepare_chat(
+    state: &AppState,
+    req: &ChatCompletionRequest,
+    rid: &RequestId,
+) -> Result<PreparedChat, Response> {
+    let bad = |msg: String| bad_request("invalid_request_error", msg, rid);
+    let prepared = validate_and_prepare_chat_request(req).map_err(bad)?;
+    let engine = state.require_engine().map_err(|_| not_ready(rid))?;
+    validate_logit_bias_ids(&prepared.logit_bias, engine.info().n_vocab).map_err(bad)?;
+    let (messages, images) = build_chat_messages_with_images(req).map_err(bad)?;
+    if !images.is_empty() {
+        multimodal::ensure_vision_ready(state).map_err(bad)?;
+    }
+    let failed = |error: EngineError| engine_error(&error, rid);
+    let opts = build_chat_options(req);
+    let rendered = crate::common::render_chat_compat_for_generation(&engine, &messages, &opts)
+        .map_err(failed)?;
+    let prompt = rendered.prompt;
+    let prompt_ids = engine.tokenizer().encode_raw(&prompt);
+    if prompt_ids.is_empty() {
+        return Err(failed(EngineError::EmptyPrompt));
+    }
+    let capacity = engine.info().context_capacity;
+    let needed = prompt_ids.len();
+    if images.is_empty() && needed > capacity {
+        return Err(failed(EngineError::ContextLengthExceeded {
+            needed,
+            capacity,
+        }));
+    }
+    let (params, zero) = chat_sampling_params(req).map_err(failed)?;
+    let parse_tools = tools::tools_parse_enabled(
+        tools::openai_tools_present(&req.tools),
+        req.tool_choice.as_ref(),
+    );
+    let output = OutputForm {
+        arch: state.model_info().map(|info| info.architecture),
+        schemas: parse_tools
+            .then(|| ToolSchemas::new(req.tools.as_ref().and_then(Value::as_array))),
+    };
+    let muse = output.is_muse();
+    let request = GenerateRequest {
+        prompt,
+        prompt_tokens: images.is_empty().then_some(prompt_ids),
+        params,
+        parse_reasoning: !muse,
+        starts_in_reasoning: rendered.starts_in_reasoning && !muse,
+        json_constraint: prepared.json_constraint,
+        logit_bias: prepared.logit_bias,
+        logprobs: chat_logprobs_top(req).map(|top| LogprobsConfig { top }),
+    };
+    Ok(PreparedChat {
+        engine,
+        request,
+        zero: zero && images.is_empty(),
+        images,
+        prompt_tokens: needed,
+        output,
+    })
+}
+
+pub(crate) async fn begin_chat(
+    state: &AppState,
+    chat: PreparedChat,
+    rid: &RequestId,
+) -> Result<(tokio::sync::mpsc::Receiver<GenMessage>, CancelGuard), Response> {
+    let Ok(permit) = state.acquire_slot_permit().await else {
+        return Err(crate::state::busy_response(false, rid));
+    };
+    state.begin_request(&rid.0, chat.prompt_tokens).await;
+    Ok(spawn_generation(
+        state.clone(),
+        chat.engine,
+        chat.request,
+        chat.images,
+        Some(permit),
+    ))
+}
+
 pub async fn chat_completions(
     State(state): State<AppState>,
     Extension(rid): Extension<RequestId>,
@@ -1112,56 +1228,11 @@ pub async fn chat_completions(
     if let Err(resp) = ensure_model(&state, req.model.as_deref(), &rid) {
         return resp;
     }
-    let prepared = match validate_and_prepare_chat_request(&req) {
+    let prepared = match prepare_chat(&state, &req, &rid) {
         Ok(prepared) => prepared,
-        Err(msg) => return bad_request("invalid_request_error", msg, &rid),
+        Err(resp) => return resp,
     };
-    let engine = match state.require_engine() {
-        Ok(e) => e,
-        Err(_) => return not_ready(&rid),
-    };
-    let json_constraint = prepared.json_constraint;
-    let logit_bias = prepared.logit_bias;
-    if let Err(msg) = validate_logit_bias_ids(&logit_bias, engine.info().n_vocab) {
-        return bad_request("invalid_request_error", msg, &rid);
-    }
-    let logprobs_top = chat_logprobs_top(&req);
-    let include_logprobs = logprobs_top.is_some();
-    let (messages, images) = match build_chat_messages_with_images(&req) {
-        Ok(m) => m,
-        Err(msg) => return bad_request("invalid_request_error", msg, &rid),
-    };
-    if !images.is_empty() {
-        if let Err(msg) = multimodal::ensure_vision_ready(&state) {
-            return bad_request("invalid_request_error", msg, &rid);
-        }
-    }
-    let opts = build_chat_options(&req);
-    let rendered = match crate::common::render_chat_compat_for_generation(&engine, &messages, &opts)
-    {
-        Ok(rendered) => rendered,
-        Err(e) => return engine_error(&e, &rid),
-    };
-    let prompt = rendered.prompt.clone();
-    let prompt_ids = engine.tokenizer().encode_raw(&prompt);
-    if prompt_ids.is_empty() {
-        return engine_error(&EngineError::EmptyPrompt, &rid);
-    }
-    let capacity = engine.info().context_capacity;
-    if images.is_empty() && prompt_ids.len() > capacity {
-        return engine_error(
-            &EngineError::ContextLengthExceeded {
-                needed: prompt_ids.len(),
-                capacity,
-            },
-            &rid,
-        );
-    }
-    let (params, zero) = match chat_sampling_params(&req) {
-        Ok(v) => v,
-        Err(e) => return engine_error(&e, &rid),
-    };
-    let zero = zero && images.is_empty();
+    let include_logprobs = prepared.request.logprobs.is_some();
     let include_usage = req
         .stream_options
         .as_ref()
@@ -1171,17 +1242,10 @@ pub async fn chat_completions(
     let created = unix_now();
     let id = new_id("chatcmpl-");
     let model = state.model_alias();
-    let parse_tools = tools::tools_parse_enabled(
-        tools::openai_tools_present(&req.tools),
-        req.tool_choice.as_ref(),
-    );
-    let schemas =
-        parse_tools.then(|| ToolSchemas::new(req.tools.as_ref().and_then(Value::as_array)));
-    let arch = state.model_info().map(|i| i.architecture);
-    let muse = crate::output::is_muse_architecture(arch.as_deref());
 
-    if zero {
-        let out = zero_output(prompt_ids.len(), params.seed.unwrap_or(0));
+    if prepared.zero {
+        let seed = prepared.request.params.seed.unwrap_or(0);
+        let out = zero_output(prepared.prompt_tokens, seed);
         state.record_success(&out.stats);
         if streaming {
             return chat_zero_stream(id, created, model, out, include_usage);
@@ -1197,49 +1261,18 @@ pub async fn chat_completions(
         .into_response();
     }
 
-    let gen_req = GenerateRequest {
-        prompt,
-        prompt_tokens: if images.is_empty() {
-            Some(prompt_ids.clone())
-        } else {
-            None
-        },
-        params,
-        parse_reasoning: !muse,
-        starts_in_reasoning: rendered.starts_in_reasoning && !muse,
-        json_constraint,
-        logit_bias,
-        logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
+    let output = prepared.output.clone();
+    let (rx, guard) = match begin_chat(&state, prepared, &rid).await {
+        Ok(started) => started,
+        Err(resp) => return resp,
     };
-    let Ok(permit) = state.acquire_slot_permit().await else {
-        return crate::state::busy_response(false, &rid);
-    };
-    state.begin_request(&rid.0, prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, images, Some(permit));
     if streaming {
-        chat_sse_stream(
-            rx,
-            guard,
-            id,
-            created,
-            model,
-            include_usage,
-            schemas,
-            arch.as_deref(),
-        )
+        let parser = output.stream_parser("call_");
+        chat_sse_stream(rx, guard, id, created, model, include_usage, parser)
     } else {
         match collect_generation(rx, guard).await {
             Ok(out) => {
-                let parsed = if parse_tools || muse {
-                    Some(tools::parse_output_for_arch(
-                        arch.as_deref(),
-                        &out.content,
-                        "call_",
-                        schemas.as_ref(),
-                    ))
-                } else {
-                    None
-                };
+                let parsed = output.parse(&out.content, "call_");
                 Json(chat_completion_json(
                     id,
                     created,
@@ -2040,6 +2073,10 @@ mod tests {
             tx.send(msg).await.unwrap();
         }
         drop(tx);
+        let output = OutputForm {
+            arch: arch.map(str::to_owned),
+            schemas: parse_tools.then(ToolSchemas::default),
+        };
         let resp = chat_sse_stream(
             rx,
             crate::stream::CancelGuard::for_test(),
@@ -2047,8 +2084,7 @@ mod tests {
             123,
             "test-model".to_string(),
             include_usage,
-            parse_tools.then(ToolSchemas::default),
-            arch,
+            output.stream_parser("call_"),
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await

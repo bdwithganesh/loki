@@ -302,6 +302,8 @@ struct InnerState {
     waiting: AtomicUsize,
     /// Runs of agents, and who gets their events.
     listeners: crate::agent::Listeners,
+    /// Conversations that `/v1/responses` can go on with.
+    kept: crate::responses::Kept,
     /// Internal errors since the last request that succeeded.
     failures_in_a_row: AtomicU64,
 }
@@ -349,6 +351,7 @@ impl AppState {
                 slot_semaphore: RwLock::new(slots(config_slots)),
                 waiting: AtomicUsize::new(0),
                 listeners: crate::agent::Listeners::default(),
+                kept: crate::responses::Kept::default(),
                 failures_in_a_row: AtomicU64::new(0),
             }),
         }
@@ -400,6 +403,16 @@ impl AppState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// The model in use has the name `loki` as well, so that the settings of other programs
+    /// stay right when another model is loaded.
+    pub fn answers_to(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("loki") || name == self.model_alias()
+    }
+
+    pub(crate) fn kept(&self) -> &crate::responses::Kept {
+        &self.inner.kept
     }
 
     pub fn set_engine(&self, engine: Engine) {

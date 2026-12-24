@@ -139,22 +139,6 @@ fn knows_tools(engine: &Engine) -> bool {
     prompt.is_some_and(|prompt| shown.iter().all(|text| prompt.prompt.contains(text)))
 }
 
-/// Move the system message into the first request, for templates that have no place for it.
-fn without_system(messages: &[Value]) -> Option<Vec<Value>> {
-    let (first, rest) = messages.split_first()?;
-    let system = first["content"]
-        .as_str()
-        .filter(|_| first["role"] == "system")?;
-    let mut messages = rest.to_vec();
-    let content = &mut messages.first_mut()?["content"];
-    match content {
-        Value::String(text) => text.insert_str(0, &format!("{system}\n\n")),
-        Value::Array(parts) => parts.insert(0, json!({"type": "text", "text": system})),
-        _ => return None,
-    }
-    Some(messages)
-}
-
 /// Notices a model that repeats itself without end: many lines after each other that differ
 /// only in their numbers and names, or one that comes back again and again.
 #[derive(Default)]
@@ -289,14 +273,6 @@ impl Model for EngineModel {
         }
         let options = build_chat_options(&chat);
         let rendered = render_chat_compat_for_generation(&self.engine, &messages, &options);
-        let rendered = match (rendered, without_system(ask.messages)) {
-            (Err(EngineError::Template(_)), Some(merged)) => {
-                chat = request(&merged)?;
-                let (messages, _) = build_chat_messages_with_images(&chat).map_err(other)?;
-                render_chat_compat_for_generation(&self.engine, &messages, &options)
-            }
-            (rendered, _) => rendered,
-        };
         let rendered = rendered.map_err(problem)?;
         let ids = self.engine.tokenizer().encode_raw(&rendered.prompt);
         let read = ids.len();
