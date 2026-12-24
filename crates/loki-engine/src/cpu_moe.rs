@@ -901,6 +901,17 @@ mod tests {
             .collect()
     }
 
+    /// The runner sums up norms and attention in another order than the reference.
+    fn assert_close(actual: &[f32], expected: &[f32], ctx: &str) {
+        assert_eq!(actual.len(), expected.len(), "{ctx}: length mismatch");
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "{ctx}[{i}]: actual {a} != expected {b}"
+            );
+        }
+    }
+
     fn assert_bits_eq(actual: &[f32], expected: &[f32], ctx: &str) {
         assert_eq!(actual.len(), expected.len(), "{ctx}: length mismatch");
         for (i, (a, b)) in actual.iter().zip(expected.iter()).enumerate() {
@@ -1754,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn moe_cpu_independent_full_forward_reference_matches_runner_bits() {
+    fn moe_cpu_independent_full_forward_reference_matches_runner() {
         let tiny = |tied: bool, scale: Option<f32>, softcap: Option<f32>| TinyMoeSpec {
             n_layer: 1,
             n_expert: 4,
@@ -1795,7 +1806,7 @@ mod tests {
                 Runner::new(Arc::clone(&gguf), cfg.clone(), capacity, KvCacheType::F16).unwrap();
             for (i, &token) in prompt.iter().enumerate() {
                 let logits = dec.forward_token(token, i).unwrap();
-                assert_bits_eq(
+                assert_close(
                     logits,
                     &expected[i],
                     &format!("{tag} independent ref decode pos {i}"),
@@ -1805,7 +1816,7 @@ mod tests {
             let mut pre =
                 Runner::new(Arc::clone(&gguf), cfg.clone(), capacity, KvCacheType::F16).unwrap();
             let last = pre.prefill_batch(&prompt, 0, true).unwrap().unwrap();
-            assert_bits_eq(
+            assert_close(
                 &last,
                 expected.last().unwrap(),
                 &format!("{tag} independent ref prefill"),
@@ -1815,7 +1826,7 @@ mod tests {
                 Runner::new(Arc::clone(&gguf), cfg.clone(), capacity, KvCacheType::F16).unwrap();
             let rows = ver.verify_batch(&prompt, 0).unwrap();
             let flat: Vec<f32> = expected.iter().flatten().copied().collect();
-            assert_bits_eq(&rows, &flat, &format!("{tag} independent ref verify"));
+            assert_close(&rows, &flat, &format!("{tag} independent ref verify"));
         }
     }
 

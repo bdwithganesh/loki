@@ -6775,15 +6775,16 @@ impl GpuRunner {
         self.shared.long_prompt_tokens().unwrap_or(BATCH_MAX)
     }
 
-    /// Run the first of `tokens` through the kernels for long prompts, and return how
+    /// Run the first tokens of `input` through the kernels for long prompts, and return how
     /// many: `None` if there are too few, or the kernels cannot be used.
     fn prefill_long(
         &mut self,
-        tokens: &[u32],
+        input: prompt::Input,
         pos: usize,
         need_last_logits: bool,
     ) -> Result<Option<usize>, EngineError> {
-        if tokens.len() < prompt::WORTH_TOKENS {
+        let tokens = input.tokens(self.shared.cfg.n_embd);
+        if tokens < prompt::WORTH_TOKENS {
             return Ok(None);
         }
         let shared = Arc::clone(&self.shared);
@@ -6799,8 +6800,6 @@ impl GpuRunner {
         let Some(long) = self.long_prompt.get(fewest, most, new) else {
             return Ok(None);
         };
-        let count = tokens.len().min(long.tokens);
-        let need_logits = need_last_logits && count == tokens.len();
         let finish = |encoder: &mut wgpu::CommandEncoder| {
             for step in &self.out_steps {
                 Self::encode_step(encoder, &shared, step, 1);
@@ -6809,10 +6808,10 @@ impl GpuRunner {
             let bytes = (shared.cfg.n_vocab * 4) as u64;
             encoder.copy_buffer_to_buffer(&self.act, from, &self.staging, 0, bytes);
         };
-        let tokens = &tokens[..count];
-        long.run(&shared, tokens, pos, self.kv_slot_off, finish, need_logits);
+        let kv_off = self.kv_slot_off;
+        let count = long.run(&shared, input, pos, kv_off, finish, need_last_logits);
         self.pos = pos + count;
-        if need_logits {
+        if need_last_logits && count == tokens {
             self.read_logits()?;
         }
         Ok(Some(count))
@@ -6860,7 +6859,9 @@ impl GpuRunner {
         let mut idx = 0usize;
         while idx < tokens.len() {
             let rest = &tokens[idx..];
-            if let Some(b) = self.prefill_long(rest, pos, need_last_logits)? {
+            if let Some(b) =
+                self.prefill_long(prompt::Input::Tokens(rest), pos, need_last_logits)?
+            {
                 pos += b;
                 idx += b;
                 continue;
@@ -6876,6 +6877,44 @@ impl GpuRunner {
         } else {
             Ok(None)
         }
+    }
+
+    /// [`Self::prefill_tokens`] from the hidden states of the layers on the CPU:
+    /// `[token][n_embd]`.
+    pub(crate) fn prefill_from_hidden(
+        &mut self,
+        hidden: &[f32],
+        start_pos: usize,
+        need_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        let n_embd = self.shared.cfg.n_embd;
+        let count = hidden.len() / n_embd;
+        if count == 0 || hidden.len() % n_embd != 0 {
+            return Err(EngineError::Inference(format!(
+                "{} values are no hidden states of {n_embd} values",
+                hidden.len()
+            )));
+        }
+        self.validate_pos(start_pos)?;
+        if start_pos + count > self.shared.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: start_pos + count,
+                capacity: self.shared.capacity,
+            });
+        }
+        let mut done = 0;
+        while done < count {
+            let rest = &hidden[done * n_embd..];
+            let input = prompt::Input::Hidden(rest);
+            if let Some(tokens) = self.prefill_long(input, start_pos + done, need_last_logits)? {
+                done += tokens;
+                continue;
+            }
+            let last = need_last_logits && done + 1 == count;
+            self.forward_from_hidden(&rest[..n_embd], start_pos + done, last)?;
+            done += 1;
+        }
+        Ok(need_last_logits.then(|| self.logits_cpu.clone()))
     }
 
     /// Run GPU-resident layers from an externally computed hidden state (hybrid offload).

@@ -28,7 +28,6 @@ pub(crate) fn scope<R>(cancelled: &dyn Fn() -> bool, work: impl FnOnce() -> R) -
 }
 
 /// Whether the work of the enclosing [`scope`] was cancelled.
-#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn requested() -> bool {
     // SAFETY: the pointer is valid while `scope` runs, and it is set only then.
     CHECK.get().is_some_and(|check| unsafe { check.as_ref()() })

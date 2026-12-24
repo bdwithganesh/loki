@@ -383,8 +383,12 @@ impl HybridRunner {
         Ok(&self.logits)
     }
 
-    /// Hybrid prompt prefill: batch the CPU-resident prefix layers in chunks,
-    /// then run the GPU-resident suffix token-by-token from each hidden state.
+    fn prompt_chunk(&self) -> usize {
+        self.gpu.prompt_chunk().max(crate::forward::CPU_BATCH_MAX)
+    }
+
+    /// Hybrid prompt prefill: chunks go through the layers on the CPU and then through
+    /// the ones on the GPU.
     fn prefill_tokens(
         &mut self,
         tokens: &[u32],
@@ -419,57 +423,28 @@ impl HybridRunner {
             }
         }
         let n_layers = self.gpu.first_layer();
-        let n_embd = self.cpu.config().n_embd;
         let mut pos = start_pos;
-        let mut idx = 0usize;
-        let mut result: Option<Vec<f32>> = None;
-        while idx < tokens.len() {
-            let b = (tokens.len() - idx).min(crate::forward::CPU_BATCH_MAX);
-            let chunk = &tokens[idx..idx + b];
-            let last_chunk = idx + b == tokens.len();
-            let hidden = match self.cpu.forward_prefix_hidden_batch(chunk, pos, n_layers) {
-                Ok(h) => h,
-                Err(e) => {
-                    // Keep CPU and GPU KV positions in lockstep after an error.
+        // The GPU works on a chunk while the CPU computes the next one.
+        let size = self.prompt_chunk();
+        let mut result = None;
+        for chunk in tokens.chunks(size) {
+            let hidden = self.cpu.forward_prefix_hidden_batch(chunk, pos, n_layers);
+            if self.cpu.position() < pos + chunk.len() && hidden.is_ok() {
+                self.cpu.rewind(pos);
+                return Ok(None);
+            }
+            let need = need_last_logits && pos + chunk.len() == end;
+            let logits = hidden.and_then(|hidden| self.gpu.prefill_from_hidden(&hidden, pos, need));
+            match logits {
+                Ok(logits) => result = logits,
+                Err(error) => {
+                    // Both caches stay at the same position.
                     self.cpu.rewind(pos);
                     self.gpu.rewind(pos);
-                    return Err(e);
-                }
-            };
-            for j in 0..b {
-                let want = need_last_logits && last_chunk && j + 1 == b;
-                let h = &hidden[j * n_embd..(j + 1) * n_embd];
-                match self.gpu.forward_from_hidden(h, pos + j, want) {
-                    Ok(Some(logits)) => {
-                        if want {
-                            result = Some(logits.to_vec());
-                        }
-                    }
-                    Ok(None) => {
-                        if want {
-                            self.cpu.rewind(pos);
-                            self.gpu.rewind(pos);
-                            return Err(EngineError::Inference(
-                                "GPU backend did not return logits".to_string(),
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        // GPU failed mid-chunk: roll both caches back to the
-                        // chunk start so the pair stays consistent.
-                        self.cpu.rewind(pos);
-                        self.gpu.rewind(pos);
-                        return Err(e);
-                    }
+                    return Err(error);
                 }
             }
-            pos += b;
-            idx += b;
-        }
-        if need_last_logits && result.is_none() {
-            return Err(EngineError::Inference(
-                "GPU backend did not return logits".to_string(),
-            ));
+            pos += chunk.len();
         }
         Ok(result)
     }
@@ -1256,11 +1231,14 @@ impl RunnerBackend {
         }
     }
 
-    /// Prompt tokens to hand over at once. Backends that run the experts on the
-    /// CPU read the weights once for all of them, and look themselves whether the
-    /// request was cancelled.
+    /// Prompt tokens to hand over at once. Backends that compute on the CPU read the
+    /// weights once for all of them, and look themselves whether the request was
+    /// cancelled.
     fn prefill_piece(&self) -> usize {
         match self {
+            RunnerBackend::Cpu(_) => crate::forward::CPU_BATCH_MAX,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(r) => 2 * r.prompt_chunk(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(_) | RunnerBackend::Glm5NextGpu(_) => {
                 crate::host_experts::MAX_PROMPT_CHUNK
@@ -5187,12 +5165,15 @@ fn load_backends(
                         p.summary()
                     )));
                 }
-                if device == Device::Gpu {
+                // The checks below tell what the experts would need.
+                if device == Device::Gpu && !(all && config.is_moe()) {
                     return Err(EngineError::Inference(format!(
                         "auto GPU layer planner selected 0 GPU layers ({}); use --device cpu or raise --vram-budget-mib",
                         p.summary()
                     )));
                 }
+            }
+            if p.gpu_layers == 0 && device != Device::Gpu {
                 let (runners, _) = cpu_backends(
                     gguf, config, capacity, slots, kv_type, tier_spec, tier_out, memory,
                     low_memory, dense_tier,
@@ -5211,8 +5192,13 @@ fn load_backends(
                 return Ok((runners, label));
             }
             let layers = p.gpu_layers;
-            plan = Some(p);
-            GpuLayers::Fixed(layers)
+            if all && (layers == config.n_layer || layers == 0) {
+                planned_moe_cache_bytes = None;
+                GpuLayers::All
+            } else {
+                plan = Some(p);
+                GpuLayers::Fixed(layers)
+            }
         }
         other => other,
     };
@@ -6224,7 +6210,7 @@ fn standard_budget_mib(config: &ModelConfig, memory: &HostMemory, low_memory: bo
 }
 
 /// Slots for [`EngineOptions::max_slots`] 0: as many as leave all layers on the GPU
-/// that are there with a single slot.
+/// that are there with a single slot, be it all of the model or not.
 fn affordable_slots(
     gguf: &GgufFile,
     config: &ModelConfig,
@@ -6266,13 +6252,10 @@ fn affordable_slots(
             );
             Some(plan.ok()?.gpu_layers)
         };
-        match layers(1) {
-            Some(alone) if alone == config.n_layer => {
-                let fits = |&slots: &usize| layers(slots) == Some(alone);
-                return (2..=MOST_AUTOMATIC_SLOTS).rev().find(fits).unwrap_or(1);
-            }
-            Some(alone) if alone > 0 => return 2,
-            _ => {}
+        // A layer on the CPU costs more than a second conversation is worth.
+        if let Some(alone) = layers(1).filter(|&layers| layers > 0) {
+            let fits = |&slots: &usize| layers(slots) == Some(alone);
+            return (2..=MOST_AUTOMATIC_SLOTS).rev().find(fits).unwrap_or(1);
         }
     }
     // The caches are in the main memory.
@@ -10265,21 +10248,22 @@ mod tests {
         let prompt: Vec<u32> = (0..200).map(|i| 3 + i % 7).collect();
         let mut slot = acquire_slot(&engine.inner, &prompt);
         let looks = std::cell::Cell::new(0);
-        let stop_at_third_look = || {
+        let stop_at_fifth_look = || {
             looks.set(looks.get() + 1);
-            looks.get() == 3
+            looks.get() >= 5
         };
         let logits = slot
             .runner_mut()
-            .prefill_unless(stop_at_third_look, &prompt, 0, &[], &[], &[])
+            .prefill_unless(stop_at_fifth_look, &prompt, 0, &[], &[], &[])
             .unwrap();
-        assert!(logits.is_none());
-        assert_eq!(slot.runner_ref().position(), 2 * PREFILL_PIECE);
+        assert!(logits.is_none() && looks.get() == 5);
+        let done = slot.runner_ref().position();
+        assert_eq!(done, crate::forward::CPU_BATCH_MAX);
         // What it computed can be continued, and the pieces change nothing.
-        let rest = &prompt[2 * PREFILL_PIECE..];
+        let rest = &prompt[done..];
         let pieces = slot
             .runner_mut()
-            .prefill_unless(|| false, rest, 2 * PREFILL_PIECE, &[], &[], &[])
+            .prefill_unless(|| false, rest, done, &[], &[], &[])
             .unwrap();
         drop(slot);
         let whole = load();

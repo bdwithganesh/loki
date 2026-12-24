@@ -98,9 +98,37 @@ enum Bindings {
     Weight(usize),
 }
 
+/// What the first layer on the GPU starts from.
+#[derive(Clone, Copy)]
+pub(super) enum Input<'a> {
+    Tokens(&'a [u32]),
+    /// Results of the layers on the CPU: `[token][n_embd]`.
+    Hidden(&'a [f32]),
+}
+
+impl Input<'_> {
+    pub(super) fn tokens(self, n_embd: usize) -> usize {
+        match self {
+            Self::Tokens(tokens) => tokens.len(),
+            Self::Hidden(states) => states.len() / n_embd,
+        }
+    }
+
+    /// The first `tokens` ones.
+    fn first(self, tokens: usize, n_embd: usize) -> Self {
+        match self {
+            Self::Tokens(all) => Self::Tokens(&all[..tokens]),
+            Self::Hidden(all) => Self::Hidden(&all[..tokens * n_embd]),
+        }
+    }
+}
+
 /// Buffers and operations for the prompt tokens of one pass over all layers.
 pub(super) struct LongPrompt {
     pub(super) tokens: usize,
+    scratch: wgpu::Buffer,
+    /// Where the hidden states are in `scratch`, in bytes.
+    hidden: u64,
     state: wgpu::Buffer,
     token_ids: wgpu::Buffer,
     /// Operations of the layers. The first ones include the embedding.
@@ -135,8 +163,7 @@ impl GpuShared {
         let limits = self.device.limits();
         let matrix = |rows: usize, cols: usize| rows % 4 == 0 && cols % 64 == 0;
         let (e, ff, o_dim) = (cfg.n_embd, cfg.n_ff, cfg.o_dim());
-        let fits = self.first_layer == 0
-            && !cfg.is_moe()
+        let fits = !cfg.is_moe()
             && self.paged.is_none()
             && self.kv_type == KvCacheType::F16
             && cfg.key_len == cfg.value_len
@@ -308,6 +335,8 @@ impl GpuShared {
             .collect();
         Ok(LongPrompt {
             tokens,
+            scratch,
+            hidden: u64::from(layout.x) * 4,
             state,
             token_ids,
             layers,
@@ -320,21 +349,23 @@ impl GpuShared {
 
     fn plan_embedding(&self, layout: &Layout, plan: &mut Plan, ops: &mut Vec<Op>) {
         let e = self.cfg.n_embd;
-        ops.push(plan.op(
-            Kernel::Embed,
-            Bindings::Embed,
-            Grid::TokenRows(self.embed_grid()),
-            EmbedParams {
-                n_embd: e as u32,
-                out_off: layout.x,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
-                _p3: 0,
-                _p4: 0,
-                _p5: 0,
-            },
-        ));
+        if self.first_layer == 0 {
+            ops.push(plan.op(
+                Kernel::Embed,
+                Bindings::Embed,
+                Grid::TokenRows(self.embed_grid()),
+                EmbedParams {
+                    n_embd: e as u32,
+                    out_off: layout.x,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                    _p3: 0,
+                    _p4: 0,
+                    _p5: 0,
+                },
+            ));
+        }
         let weights = self.layer_aux[0].attn_norm;
         ops.push(plan.norm(1, e, layout.x, layout.norm, weights, self.cfg.rms_eps));
     }
@@ -353,6 +384,7 @@ impl GpuShared {
         let (q_dim, kv_dim, o_dim, ff) = (cfg.q_dim(), cfg.kv_dim(), cfg.o_dim(), cfg.n_ff);
         // Its index and the one of its pipeline.
         let weight = |name: &str| {
+            let layer = self.first_layer + layer;
             let index = self.weight_index[&format!("blk.{layer}.{name}.weight")];
             (index, self.kinds.of_matrix(index))
         };
@@ -561,17 +593,21 @@ impl Plan {
 }
 
 impl LongPrompt {
-    /// Run `tokens` from position `start` on through all layers. `finish` adds what
-    /// follows the last layer.
+    /// Run up to [`Self::tokens`] tokens of `input` from position `start` on through all
+    /// layers and return how many. `finish` adds what follows the last layer, if
+    /// `need_last_logits` is set and there are no further tokens.
     pub(super) fn run(
         &mut self,
         shared: &GpuShared,
-        tokens: &[u32],
+        input: Input,
         start: usize,
         kv_off: u32,
         finish: impl FnOnce(&mut wgpu::CommandEncoder),
-        need_logits: bool,
-    ) {
+        need_last_logits: bool,
+    ) -> usize {
+        let n_embd = shared.cfg.n_embd;
+        let all = input.tokens(n_embd);
+        let tokens = all.min(self.tokens);
         if let Some(previous) = self.submitted.take() {
             let _ = shared
                 .device
@@ -579,13 +615,20 @@ impl LongPrompt {
         }
         let state = BatchState {
             start_pos: start as u32,
-            tokens: tokens.len() as u32,
+            tokens: tokens as u32,
             kv_off,
             _p1: 0,
         };
         let queue = &shared.queue;
         queue.write_buffer(&self.state, 0, bytemuck::bytes_of(&state));
-        queue.write_buffer(&self.token_ids, 0, bytemuck::cast_slice(tokens));
+        match input.first(tokens, n_embd) {
+            Input::Tokens(ids) => {
+                queue.write_buffer(&self.token_ids, 0, bytemuck::cast_slice(ids));
+            }
+            Input::Hidden(states) => {
+                queue.write_buffer(&self.scratch, self.hidden, bytemuck::cast_slice(states));
+            }
+        }
         let new_encoder = || {
             let label = Some("loki-prompt");
             let descriptor = wgpu::CommandEncoderDescriptor { label };
@@ -595,20 +638,21 @@ impl LongPrompt {
         let mut products = 0;
         for ops in &self.layers {
             for op in ops {
-                self.encode(&mut encoder, shared, op, tokens.len());
+                self.encode(&mut encoder, shared, op, tokens);
             }
-            products += self.products * tokens.len() as u64;
+            products += self.products * tokens as u64;
             if products >= PRODUCTS_PER_SUBMIT {
                 products = 0;
                 let full = std::mem::replace(&mut encoder, new_encoder());
                 queue.submit(Some(full.finish()));
             }
         }
-        if need_logits {
-            self.encode(&mut encoder, shared, &self.copy_last, tokens.len());
+        if need_last_logits && tokens == all {
+            self.encode(&mut encoder, shared, &self.copy_last, tokens);
             finish(&mut encoder);
         }
         self.submitted = Some(queue.submit(Some(encoder.finish())));
+        tokens
     }
 
     fn encode(
@@ -716,6 +760,66 @@ pub(super) mod tests {
             add("ffn_down.weight", &[ff, embd], 0.0, 0.1);
         }
         Arc::new(GgufFile::from_bytes(b.build().unwrap()).unwrap())
+    }
+
+    /// The hidden states of the layers on the CPU take the same way.
+    #[test]
+    fn long_prompts_continue_from_hidden_states() {
+        if crate::gpu_headless::open().is_none() {
+            eprintln!("no GPU, skipped");
+            return;
+        }
+        let shape = Shape {
+            arch: "qwen3",
+            embd: 128,
+            heads: 4,
+            kv_heads: 2,
+            head: 64,
+            ff: 192,
+        };
+        let gguf = model(shape, [GgmlType::Q8_0; 4]);
+        let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+        let shared = GpuShared::new(
+            &gguf,
+            cfg,
+            1024,
+            GpuWeightFormat::Auto,
+            1,
+            KvCacheType::F16,
+            2,
+            None,
+            1,
+            0,
+            None,
+            MoeFastPath::Off,
+        );
+        let shared = Arc::new(shared.unwrap());
+        let mut single = shared.create_runner(0).unwrap();
+        let mut long = shared.create_runner(1).unwrap();
+        assert_eq!(single.first_layer(), 1);
+        let hidden: Vec<f32> = (0..620 * 128)
+            .map(|i| ((i * 7919) % 1009) as f32 / 504.5 - 1.0)
+            .collect();
+        for (from, to) in [(0, 600), (600, 603), (603, 620)] {
+            let part = &hidden[from * 128..to * 128];
+            let got = long.prefill_from_hidden(part, from, true).unwrap();
+            let mut wanted = Vec::new();
+            for (i, hidden) in part.chunks(128).enumerate() {
+                let logits = single.forward_from_hidden(hidden, from + i, true).unwrap();
+                wanted = logits.unwrap().to_vec();
+            }
+            let size = wanted.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            for (got, wanted) in got.unwrap().iter().zip(&wanted) {
+                assert!((got - wanted).abs() <= 2e-3 * size, "{got} {wanted}");
+            }
+            assert_eq!(long.position(), to);
+        }
+        assert!(long
+            .prefill_from_hidden(&hidden[..128], 619, false)
+            .is_err());
+        assert!(long
+            .prefill_from_hidden(&hidden[..100], 620, false)
+            .is_err());
     }
 
     /// Prompts of several chunks, a second one after them and further tokens give the
