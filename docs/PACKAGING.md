@@ -13,12 +13,11 @@ release workflow provide the **scaffolding** for native installers on Windows, L
 | `packaging/linux/deb-control` | Debian control template rendered by `build-linux.sh` |
 | `packaging/linux/loki.spec` | RPM spec file used by `rpmbuild -bb` |
 | `packaging/macos/build-macos.sh` | Builds a component `.pkg` (`pkgbuild`) and a `.dmg` (`hdiutil`); signing/notarization hooks via env vars |
-| `.github/workflows/release.yml` | CI matrix (Windows, Linux, macOS arm64 + x86_64) that builds the release binary and runs the packaging scripts, uploading artifacts |
+| `.github/workflows/release.yml` | Builds, tests and publishes the files of a release |
 
-> **Verification status is deliberately separated from intent below.** Only the Windows portable
-> ZIP and local syntax/static checks have actually been executed here; MSI, NSIS, `.deb`, `.rpm`,
-> `.pkg`, `.dmg` and the CI workflow have **not** been built or run yet. See
-> [Honest verification status](#honest-verification-status).
+The files of a release come from the workflow described in [Releases](#releases), which tests each of
+them. The installers for Windows, macOS and RPM below are **not** part of a release: only their
+scripts exist, see [Honest verification status](#honest-verification-status).
 
 ## Artifact matrix
 
@@ -242,40 +241,21 @@ Behavior:
   identity).
 - `shasum -a 256` output is written to `<artifact>.sha256`.
 
-## CI workflow (`.github/workflows/release.yml`)
+## Releases
 
-- **Triggers:** `push` of tags matching `v*`, and `workflow_dispatch` with an optional `version`
-  input (defaults to the tag name without `v`, then to `[workspace.package] version` in
-  `Cargo.toml`).
-- **Permissions:** `permissions: contents: read` only. No secrets are referenced or hardcoded.
-  The workflow uploads build artifacts; it does **not** create a GitHub Release, publish to a
-  package registry, or push images.
-- **Concurrency:** one run per ref (`release-packaging-${{ github.ref }}`), not cancel-in-progress.
-- **Jobs:**
-  - `windows` (`windows-latest`, x64): `actions/checkout@v4` → resolve version →
-    `dtolnay/rust-toolchain@stable` → `cargo build --release --locked -p loki-cli` → best-effort
-    (`continue-on-error: true`) `dotnet tool install --global wix` + `choco install nsis -y` →
-    `packaging/windows/build-windows.ps1 -Version <v> -Msi -Nsis` (with `.dotnet\tools` and NSIS
-    directories prepended to `PATH` for that step) → `actions/upload-artifact@v4`
-    (`loki-windows-<v>`, `dist/*`, `if-no-files-found: error`). If WiX or NSIS could not be
-    installed, the script prints a clear skip line and the ZIP is still uploaded. For a
-    non-numeric version label (for example `0.2.0-rc1`), the workflow passes only `-Version` and
-    builds the portable ZIP, because MSI/NSIS require numeric dotted versions.
-  - `linux` (`ubuntu-latest`, x86_64): checkout → resolve version → rust-toolchain →
-    best-effort `sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm`
-    (`dpkg-deb` is preinstalled) → `cargo build --release --locked -p loki-cli` →
-    `bash packaging/linux/build-linux.sh --version <v> --binary target/release/loki --out-dir dist`
-    → upload artifact `loki-linux-x86_64-<v>`.
-  - `macos` (`fail-fast: false`; matrix `macos-14` = arm64, `macos-15-intel` = x86_64; `macos-13`
-    is the legacy Intel label if needed): checkout → resolve version → rust-toolchain →
-    `cargo build --release --locked -p loki-cli` → `bash packaging/macos/build-macos.sh --version <v> --binary target/release/loki --out-dir dist`
-    → upload artifact `loki-macos-<arch>-<v>`. The step passes repository **variables**
-    `MACOS_APP_SIGN_IDENTITY`, `MACOS_SIGN_IDENTITY` and `MACOS_NOTARY_PROFILE` through as env
-    vars; when unset (the default) the artifacts are unsigned and the script prints a warning.
-    Importing certificates/notarization credentials into the runner keychain is not scaffolded.
+A tag `vX.Y.Z` that equals the version in `Cargo.toml` starts `.github/workflows/release.yml`. It
+builds these files, installs or unpacks each, lets it answer a question with SmolLM2-135M, and
+publishes them with the matching part of `CHANGELOG.md` and a file of checksums:
 
-Manual run example: `gh workflow run release.yml -f version=0.1.0` (or Actions → "Release
-packaging" → Run workflow). Download artifacts from the run summary.
+| File | Built on |
+|---|---|
+| `loki-windows-x64.zip` | Windows Server, with the C runtime inside the program |
+| `loki-linux-x64.tar.gz`, `loki-linux-x64.deb` | Ubuntu 22.04, needs glibc 2.35 or newer |
+| `loki-linux-arm64.tar.gz`, `loki-linux-arm64.deb` | Ubuntu 22.04 |
+| `loki-macos-arm64.tar.gz`, `loki-macos-x64.tar.gz` | macOS on Apple silicon and Intel |
+
+`gh workflow run release.yml --ref BRANCH` does the same without publishing. Nothing is signed yet:
+Windows and macOS warn about a program from the internet that they do not know.
 
 ## Install locations, PATH behavior and uninstall
 
@@ -510,12 +490,10 @@ Last updated: 2026-12-20, Windows 11 x86_64, Rust 1.100.1 `x86_64-pc-windows-gnu
 |---|---|
 | Windows MSI (`loki.wxs`) | Not compiled, not installed/tested (no WiX) |
 | Windows NSIS installer (`loki.nsi`) | Not compiled, not installed/tested (no `makensis`) |
-| Linux `.deb` | Not built, not installed/tested (no `dpkg-deb`, no Linux host) |
+| Linux `.deb` | Built, installed and run by the release workflow |
 | Linux `.rpm` | Not built, not installed/tested (no `rpmbuild`, no Linux host) |
-| Linux `.tar.gz` on a real Linux host | Not produced/run on Linux (Git Bash mechanics dry-run only) |
 | macOS `.pkg` / `.dmg` | Not built, not installed/tested (no macOS host) |
 | Code signing / notarization (all OSes) | Hooks/docs only; never executed |
-| GitHub Actions workflow | Syntax-checked only; never run |
 | winget, Homebrew, AppImage, Inno Setup | Not implemented |
 
 ## Limitations and follow-ups
@@ -532,8 +510,7 @@ Last updated: 2026-12-20, Windows 11 x86_64, Rust 1.100.1 `x86_64-pc-windows-gnu
 - Deferred optional formats: winget manifest, Homebrew formula, AppImage (an AppDir with
   `AppRun`/`loki.desktop` built via `appimagetool` could reuse the staged binary), Inno Setup
   (`loki.iss`), universal macOS binaries, MSI UI.
-- Pin GitHub Actions to commit SHAs and add release publishing (`gh release create` with
-  `contents: write`, or a separate release job) once signing is in place.
+- Pin GitHub Actions to commit SHAs.
 - `Maintainer:` in `deb-control` and the RPM changelog use the placeholder
   `Loki Contributors <loki-infer@users.noreply.github.com>`; replace with real maintainer contact
   details before public distribution.
