@@ -1,0 +1,91 @@
+# Agents, tools and skills
+
+A model alone answers from memory. The agent of Loki gives it tools, instructions for the
+kind of work, and checks, and lets it work in steps until the task is done. The chat page uses
+it for every message, `loki agent` brings it to the terminal, and `POST /v1/agent` to your
+programs. It works with every model that Loki runs, also with those that were never trained to
+use tools.
+
+## What it does
+
+| Part | What happens |
+|---|---|
+| Calculate | Sums, dates, counts and tables are computed by a JavaScript program in a sandbox of its own process, without network and without access to the computer. |
+| Read | Long files are searched for the passages that matter. Of a table the model first sees the columns and their ranges. |
+| Look up | Web search (Wikipedia, or your own SearXNG or Brave Search) and reading pages. Off until you switch it on. Addresses inside your own network are refused. |
+| Make | Files, web pages that your browser tests and shows, pictures and short videos. |
+| Work in a folder | With `loki serve --workspace DIR` or `loki agent --folder DIR` it reads, changes and runs things there. Every change and every command waits for your yes. |
+| Share work | A model can give parts of a large task to helpers that work at the same time. |
+
+Pictures and videos are drawn by programs that the model writes. There is no image model
+inside, so this is good for diagrams, posters and simple scenes, and does not give photographs.
+
+Twelve skills hold instructions for kinds of work: coding, web pages, web apps, data analysis,
+documents, letters, writing, research, mathematics, reading images, editing photos and video.
+The fitting one is chosen by what you ask for, or by you. A skill is a folder with a
+`SKILL.md`; put your own into `skills` of the data folder, or write them in the settings.
+
+## Checks against made-up answers
+
+After an answer Loki compares it with what the conversation supports, and lists what it cannot
+confirm:
+
+- links and files that were never seen
+- quotations that are not in what was read
+- numbers that come from neither the question nor a file, a page or a program
+- code with syntax errors, or examples that do not give what the text says
+- tests that are said to have passed and never ran
+
+Questions with one right result are solved a second time in another way. If both agree, the
+answer says so.
+
+This finds many mistakes, not all of them. **Names, dates and facts that the model knows by
+heart cannot be checked this way.** The page marks answers for which nothing was looked up or
+computed. Let the model search the web when facts matter.
+
+## How much it helps
+
+`loki quality MODEL` gives the same model the same tasks twice, alone and with the agent. The
+tasks are made anew from a seed, and a program knows the right answers. Without thinking:
+
+| Model | Tasks | Alone | With the agent | Time per task |
+|---|---|---:|---:|---|
+| Qwen3-0.6B Q4_K_M | 50, kinds known while building | 26 % | 60 % | |
+| Qwen3-8B Q4_K_M | 40, kinds known while building | 68 % | 95 % | 3.8 to 8.3 s |
+| Qwen3-8B Q4_K_M | 40, other kinds | 62 % | 82 % | 2.8 to 8.6 s |
+
+The last line is the honest one. The agent was improved while looking at the kinds of the
+first two, and for some frequent questions Loki prepares the program itself. The other kinds
+were written afterwards, and nothing was changed because of them (`--unseen`). Of those 40
+tasks the model solved two alone that it got wrong with the agent.
+
+These are tasks with a right answer: calculating, counting, dates, tables, code. How good a text
+or a design is cannot be measured this way, and a larger model remains the best way to more
+knowledge.
+
+## Many agents at once
+
+On the page, *Agents* turns every line of a list into an agent of its own. Standard models on a
+GPU (Llama, Mistral, Qwen2 and Qwen3 without experts) share every step, so twenty agents
+together get several times the speed of one. Other models answer in turn.
+
+```sh
+loki serve Qwen/Qwen3-8B-GGUF:Q4_K_M --slots 20 --open
+```
+
+The same is under *Settings, Model, Made for: 20 agents at once*. The memory for the
+conversations is divided among the slots so that the model stays on the GPU; 20 slots leave each
+agent 3,072 tokens with this model on a 16 GB card. With fewer slots than agents the others take
+turns, and conversations that have to leave their slot wait in the main memory instead of being
+read again. Agents that begin with the same instructions read them once.
+
+## In the terminal
+
+```sh
+loki agent MODEL "Find out why the test fails and fix it" --folder .
+```
+
+## From your programs
+
+`POST /v1/agent` takes the messages of a conversation and answers with server-sent events. The
+events and options are in [`REFERENCE.md`](REFERENCE.md).

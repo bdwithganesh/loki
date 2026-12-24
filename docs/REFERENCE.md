@@ -378,7 +378,12 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
     `loki:draft_tokens_accepted_total`), `/v1/load` counters, and `/props`
     (`speculative`, `speculative_mode`, `draft_model`, `draft_max`).
 - **Concurrency & prompt caching:** the engine owns a pool of sequence slots (`--max-concurrency`,
-  default **6** for `loki serve`; `--slots` alias). GPU slots share one uploaded copy of the model
+  `--slots` alias). Without a number `loki serve` takes as many as leave every layer on the GPU, up
+  to 6, and 2 for models with experts. If you name the slots and not the context, the context is as
+  long as the memory allows, and at least 2048. Standard models without experts compute up to 32
+  answers in one step on the GPU; other models take turns. A conversation that has to leave its slot
+  is kept in the main memory (`--parking-mib`), and prompts that begin alike are read once.
+  GPU slots share one uploaded copy of the model
   weights; each slot has its own KV cache and scratch buffers. CPU slots share one mmap of the GGUF
   file. GPU KV caches store packed f16 pairs (2 bytes/value) or symmetric int8 (`--kv-type int8`),
   matching the CPU KV format. Each slot
@@ -1364,6 +1369,46 @@ takes `logprobs: true` with `top_logprobs: 0..=20`, while `/v1/completions` take
 `top_logprobs`/`logprobs`, and `top_logprobs` without `logprobs: true` return
 `400 invalid_request_error`. `--speculative prompt|auto|draft` has no effect on requests with logprobs or non-empty
 `logit_bias`.
+
+### Agent interface
+
+`POST /v1/agent` lets the model work with tools until the task is done, see [`AGENT.md`](AGENT.md).
+The server keeps nothing: send all `messages` of the conversation (as for
+`/v1/chat/completions`) each time, and add the ones that come back.
+
+| Field | Meaning |
+|---|---|
+| `chat` | Name of the folder with the files of this conversation. |
+| `web`, `page` | Allow the web; the client can show pages and draw. |
+| `skills`, `check`, `opinions`, `helpers` | Switch these parts on or off. |
+| `plain` | The model alone. |
+| `without` | Names of tools and skills that must not be used. |
+| `trust_changes`, `trust_commands` | Do not ask before changes of files, before commands. |
+| `approved`, `denied` | Ids of calls that the user has agreed to, or not. |
+| `steps`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `reasoning_effort` | Limits and sampling. |
+| `listener`, `run` | Send the events to a listener instead, see below. |
+
+The answer is a stream of `data: {"type": ...}`: `thought`, `text`, `skill`, `call`, `result`,
+`message` (add it to the conversation), `usage`, `checking`, `helper`, and at the end one of
+`done` (`text`, `doubts`, `confirmed`), `ask` (the client has to do a call or the user has to
+agree), `stopped` and `error`.
+
+Browsers allow few connections, so many agents can share one: `GET /v1/agent/events` begins with
+`{"type":"hello","listener":...}`. Requests with that `listener` and a `run` of your choice are
+answered with 202, and their events arrive there. `POST /v1/agent/stop` with both ends a run, and
+closing the connection ends all of them.
+
+### Settings while the server runs
+
+`GET /v1/server` tells the models on this computer, the one in use and how it is loaded.
+`POST /v1/server` with `model` and `choices` (`context`, `slots`, `device`, `gpu_layers`,
+`vram_mib`, `kv_type`, `parking_mib`, `vision`) loads another one; if that fails, the one from
+before comes back and `problem` says why. `POST` and `DELETE /v1/server/download` get a model from
+Hugging Face. `GET /v1/skills`, `PUT` and `DELETE /v1/skills/{name}` are for your own skills.
+
+Changes need a server that only this computer can reach, or an `--api-key`. They are kept in
+`server.json` of the data folder. What the command line says for itself comes first at the next
+start. `loki serve` without a model starts the last one, or waits until one is chosen.
 
 ## Workspace
 
