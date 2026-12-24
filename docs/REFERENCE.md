@@ -617,7 +617,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   and chat-gated initial reasoning (DeepSeek-V4.1 ` thinking`, GLM open thinking token), MiniMax
   XML tool-call parsing, and tool definitions passed to templates. `loki serve` adds native
   Muse-Glimmer ATEM output parsing (reasoning/content/end-turn/tool-call framing) and
-  DeepSeek-V4.1 DSML tool-call parsing; raw engine/CLI output remains markup.
+  DeepSeek-V4.1 DSML tool-call parsing; the output of the engine itself remains markup.
 - **Tool calling (Qwen/Hermes JSON, Qwen4/MiMo/GLM tagged arguments, MiniMax XML, Muse ATEM, DeepSeek DSML):**
   parses generated `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks (one or
   more calls, pretty or compact JSON, nested braces, escaped quotes; malformed blocks stay literal
@@ -848,10 +848,11 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   200001 + EOT 200008 stops (EOM 200007 is not a stop), and a native renderer for the embedded
   Muse-Glimmer chat template (reasoning strength 8/32/256/512 with `minimal`/`max` aliases,
   no-thinking level 8 with closed empty `to=self` message, system rewrite, tools/ATEM/namespaces,
-  `response_format`, escaping, tool results) are implemented. Batched prompt prefill/GEMM,
-  DFlash2 drafting, speculation on the GPU, paged KV, snapshots/persistent caches,
-  int8/F16 KV, HF SafeTensors/PyTorch mapping and raw CLI/engine ATEM output parsing are
-  deferred (`loki serve` parses ATEM output into reasoning/content/tool calls).
+  `response_format`, escaping, tool results) are implemented. Prompts go through the layers in
+  passes of up to 256 tokens on the GPU and 128 on the processor. `loki serve` parses ATEM
+  output into reasoning/content/tool calls, and `loki run` and `loki chat` into thoughts (stderr)
+  and answer (stdout) unless `--raw` is given. DFlash2 drafting, speculation on the GPU,
+  int8 KV and HF SafeTensors/PyTorch mapping are deferred.
   Verification details, tiny-model HF parity, measured real-artifact timings and gated tests are
   in [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md) and
   [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md).
@@ -2104,7 +2105,7 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   wgpu hybrid GPU/prefix-hybrid backends). `minimaxm31_sakura` runs on the CPU or as a wgpu hybrid
   (image input through an `mmproj` works with every dedicated backend, and DeepSeek-V4.1 needs none; DSpark/MTP/NextN drafting,
   paged/int8 KV, snapshots and speculation on the GPU (except Qwen4) are deferred; GLM-5.3-Flash block 45 is skipped; MiniMax rejects contexts above
-  raw CLI/engine markup remains). `muse-glimmer` has a
+  32768 tokens). `muse-glimmer` has a
   CPU backend and a wgpu GPU/hybrid prefix runner (see [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). Dense weights are re-encoded at load time to
   packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale, 9 bits/value)
   with dedicated WGSL kernels. MoE experts default (`--moe-expert-format auto`) to raw GGML block
@@ -2140,10 +2141,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   [docs/MIMO2_GPU.md](MIMO2_GPU.md), [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md) and
   [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)); GPU/hybrid execution for the other
   dedicated backends, MTP/NextN/DSpark drafting (including the validated GLM-5.3-Flash block
-  45), batched Muse-Glimmer prompt prefill, paged KV, snapshots, int8 KV, partial per-layer
+  45), paged KV, snapshots, int8 KV, partial per-layer
   offload for the non-prefix backends and video are deferred and rejected at load
-  (`mimo2` and `muse-glimmer` are GGUF-only; `muse-glimmer` serve-side ATEM output parsing is
-  implemented while raw CLI/engine markup remains; MiniMax-M3 rejects contexts above 32768 tokens
+  (`mimo2` and `muse-glimmer` are GGUF-only; MiniMax-M3 rejects contexts above 32768 tokens
   per slot).
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits

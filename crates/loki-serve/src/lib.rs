@@ -24,6 +24,7 @@ use axum::routing::{get, post};
 use axum::{middleware, Router};
 use loki_engine::{GpuLayers, KvCacheType, DEFAULT_VRAM_BUDGET_MIB};
 
+pub use output::AnswerSplitter;
 pub use state::{
     spawn_model_load, wait_ready, AppState, ServerConfig, DEFAULT_MAX_BODY_MIB, DEFAULT_MAX_QUEUE,
     SERVER_VERSION,

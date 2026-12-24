@@ -1284,39 +1284,67 @@ fn print_stats(stats: &GenerationStats) {
     eprintln!("{line}");
 }
 
+/// Print the thoughts to stderr and the answer to stdout. `chat` if the prompt ends with
+/// the head of an answer.
 fn generate_streaming(
     engine: &Engine,
     req: &GenerateRequest,
     images: &[Vec<u8>],
+    chat: bool,
 ) -> Result<GenerationOutput> {
-    let mut wrote_content = false;
-    let mut wrote_reasoning = false;
-    let mut on_event = |ev: StreamEvent| match ev {
-        StreamEvent::Delta { text, reasoning } => {
-            if reasoning {
-                eprint!("{text}");
-                let _ = io::stderr().flush();
-                wrote_reasoning = true;
-            } else {
-                print!("{text}");
-                let _ = io::stdout().flush();
-                wrote_content = true;
+    let architecture = &engine.info().architecture;
+    let mut splitter = (chat && req.parse_reasoning)
+        .then(|| serve::AnswerSplitter::new(architecture))
+        .flatten();
+    let split = splitter.is_some();
+    let (mut thoughts, mut answer) = (String::new(), String::new());
+    let mut show = |text: &str, reasoning: bool| {
+        if text.is_empty() {
+            return;
+        }
+        if reasoning {
+            eprint!("{text}");
+            let _ = io::stderr().flush();
+            thoughts.push_str(text);
+        } else {
+            if answer.is_empty() && !thoughts.is_empty() && !thoughts.ends_with('\n') {
+                eprintln!();
+            }
+            print!("{text}");
+            let _ = io::stdout().flush();
+            answer.push_str(text);
+        }
+    };
+    let mut on_event = |ev: StreamEvent| match (ev, &mut splitter) {
+        (StreamEvent::Delta { text, .. }, Some(splitter)) => {
+            for (text, reasoning) in splitter.feed(&text) {
+                show(&text, reasoning);
             }
         }
-        StreamEvent::TokenLogprob(_) => {}
-        StreamEvent::Done(_) => {}
+        (StreamEvent::Delta { text, reasoning }, None) => show(&text, reasoning),
+        (StreamEvent::TokenLogprob(_) | StreamEvent::Done(_), _) => {}
     };
-    let output = if images.is_empty() {
+    let mut output = if images.is_empty() {
         engine.generate(req, None, &mut on_event)
     } else {
         engine.generate_with_images(req, images, None, &mut on_event)
     }
     .context("generation failed")?;
-    if wrote_content && !output.content.ends_with('\n') {
+    for (text, reasoning) in splitter
+        .map(serve::AnswerSplitter::finish)
+        .into_iter()
+        .flatten()
+    {
+        show(&text, reasoning);
+    }
+    if !answer.is_empty() && !answer.ends_with('\n') {
         println!();
     }
-    if wrote_reasoning && !output.reasoning.ends_with('\n') {
+    if answer.is_empty() && !thoughts.is_empty() && !thoughts.ends_with('\n') {
         eprintln!();
+    }
+    if split {
+        (output.reasoning, output.content) = (thoughts, answer);
     }
     Ok(output)
 }
@@ -1359,6 +1387,10 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         extra: None,
     };
 
+    let chat = args.messages.is_some()
+        || args.question.is_some()
+        || args.system.is_some()
+        || args.chat_template.is_some();
     let (prompt, starts_in_reasoning) = if let Some(messages_json) = &args.messages {
         let mut msgs: Vec<ChatMessage> = serde_json::from_str(messages_json)
             .context("--messages must be a JSON array of {role, content} objects")?;
@@ -1377,8 +1409,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         let rendered = engine.render_chat_for_generation(&msgs, &chat_opts)?;
         (rendered.prompt, rendered.starts_in_reasoning)
     } else if let Some(prompt) = args.question.as_ref().or(args.prompt.as_ref()) {
-        let chat = args.question.is_some() || args.system.is_some();
-        if chat || args.chat_template.is_some() {
+        if chat {
             let mut msgs = Vec::new();
             if let Some(system) = &args.system {
                 if !system.is_empty() {
@@ -1421,7 +1452,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         logit_bias: Vec::new(),
         logprobs: None,
     };
-    let output = generate_streaming(&engine, &req, &images)?;
+    let output = generate_streaming(&engine, &req, &images, chat)?;
     print_stats(&output.stats);
     Ok(())
 }
@@ -1800,7 +1831,7 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         };
         eprint!("Assistant> ");
         let _ = io::stderr().flush();
-        match generate_streaming(&engine, &req, &[]) {
+        match generate_streaming(&engine, &req, &[], true) {
             Ok(output) => {
                 print_stats(&output.stats);
                 messages.push(ChatMessage::new("assistant", output.content));

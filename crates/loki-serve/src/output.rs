@@ -37,6 +37,34 @@ pub fn is_deepseek_v41_architecture(arch: Option<&str>) -> bool {
     arch == Some(DEEPSEEK_V41_ARCH)
 }
 
+/// Tells the thoughts from the answer in the text of a model that writes both as
+/// messages of their own, for programs that show the text of the engine themselves.
+pub struct AnswerSplitter(MuseStreamParser);
+
+impl AnswerSplitter {
+    /// `None` if the engine tells them apart for models of `architecture`.
+    pub fn new(architecture: &str) -> Option<Self> {
+        is_muse_architecture(Some(architecture)).then(|| Self(MuseStreamParser::new("", false)))
+    }
+
+    /// The next pieces of text. `true` marks thoughts.
+    pub fn feed(&mut self, delta: &str) -> Vec<(String, bool)> {
+        let actions = self.0.feed(delta).into_iter();
+        actions
+            .map(|action| match action {
+                StreamAction::Text(text) => (text, false),
+                StreamAction::Reasoning(text) => (text, true),
+            })
+            .collect()
+    }
+
+    /// What was held back because it could have become the head of a message.
+    pub fn finish(self) -> [(String, bool); 2] {
+        let rest = self.0.finish();
+        [(rest.reasoning, true), (rest.text, false)]
+    }
+}
+
 /// Longest suffix of `text` that is a proper prefix of `tag`, respecting UTF-8
 /// character boundaries (safe for multi-byte markers such as DSML's `｜`).
 fn suffix_prefix_len(text: &str, tag: &str) -> usize {
@@ -1304,6 +1332,27 @@ pub fn parse_deepseek_dsml(text: &str, id_prefix: &str) -> ParsedToolCalls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thoughts_and_answer_are_split_for_other_programs() {
+        assert!(AnswerSplitter::new("qwen3").is_none());
+        let text =
+            " to=self<|message|>Easy.<|eom|><|start|>assistant to=user<|message|>42 <|x<|eot|>";
+        for size in [1, 5, text.len()] {
+            let mut splitter = AnswerSplitter::new(MUSE_ARCH).unwrap();
+            let mut pieces = Vec::new();
+            for chunk in text.as_bytes().chunks(size) {
+                pieces.extend(splitter.feed(std::str::from_utf8(chunk).unwrap()));
+            }
+            pieces.extend(splitter.finish());
+            let all = |thoughts: bool| -> String {
+                let pieces = pieces.iter().filter(|(_, own)| *own == thoughts);
+                pieces.map(|(text, _)| text.as_str()).collect()
+            };
+            assert_eq!(all(true), "Easy.");
+            assert_eq!(all(false), "42 <|x");
+        }
+    }
     use serde_json::json;
 
     fn stream_actions(actions: &[StreamAction]) -> (String, String) {
