@@ -52,6 +52,7 @@ use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertView, HostExperts, RoutedExpert, VramExperts,
 };
+use crate::keeps::{Both, InVram, Keeps, Marks, Memory, Rows, Vram};
 use crate::mimo2::MAX_HOST_EXPERT_CACHE_MIB;
 use crate::prompt_images::PromptImages;
 use crate::EngineError;
@@ -4499,6 +4500,47 @@ impl VramExperts for CachedExperts<'_> {
     }
 }
 
+impl InVram for Glm5NextGpuRunner {
+    fn gpu(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.shared.device, &self.shared.queue)
+    }
+
+    fn rows(&self) -> Vec<Rows<'_>> {
+        let cfg = &self.shared.cfg;
+        let latent = cfg.mla.kv_lora as u64 * 2;
+        let keys = cfg.indexer.dim as u64 * 2;
+        self.positions
+            .layers
+            .iter()
+            .flat_map(|cache| {
+                [
+                    Rows::new(&cache.latent, latent),
+                    Rows::of_groups(&cache.idx_keys, keys, cfg.indexer.kpool),
+                ]
+            })
+            .collect()
+    }
+
+    fn state(&self, _pos: usize, _marks: Marks) -> Vec<(&wgpu::Buffer, u64)> {
+        vec![(&self.state, self.state.size())]
+    }
+
+    fn checkpoints(&self) -> Option<&Checkpoints> {
+        Some(&self.checkpoints)
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], known: usize, _marks: Marks) {
+        self.checkpoints.forget_after(known);
+        self.images = PromptImages::default();
+        self.pos = tokens.len();
+        self.tokens = tokens.to_vec();
+    }
+}
+
 /// GPU/hybrid runner for one sequence slot of GLM-5.3-Flash.
 pub struct Glm5NextGpuRunner {
     shared: Arc<Glm5NextGpuShared>,
@@ -4509,7 +4551,7 @@ pub struct Glm5NextGpuRunner {
     logits: Vec<f32>,
     scratch: wgpu::Buffer,
     state: wgpu::Buffer,
-    checkpoints: Checkpoints<()>,
+    checkpoints: Checkpoints,
     /// Position at which the next long prompt leaves a checkpoint.
     mark: Option<usize>,
     positions: PositionBuffers,
@@ -4959,8 +5001,13 @@ impl Glm5NextGpuRunner {
             .device_op_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.checkpoints
-            .save(&shared.device, &shared.queue, self.pos, &[&self.state], ());
+        self.checkpoints.save(
+            &shared.device,
+            &shared.queue,
+            self.pos,
+            &[&self.state],
+            Marks::default(),
+        );
     }
 
     /// Go back to `pos` or, if its state is gone, to the last checkpoint before
@@ -4973,7 +5020,7 @@ impl Glm5NextGpuRunner {
         let restored = self
             .checkpoints
             .restore(&shared.device, &shared.queue, pos, &[&self.state]);
-        let Some((reached, ())) = restored else {
+        let Some((reached, _)) = restored else {
             self.reset_state_gpu()?;
             self.images = PromptImages::default();
             return Ok(0);
@@ -5195,6 +5242,17 @@ pub struct Glm5NextHybridRunner {
 }
 
 impl Glm5NextHybridRunner {
+    /// Copies of the conversation.
+    pub(crate) fn keeps<R>(&mut self, then: impl FnOnce(&mut dyn Keeps) -> R) -> R {
+        let result = then(&mut Both(
+            &mut Vram(&mut self.gpu),
+            &mut Memory(&mut self.cpu),
+        ));
+        self.pos = self.gpu.pos;
+        self.tokens.clone_from(&self.gpu.tokens);
+        result
+    }
+
     pub fn new(shared: Arc<Glm5NextGpuShared>, capacity: usize) -> Result<Self, EngineError> {
         let cfg = shared.cfg.clone();
         let gpu = Glm5NextGpuRunner::from_shared(Arc::clone(&shared), capacity)?;

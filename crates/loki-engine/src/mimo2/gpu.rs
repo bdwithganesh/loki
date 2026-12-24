@@ -34,6 +34,7 @@ use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertView, HostExperts, RoutedExpert, VramExperts,
 };
+use crate::keeps::{Both, InVram, Keeps, Marks, Memory, Rows, Vram};
 use crate::mimo2::config::Mimo2Config;
 use crate::mimo2::ops::{moe_route, rope_inv_freq};
 use crate::mimo2::runner::{validate_runner_config, Mimo2Runner};
@@ -4200,7 +4201,7 @@ pub struct Mimo2GpuRunner {
     /// Rows of a key and a value of each GPU layer.
     kv: Vec<wgpu::Buffer>,
     /// Of the sliding layers.
-    checkpoints: Checkpoints<()>,
+    checkpoints: Checkpoints,
     /// Where the next prompt leaves a checkpoint.
     mark: Option<usize>,
     scores: Option<ScoreBuffers>,
@@ -4212,6 +4213,49 @@ pub struct Mimo2GpuRunner {
     logits: Vec<f32>,
     /// Image rows of the current prompt.
     images: PromptImages,
+}
+
+impl InVram for Mimo2GpuRunner {
+    fn gpu(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.shared.device, &self.shared.queue)
+    }
+
+    fn rows(&self) -> Vec<Rows<'_>> {
+        let cfg = &self.shared.cfg;
+        let layers = self.kv.iter().enumerate();
+        layers
+            .filter(|(layer, _)| !cfg.is_swa(*layer))
+            .map(|(layer, kv)| Rows::new(kv, mimo2_kv_row_bytes(cfg, layer)))
+            .collect()
+    }
+
+    /// Before a window has wrapped around, only its first rows count.
+    fn state(&self, pos: usize, _marks: Marks) -> Vec<(&wgpu::Buffer, u64)> {
+        let cfg = &self.shared.cfg;
+        let layers = self.kv.iter().enumerate();
+        layers
+            .filter(|(layer, _)| cfg.is_swa(*layer))
+            .map(|(layer, kv)| {
+                let rows = mimo2_kv_rows(cfg, layer, self.capacity).min(pos);
+                (kv, rows as u64 * mimo2_kv_row_bytes(cfg, layer))
+            })
+            .collect()
+    }
+
+    fn checkpoints(&self) -> Option<&Checkpoints> {
+        Some(&self.checkpoints)
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], known: usize, _marks: Marks) {
+        self.checkpoints.forget_after(known);
+        self.images = PromptImages::default();
+        self.pos = tokens.len();
+        self.tokens = tokens.to_vec();
+    }
 }
 
 impl Mimo2GpuRunner {
@@ -4337,7 +4381,13 @@ impl Mimo2GpuRunner {
         let _exec = shared.exec.lock().unwrap_or_else(|p| p.into_inner());
         let mut checkpoints = std::mem::take(&mut self.checkpoints);
         let state = self.sliding_layers();
-        checkpoints.save(&shared.device, &shared.queue, self.pos, &state, ());
+        checkpoints.save(
+            &shared.device,
+            &shared.queue,
+            self.pos,
+            &state,
+            Marks::default(),
+        );
         self.checkpoints = checkpoints;
     }
 
@@ -4352,7 +4402,7 @@ impl Mimo2GpuRunner {
         let state = self.sliding_layers();
         let restored = checkpoints.restore(&shared.device, &shared.queue, pos, &state);
         self.checkpoints = checkpoints;
-        let Some((reached, ())) = restored else {
+        let Some((reached, _)) = restored else {
             self.reset();
             return 0;
         };
@@ -5060,7 +5110,7 @@ impl Mimo2GpuRunner {
         checkpoints.forget_after(start_pos);
         let copies = mark.and_then(|mark| {
             let state = self.sliding_layers();
-            checkpoints.begin(device, queue, start_pos + mark, &state, ())
+            checkpoints.begin(device, queue, start_pos + mark, &state, Marks::default())
         });
         let mut copies = copies.unwrap_or_default().iter();
         let new_encoder = || {
@@ -6672,6 +6722,14 @@ pub struct Mimo2HybridRunner {
 }
 
 impl Mimo2HybridRunner {
+    /// Copies of the conversation.
+    pub(crate) fn keeps<R>(&mut self, then: impl FnOnce(&mut dyn Keeps) -> R) -> R {
+        then(&mut Both(
+            &mut Vram(&mut self.gpu),
+            &mut Memory(&mut self.cpu),
+        ))
+    }
+
     pub fn new(
         gguf: Arc<GgufFile>,
         cfg: Mimo2Config,

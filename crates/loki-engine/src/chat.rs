@@ -2217,6 +2217,54 @@ pub struct RenderedChat {
     /// the model inside an open `<think>` reasoning block (for example the
     /// DeepSeek-V4.1 and Qwen4exp thinking-mode assistant headers).
     pub starts_in_reasoning: bool,
+    /// Bytes at the beginning that other conversations have as well: up to the first message
+    /// of the user, and up to the first folder that the instructions name near their end.
+    pub beginnings: Vec<usize>,
+}
+
+/// See [`RenderedChat::beginnings`].
+pub(crate) fn beginnings_of(prompt: &str, messages: &[ChatMessage]) -> Vec<usize> {
+    let instructions = &prompt[..before_the_user(prompt, messages)];
+    let about = instructions.len() * 3 / 5;
+    // Programs mostly begin with what is the same everywhere, and say near the end in which
+    // folder they work.
+    let place = instructions.match_indices(['/', ':']).find_map(|(at, _)| {
+        let (before, after) = instructions.split_at(at);
+        let begin = if after.starts_with(":\\") {
+            let drive = before.ends_with(|last: char| last.is_ascii_alphabetic());
+            let begin = at - usize::from(drive);
+            let alone = !before[..begin].ends_with(char::is_alphanumeric);
+            (drive && alone).then_some(begin)
+        } else {
+            let home = after.starts_with("/home/") || after.starts_with("/Users/");
+            home.then_some(at)
+        };
+        begin.filter(|&begin| begin > about)
+    });
+    let ends = place.into_iter().chain([instructions.len()]);
+    ends.filter(|&end| end > 0).collect()
+}
+
+fn before_the_user(prompt: &str, messages: &[ChatMessage]) -> usize {
+    // Enough to recognize a text by.
+    const ENOUGH: usize = 80;
+    let first = messages.iter().position(|message| message.role == "user");
+    let Some(first) = first else {
+        return 0;
+    };
+    // The instructions may quote what the user says.
+    let mut after = 0;
+    for message in &messages[..first] {
+        let text = message.content.trim();
+        let from = text.char_indices().rev().take(ENOUGH).last();
+        let end = &text[from.map_or(0, |(at, _)| at)..];
+        after += prompt[after..].find(end).map_or(0, |at| at + end.len());
+    }
+    let text = messages[first].content.trim();
+    let to = text.char_indices().nth(ENOUGH);
+    let begin = &text[..to.map_or(text.len(), |(at, _)| at)];
+    let found = prompt[after..].find(begin).filter(|_| !begin.is_empty());
+    found.map_or(0, |at| after + at)
 }
 
 /// Compute the initial reasoning state for a chat-rendered prompt. Only
@@ -3366,6 +3414,53 @@ mod tests {
         let rendered = render_chat_template(None, &tok, &msgs, &ChatOptions::default()).unwrap();
         assert!(rendered.contains("write <think> literally"));
         assert!(!rendered_chat_starts_in_reasoning(&rendered, false));
+    }
+
+    #[test]
+    fn the_beginning_ends_before_the_first_message_of_the_user() {
+        let messages = [
+            ChatMessage::new("system", " Say hello.\nThen say more. "),
+            ChatMessage::new("user", "\nSay hello. "),
+            ChatMessage::new("assistant", "Hello."),
+        ];
+        let prompt = "<s>Say hello.\nThen say more.<u>Say hello.<a>Hello.";
+        let at = before_the_user(prompt, &messages);
+        assert_eq!(&prompt[at..], "Say hello.<a>Hello.");
+        assert_eq!(beginnings_of(prompt, &messages), [at]);
+        assert!(beginnings_of(prompt, &messages[..1]).is_empty());
+        for text in ["ä", " "] {
+            assert!(beginnings_of(prompt, &[ChatMessage::new("user", text)]).is_empty());
+        }
+    }
+
+    #[test]
+    fn what_the_instructions_say_about_the_computer_may_change() {
+        let general =
+            "Use paths like /home/me/file. See https://a.example/b, 12:\\ and 1-2-3. ".repeat(20);
+        for (about, begin) in [
+            (
+                "Working directory: C:\\Users\\me\\project, today: 2026-12-25",
+                "C:\\",
+            ),
+            ("cwd=/Users/me/project", "/Users"),
+            ("It is the 2026-12-25 in /home/me", "/home"),
+        ] {
+            let general = general.replace("/home/me/file", "a/b");
+            let system = format!("{general}{about}. Be brief.");
+            let messages = [
+                ChatMessage::new("system", system.clone()),
+                ChatMessage::new("user", "Hi"),
+            ];
+            let prompt = format!("{system}\nuser: Hi");
+            let ends = beginnings_of(&prompt, &messages);
+            assert_eq!(ends.len(), 2, "{about}");
+            assert!(
+                prompt[ends[0]..].starts_with(begin),
+                "{}",
+                &prompt[ends[0]..]
+            );
+            assert_eq!(&prompt[ends[1]..], "Hi");
+        }
     }
 
     fn tiny_tokenizer() -> Tokenizer {

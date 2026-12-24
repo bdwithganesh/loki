@@ -14,6 +14,7 @@ use super::{
     attend_params, gpu_err, Bindings, DenseGpu, Dispatch, Planner, Regions, PARAMS_STRIDE,
 };
 use crate::gpu_context::{Placement, Resize};
+use crate::keeps::Rows;
 use crate::minimaxm3::config::MinimaxM3Config;
 use crate::minimaxm3::ops::rope_inv_freq;
 use crate::EngineError;
@@ -390,6 +391,18 @@ impl GpuCache {
 
     pub(super) fn bindings(&self, layer: usize) -> &wgpu::BindGroup {
         &self.bindings[layer]
+    }
+
+    /// What belongs to positions, for copies of the conversation.
+    pub(crate) fn rows(&self, cfg: &MinimaxM3Config) -> Vec<Rows<'_>> {
+        self.layers
+            .iter()
+            .flat_map(|layer| {
+                let rows = layer.iter().zip(row_bytes(cfg));
+                rows.map(|(buffer, bytes)| Rows::new(buffer, bytes))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// Make room for `capacity` positions and keep the first `pos`.

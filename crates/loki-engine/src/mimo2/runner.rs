@@ -6,6 +6,7 @@ use loki_gguf::{quant::dequantize_row, GgufFile};
 
 use crate::config::KvCacheType;
 use crate::forward::{mat_view, matvec_view};
+use crate::keeps::{as_bytes, HostRows, InMemory, Marks};
 use crate::mimo2::config::Mimo2Config;
 use crate::mimo2::ops::{
     apply_rope_partial, attention_head, moe_route, rms_norm, rope_inv_freq, sliding_window_start,
@@ -236,6 +237,46 @@ pub struct Mimo2Runner {
     inv_freq_swa: Vec<f32>,
     /// Image rows of the current prompt.
     images: PromptImages,
+}
+
+impl InMemory for Mimo2Runner {
+    fn rows(&mut self) -> Vec<HostRows<'_>> {
+        let cfg = &self.cfg;
+        let layers = self.state.full.iter_mut().enumerate();
+        let rows = layers.filter_map(|(layer, rows)| {
+            let (rows, heads) = (rows.as_mut()?, cfg.kv_heads(layer));
+            Some([
+                HostRows::Growing(&mut rows.k, heads * cfg.head_dim, 1),
+                HostRows::Growing(&mut rows.v, heads * cfg.v_head_dim, 1),
+            ])
+        });
+        rows.flatten().collect()
+    }
+
+    /// Before a window has wrapped around, only its first rows count.
+    fn state(&mut self, pos: usize, _marks: Marks) -> Option<Vec<&mut [u8]>> {
+        let cfg = &self.cfg;
+        let rows = self.capacity.min(cfg.swa_span).min(pos);
+        let [k, v] = [cfg.head_dim, cfg.v_head_dim].map(|dim| rows * cfg.kv_swa * dim);
+        let layers = self.state.swa.iter_mut().flatten();
+        let parts =
+            layers.flat_map(|ring| [as_bytes(&mut ring.k[..k]), as_bytes(&mut ring.v[..v])]);
+        Some(parts.collect())
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], _marks: Marks) {
+        self.pos = tokens.len();
+        self.tokens = tokens.to_vec();
+        self.images = PromptImages::default();
+    }
+
+    fn winds_back(&self, _pos: usize) -> bool {
+        false
+    }
 }
 
 impl Mimo2Runner {

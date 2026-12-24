@@ -177,6 +177,7 @@ fn ascii_prompt(len: usize, salt: usize) -> String {
 
 fn synthetic_request(prompt_tokens: Vec<u32>, max_tokens: usize) -> GenerateRequest {
     GenerateRequest {
+        beginnings: Vec::new(),
         prompt: String::new(),
         prompt_tokens: Some(prompt_tokens),
         params: SamplingParams {
@@ -514,6 +515,7 @@ fn run() -> Result<(), String> {
                 draft_max: loki_engine::DEFAULT_DRAFT_MAX,
                 prompt_cache_dir: None,
                 parking_mib: None,
+                disk_cache: None,
                 kv_page_dir: None,
                 kv_pool_mib: None,
                 kv_page_kib: None,

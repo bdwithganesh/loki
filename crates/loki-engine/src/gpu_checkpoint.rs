@@ -7,34 +7,38 @@
 //! copies live in main memory; caches indexed by position need none.
 
 use crate::gpu_context::{Placement, Resize};
+use crate::keeps::Marks;
 
 /// Checkpoints per runner. They are spread over the conversation.
 const MAX_CHECKPOINTS: usize = 4;
 
-struct Checkpoint<T> {
+struct Checkpoint {
     pos: usize,
     state: Vec<wgpu::Buffer>,
-    info: T,
+    marks: Marks,
 }
 
-/// Checkpoints of one runner with what it wants to know about them, `T`.
-pub(crate) struct Checkpoints<T> {
+/// Checkpoints of one runner.
+#[derive(Default)]
+pub(crate) struct Checkpoints {
     /// By ascending position.
-    saved: Vec<Checkpoint<T>>,
+    saved: Vec<Checkpoint>,
     /// Buffers of forgotten checkpoints.
     spare: Vec<Vec<wgpu::Buffer>>,
 }
 
-impl<T> Default for Checkpoints<T> {
-    fn default() -> Self {
-        Self {
-            saved: Vec::new(),
-            spare: Vec::new(),
-        }
+impl Checkpoints {
+    /// Where they are, ascending.
+    pub(crate) fn positions(&self) -> Vec<usize> {
+        self.saved.iter().map(|saved| saved.pos).collect()
     }
-}
 
-impl<T: Clone> Checkpoints<T> {
+    /// The copy of the state at `pos`.
+    pub(crate) fn get(&self, pos: usize) -> Option<(&[wgpu::Buffer], Marks)> {
+        let saved = self.saved.iter().find(|saved| saved.pos == pos)?;
+        Some((&saved.state, saved.marks))
+    }
+
     /// Copy `state`, which belongs to position `pos`. Does nothing if the memory
     /// for it is missing.
     pub(crate) fn save(
@@ -43,9 +47,9 @@ impl<T: Clone> Checkpoints<T> {
         queue: &wgpu::Queue,
         pos: usize,
         state: &[&wgpu::Buffer],
-        info: T,
+        marks: Marks,
     ) {
-        if let Some(copies) = self.begin(device, queue, pos, state, info) {
+        if let Some(copies) = self.begin(device, queue, pos, state, marks) {
             copy(device, queue, state.iter().copied().zip(copies));
         }
     }
@@ -58,7 +62,7 @@ impl<T: Clone> Checkpoints<T> {
         queue: &wgpu::Queue,
         pos: usize,
         state: &[&wgpu::Buffer],
-        info: T,
+        marks: Marks,
     ) -> Option<&[wgpu::Buffer]> {
         self.forget_after(pos);
         if pos == 0 || self.saved.last().is_some_and(|last| last.pos == pos) {
@@ -91,24 +95,24 @@ impl<T: Clone> Checkpoints<T> {
         self.saved.push(Checkpoint {
             pos,
             state: copies?,
-            info,
+            marks,
         });
         self.saved.last().map(|last| &last.state[..])
     }
 
     /// Load the last checkpoint at or before `pos` into `state` and return its
-    /// position and info. Later ones are forgotten.
+    /// position and marks. Later ones are forgotten.
     pub(crate) fn restore(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pos: usize,
         state: &[&wgpu::Buffer],
-    ) -> Option<(usize, T)> {
+    ) -> Option<(usize, Marks)> {
         self.forget_after(pos);
         let last = self.saved.last()?;
         copy(device, queue, last.state.iter().zip(state.iter().copied()));
-        Some((last.pos, last.info.clone()))
+        Some((last.pos, last.marks))
     }
 
     /// Forget the checkpoints after `pos`: other tokens follow there now.

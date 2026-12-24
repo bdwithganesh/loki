@@ -218,7 +218,13 @@ impl Glm5NextGpuRunner {
         checkpoints.forget_after(start);
         let copy = mark.and_then(|mark| {
             let state = [&self.state];
-            checkpoints.begin(&shared.device, &shared.queue, start + mark, &state, ())
+            checkpoints.begin(
+                &shared.device,
+                &shared.queue,
+                start + mark,
+                &state,
+                Marks::default(),
+            )
         });
         let copy = copy.and_then(|copies| copies.first());
         let layout = state_layout(cfg, shared.gpu_layers)?;

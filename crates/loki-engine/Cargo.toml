@@ -31,6 +31,10 @@ fixtures = []
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
  ash = { workspace = true, optional = true }
 
+[[test]]
+name = "kept"
+required-features = ["fixtures"]
+
 [[example]]
 name = "gpu_lru_bench"
 required-features = ["gpu"]

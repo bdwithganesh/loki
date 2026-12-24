@@ -756,6 +756,7 @@ fn engine_options(max_materialize_bytes: Option<u64>) -> EngineOptions {
         draft_max: DEFAULT_DRAFT_MAX,
         prompt_cache_dir: None,
         parking_mib: None,
+        disk_cache: None,
         kv_page_dir: None,
         kv_pool_mib: None,
         kv_page_kib: None,
@@ -839,6 +840,7 @@ fn assert_info_parity(gg: &Engine, hf: &Engine, f: &Fixture) {
 
 fn chat_request(prompt: String, ids: Vec<u32>) -> GenerateRequest {
     GenerateRequest {
+        beginnings: Vec::new(),
         prompt,
         prompt_tokens: Some(ids),
         params: SamplingParams {
@@ -1522,6 +1524,7 @@ fn controlled_padded_vocab_stops_on_all_eos_sources() {
         assert!(!ids.is_empty());
         assert!(ids.iter().all(|&id| id < 259), "{ids:?}");
         let req = GenerateRequest {
+            beginnings: Vec::new(),
             prompt,
             prompt_tokens: Some(ids),
             params: SamplingParams {
@@ -1552,6 +1555,7 @@ fn simple_request(engine: &Engine) -> GenerateRequest {
     let prompt = "hello world".to_string();
     let ids = engine.tokenizer().encode_raw(&prompt);
     GenerateRequest {
+        beginnings: Vec::new(),
         prompt,
         prompt_tokens: Some(ids),
         params: SamplingParams {

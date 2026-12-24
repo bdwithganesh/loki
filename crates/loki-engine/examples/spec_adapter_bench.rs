@@ -226,6 +226,7 @@ fn main() {
     let mut params = SamplingParams::greedy(max_tokens);
     params.ignore_eos = true;
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt_tokens: Some(prompt),
         ..GenerateRequest::new("", params)
     };

@@ -28,6 +28,7 @@ use crate::gpu_attention;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::OnDemand;
+use crate::keeps::{InVram, Marks, Rows};
 use crate::kv_page::{KvPagingRequest, KvPagingStats, RestoreKvFailure};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model};
 use crate::EngineError;
@@ -5526,6 +5527,50 @@ impl GpuShared {
             moe,
             logits_cpu: Vec::new(),
         })
+    }
+}
+
+impl InVram for GpuRunner {
+    fn gpu(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.shared.device, &self.shared.queue)
+    }
+
+    /// Keys, values and, for int8, the scales of each head.
+    fn rows(&self) -> Vec<Rows<'_>> {
+        let shared = &self.shared;
+        let cfg = &shared.cfg;
+        let number = match shared.kv_type {
+            KvCacheType::F16 => 2,
+            KvCacheType::Int8 => 1,
+            KvCacheType::F32 => 4,
+        };
+        let row = |buffer, word: usize, bytes: usize| Rows {
+            at: (word as u64 + u64::from(self.kv_slot_off)) * 4,
+            ..Rows::new(buffer, bytes as u64)
+        };
+        let mut rows = Vec::new();
+        for buffer in self.kv_layers().unwrap_or_default() {
+            let keys = GpuShared::K_DATA_BASE as usize;
+            rows.push(row(buffer, keys, cfg.kv_dim() * number));
+            let values = shared.v_data_base() as usize;
+            rows.push(row(buffer, values, cfg.n_head_kv * cfg.value_len * number));
+            if shared.kv_type == KvCacheType::Int8 {
+                for scales in [shared.k_scale_base(), shared.v_scale_base()] {
+                    let heads = 0..cfg.n_head_kv;
+                    let head = |head| scales as usize + head * shared.capacity;
+                    rows.extend(heads.map(|at| row(buffer, head(at), 4)));
+                }
+            }
+        }
+        rows
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], _known: usize, _marks: Marks) {
+        self.pos = tokens.len();
     }
 }
 

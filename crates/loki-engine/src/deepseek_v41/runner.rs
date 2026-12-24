@@ -25,6 +25,7 @@ use crate::deepseek_v41::ops::{
 };
 use crate::deepseek_v41::state::SlotState;
 use crate::forward::{mat_view, matvec_view};
+use crate::keeps::{as_bytes, HostRows, InMemory, Marks};
 use crate::prompt_images::PromptImages;
 use crate::EngineError;
 
@@ -367,6 +368,58 @@ pub struct DeepSeekV41Runner {
     token_map: Vec<u32>,
     prefill_chunk: usize,
     images: PromptImages,
+}
+
+impl InMemory for DeepSeekV41Runner {
+    fn rows(&mut self) -> Vec<HostRows<'_>> {
+        let cfg = &self.cfg;
+        let state = &mut self.state;
+        let caches = [
+            (&mut state.compress_kv, cfg.head_dim),
+            (&mut state.index_k, cfg.index_head_dim),
+        ];
+        let mut all = Vec::new();
+        for (layers, width) in caches {
+            for (cache, &ratio) in layers.iter_mut().zip(&cfg.compress_ratios) {
+                let group = (ratio as usize).max(1);
+                all.extend(
+                    cache
+                        .as_mut()
+                        .map(|rows| HostRows::Growing(rows, width, group)),
+                );
+            }
+        }
+        all
+    }
+
+    fn state(&mut self, _pos: usize, _marks: Marks) -> Option<Vec<&mut [u8]>> {
+        let state = &mut self.state;
+        let mut parts = vec![as_bytes(&mut state.window)];
+        let groups = state.compressor.iter_mut().flatten();
+        parts
+            .extend(groups.flat_map(|group| [as_bytes(&mut group.kv), as_bytes(&mut group.score)]));
+        Some(parts)
+    }
+
+    /// The Engram history.
+    fn marks(&self) -> Marks {
+        self.state.engram_history
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], marks: Marks) {
+        self.state.engram_history = marks;
+        self.pos = tokens.len();
+        self.tokens = tokens.to_vec();
+        self.images = PromptImages::default();
+    }
+
+    fn winds_back(&self, _pos: usize) -> bool {
+        false
+    }
 }
 
 impl DeepSeekV41Runner {

@@ -881,6 +881,7 @@ fn tiny_vision_text_end_to_end_chat_matches_manual_injection() {
     let mut params = loki_engine::SamplingParams::greedy(2);
     params.ignore_eos = true;
     let req = loki_engine::GenerateRequest {
+        beginnings: Vec::new(),
         prompt: rendered.prompt.clone(),
         prompt_tokens: None,
         params: params.clone(),

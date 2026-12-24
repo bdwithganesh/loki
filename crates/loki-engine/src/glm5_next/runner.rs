@@ -18,6 +18,7 @@ use crate::glm5_next::ops::{
     rms_norm_unweighted, select_groups, swiglu_clamped, HcPlan, HC_PROJ, HC_STREAMS,
 };
 use crate::glm5_next::state::{KdaLayerState, MlaLayerState, SlotState};
+use crate::keeps::{HostRows, InMemory, Marks};
 use crate::math_ops::{conv3_step_channel, rms_norm, sigmoid, silu};
 use crate::prompt_images::PromptImages;
 use crate::EngineError;
@@ -674,6 +675,30 @@ pub struct Glm5NextRunner {
     images: PromptImages,
 }
 
+impl InMemory for Glm5NextRunner {
+    fn rows(&mut self) -> Vec<HostRows<'_>> {
+        self.state.rows(&self.cfg)
+    }
+
+    fn state(&mut self, _pos: usize, _marks: Marks) -> Option<Vec<&mut [u8]>> {
+        Some(self.state.parts())
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], _marks: Marks) {
+        self.state.go_on(&self.cfg, tokens);
+        self.pos = tokens.len();
+        self.images = PromptImages::default();
+    }
+
+    fn winds_back(&self, _pos: usize) -> bool {
+        false
+    }
+}
+
 impl Glm5NextRunner {
     pub fn new(
         gguf: Arc<GgufFile>,
@@ -1083,6 +1108,29 @@ pub struct Glm5NextCpuTailRunner {
     state: SlotState,
     logits: Vec<f32>,
     weights: RunnerWeights,
+}
+
+impl InMemory for Glm5NextCpuTailRunner {
+    fn rows(&mut self) -> Vec<HostRows<'_>> {
+        self.state.rows(&self.cfg)
+    }
+
+    fn state(&mut self, _pos: usize, _marks: Marks) -> Option<Vec<&mut [u8]>> {
+        Some(self.state.parts())
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], _marks: Marks) {
+        self.state.go_on(&self.cfg, tokens);
+        self.pos = tokens.len();
+    }
+
+    fn winds_back(&self, _pos: usize) -> bool {
+        false
+    }
 }
 
 impl Glm5NextCpuTailRunner {

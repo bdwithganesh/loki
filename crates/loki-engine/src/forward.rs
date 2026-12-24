@@ -14,6 +14,7 @@ use crate::cpu_products::{multiply, Inputs};
 use crate::cpu_vector::{activate, sum_of_squares};
 use crate::dense_tier::DenseHostTier;
 use crate::host_cache::HostBytes;
+use crate::keeps::{as_bytes, HostRows, InMemory, Marks, Plain};
 use crate::moe::route_logits;
 use crate::par::parallel_for;
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model, LayerFlags};
@@ -333,6 +334,35 @@ impl KvCache {
         Ok(out)
     }
 
+    /// The rows of all layers, for copies of the conversation.
+    fn rows(&mut self) -> Vec<HostRows<'_>> {
+        fn layers<T: Plain>(numbers: &mut [T], width: usize, capacity: usize) -> Vec<HostRows<'_>> {
+            let layers = numbers.chunks_mut((width * capacity).max(1));
+            let rows = |layer| HostRows::Fixed(as_bytes(layer), width * size_of::<T>());
+            layers.map(rows).collect()
+        }
+        let (capacity, heads) = (self.capacity, self.n_head_kv);
+        match &mut self.storage {
+            KvStorage::F16 { k, v } => {
+                let mut rows = layers(k, self.k_dim, capacity);
+                rows.append(&mut layers(v, self.v_dim, capacity));
+                rows
+            }
+            KvStorage::Int8 {
+                k,
+                v,
+                k_scales,
+                v_scales,
+            } => {
+                let mut rows = layers(k, self.k_dim, capacity);
+                rows.append(&mut layers(v, self.v_dim, capacity));
+                rows.append(&mut layers(k_scales, heads, capacity));
+                rows.append(&mut layers(v_scales, heads, capacity));
+                rows
+            }
+        }
+    }
+
     /// Restore cached KV rows `0..rows` from a canonical snapshot payload
     /// produced by [`KvCache::snapshot_prefix`] and set the cache position.
     pub(crate) fn restore_prefix(
@@ -622,6 +652,28 @@ pub struct Runner {
     /// Optional explicit host-RAM LRU tier for dense weight tensors
     /// (`gpu+ram`/`cpu+disk` dense runs with a RAM budget).
     dense_tier: Option<Arc<DenseHostTier>>,
+}
+
+impl InMemory for Runner {
+    fn rows(&mut self) -> Vec<HostRows<'_>> {
+        self.kv.rows()
+    }
+
+    fn state(&mut self, _pos: usize, _marks: Marks) -> Option<Vec<&mut [u8]>> {
+        None
+    }
+
+    fn at(&self) -> usize {
+        self.kv.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], _marks: Marks) {
+        self.kv.pos = tokens.len();
+    }
+
+    fn winds_back(&self, _pos: usize) -> bool {
+        true
+    }
 }
 
 impl Runner {

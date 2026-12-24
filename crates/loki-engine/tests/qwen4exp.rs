@@ -1959,6 +1959,7 @@ fn qwen4exp_france_greedy_parity() {
     let mut params = SamplingParams::greedy(2);
     params.ignore_eos = true;
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt: prompt.clone(),
         parse_reasoning: false,
         ..GenerateRequest::new("", params)
@@ -1975,6 +1976,7 @@ fn qwen4exp_france_greedy_parity() {
 
     // Normal stop-token handling terminates on <|im_end|> without emitting it.
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt: prompt.clone(),
         parse_reasoning: false,
         ..GenerateRequest::new("", SamplingParams::greedy(8))
@@ -1988,6 +1990,7 @@ fn qwen4exp_france_greedy_parity() {
     // Stop-string handling with logprobs: the first token "Paris" contains the
     // stop string "Par", so no text is emitted and the stop sequence is recorded.
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt: prompt.clone(),
         parse_reasoning: false,
         logprobs: Some(loki_engine::LogprobsConfig { top: 3 }),
@@ -2012,6 +2015,7 @@ fn qwen4exp_france_greedy_parity() {
 
     // Non-greedy sampling path with a fixed seed and logprobs.
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt,
         parse_reasoning: false,
         logprobs: Some(loki_engine::LogprobsConfig { top: 2 }),
@@ -2049,6 +2053,7 @@ fn qwen4exp_eiffel_long_parity() {
     assert_eq!(ids, GOLDEN_EIFFEL_PROMPT_IDS);
 
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt: prompt.clone(),
         parse_reasoning: false,
         logprobs: Some(loki_engine::LogprobsConfig { top: 6 }),
@@ -2339,6 +2344,7 @@ fn qwen4exp_gpu_real_smoke_and_speed() {
 
     // France greedy: cold expert cache (first request), then warm cache.
     let req_for = |engine: &Engine| GenerateRequest {
+        beginnings: Vec::new(),
         prompt: render_user_chat(engine, FRANCE_PROMPT),
         parse_reasoning: false,
         ..GenerateRequest::new("", SamplingParams::greedy(8))
@@ -2368,6 +2374,7 @@ fn qwen4exp_gpu_real_smoke_and_speed() {
 
     // Eiffel 16-token greedy: GPU vs CPU vs golden 15-token prefix.
     let eiffel_req = |engine: &Engine| GenerateRequest {
+        beginnings: Vec::new(),
         prompt: render_user_chat(engine, EIFFEL_PROMPT),
         parse_reasoning: false,
         ..GenerateRequest::new("", SamplingParams::greedy(16))
@@ -2501,6 +2508,7 @@ fn qwen4exp_ninfer_load_metadata_and_greedy_parity() {
 
     // Greedy France: "Paris" then stop on <|im_end|> (248046).
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt: prompt.clone(),
         parse_reasoning: false,
         ..GenerateRequest::new("", SamplingParams::greedy(8))
@@ -2519,6 +2527,7 @@ fn qwen4exp_ninfer_load_metadata_and_greedy_parity() {
     let mut params = SamplingParams::greedy(2);
     params.ignore_eos = true;
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt,
         parse_reasoning: false,
         ..GenerateRequest::new("", params)
@@ -2530,6 +2539,7 @@ fn qwen4exp_ninfer_load_metadata_and_greedy_parity() {
     // (GGUF files use Q5_0), so near-ties may differ slightly from the GGUF
     // run; record the measured stream and require the documented prefix.
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt: eiffel_prompt,
         parse_reasoning: false,
         ..GenerateRequest::new("", SamplingParams::greedy(64))

@@ -42,7 +42,7 @@ crates=$!
 if [ "${1:-}" != quick ]; then
     for suite in --lib $(ls crates/loki-engine/tests/*.rs | sed 's/.*\/\(.*\)\.rs/--test=\1/'); do
         since=$(date '+%Y-%m-%dT%H:%M:%S')
-        step "engine ${suite#--test=}" cargo test --release --locked -p loki-engine "$suite" || failed=1
+        step "engine ${suite#--test=}" cargo test --release --locked -p loki-engine --features fixtures "$suite" || failed=1
         errors=$(driver_errors "$since")
         if [ -n "$errors" ]; then
             echo "STOPPED: errors of the display driver: $errors"

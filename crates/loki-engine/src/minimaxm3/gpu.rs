@@ -743,6 +743,10 @@ impl DenseGpu {
         })
     }
 
+    pub(crate) fn gpu(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.device, &self.queue)
+    }
+
     pub(crate) fn adapter(&self) -> &str {
         &self.adapter
     }

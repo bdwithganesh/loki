@@ -8,6 +8,7 @@ use crate::config::{join_rotary_pairs, KvCacheType};
 use crate::cpu_attention::{self, Attention, Cached};
 use crate::cpu_products::{multiply, Inputs};
 use crate::forward::{add_in_place, mat_view, Rotations, Vectors, CPU_BATCH_MAX};
+use crate::keeps::{as_bytes, HostRows, InMemory, Marks};
 use crate::muse_glimmer::config::MuseGlimmerConfig;
 use crate::muse_glimmer::ops::{
     rms_norm_heads_inplace, rms_norm_none, rope_inv_freq, sigmoid_mul_inplace, softcap_logits,
@@ -165,6 +166,53 @@ pub struct MuseGlimmerRunner {
     scratch: Scratch,
     /// Image rows of the current prompt.
     images: PromptImages,
+}
+
+impl InMemory for MuseGlimmerRunner {
+    fn rows(&mut self) -> Vec<HostRows<'_>> {
+        let width = self.cfg.kv_dim() * 4;
+        let layers = self.state.layers.iter_mut().filter(|layer| !layer.sliding);
+        let rows = layers.flat_map(|layer| {
+            [
+                HostRows::Fixed(as_bytes(&mut layer.k), width),
+                HostRows::Fixed(as_bytes(&mut layer.v), width),
+            ]
+        });
+        rows.collect()
+    }
+
+    /// Before a window has wrapped around, only its first rows count.
+    fn state(&mut self, _pos: usize, [high_water, ..]: Marks) -> Option<Vec<&mut [u8]>> {
+        let width = self.cfg.kv_dim();
+        let layers = self.state.layers.iter_mut().filter(|layer| layer.sliding);
+        let parts = layers.flat_map(|layer| {
+            let numbers = layer.ring_len.min(high_water as usize) * width;
+            [
+                as_bytes(&mut layer.k[..numbers]),
+                as_bytes(&mut layer.v[..numbers]),
+            ]
+        });
+        Some(parts.collect())
+    }
+
+    /// The last position ever written, which says what the windows still hold.
+    fn marks(&self) -> Marks {
+        [self.state.high_water as u32, 0, 0]
+    }
+
+    fn at(&self) -> usize {
+        self.state.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], [high_water, ..]: Marks) {
+        self.state.pos = tokens.len();
+        self.state.high_water = high_water as usize;
+        self.images = PromptImages::default();
+    }
+
+    fn winds_back(&self, pos: usize) -> bool {
+        self.check_rewind(pos).is_ok()
+    }
 }
 
 impl MuseGlimmerRunner {

@@ -3363,6 +3363,7 @@ fn mimo2_real_gpu_greedy_reports_speed() {
     let mut params = SamplingParams::greedy(4);
     params.ignore_eos = true;
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt,
         prompt_tokens: Some(ids),
         parse_reasoning: false,
@@ -3421,6 +3422,7 @@ fn mimo2_real_gpu_greedy_reports_speed() {
         "info.kv_cache_bytes must match kv_cache_bytes_at for the hybrid runner"
     );
     let hreq = GenerateRequest {
+        beginnings: Vec::new(),
         prompt: prompt_hybrid,
         prompt_tokens: Some(ids_hybrid),
         parse_reasoning: false,
@@ -3462,6 +3464,7 @@ fn mimo2_france_greedy_sanity() {
         .unwrap()
         .to_string();
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt,
         prompt_tokens: Some(ids),
         parse_reasoning: false,

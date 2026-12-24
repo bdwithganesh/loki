@@ -6,6 +6,7 @@ use loki_gguf::{quant::dequantize_row, GgufFile};
 
 use crate::config::KvCacheType;
 use crate::forward::{mat_view, matvec_view};
+use crate::keeps::{as_bytes, HostRows, InMemory, Marks};
 use crate::prompt_images::PromptImages;
 use crate::qwen4exp::config::{Qwen4ExpConfig, HC_STREAMS, PLE_LAYER};
 use crate::qwen4exp::ngram::lookup_rows;
@@ -730,6 +731,57 @@ pub struct Qwen4ExpRunner {
     perm: Vec<usize>,
     rope_inv_freq: Vec<f32>,
     images: PromptImages,
+}
+
+impl InMemory for Qwen4ExpRunner {
+    fn rows(&mut self) -> Vec<HostRows<'_>> {
+        let cfg = &self.cfg;
+        let layers = self.state.qsa.iter_mut().flatten().flat_map(|layer| {
+            let layer = &mut **layer;
+            let group = cfg.indexer_compress_ratio.max(1);
+            [
+                HostRows::Growing(&mut layer.k, cfg.kv_dim(), 1),
+                HostRows::Growing(&mut layer.v, cfg.kv_dim(), 1),
+                HostRows::Growing(&mut layer.pooled, cfg.indexer_head_dim, group),
+            ]
+        });
+        layers.collect()
+    }
+
+    fn state(&mut self, _pos: usize, _marks: Marks) -> Option<Vec<&mut [u8]>> {
+        let state = &mut self.state;
+        let gdn = state.gdn.iter_mut().flatten();
+        let mut parts: Vec<_> = gdn
+            .flat_map(|layer| {
+                let layer = &mut **layer;
+                [as_bytes(&mut layer.conv), as_bytes(&mut layer.ssm)]
+            })
+            .collect();
+        let tails = state.qsa.iter_mut().flatten();
+        parts.extend(tails.map(|layer| as_bytes(&mut layer.tail_sum)));
+        let ple = state.ple.iter_mut();
+        parts.extend(ple.map(|ple| as_bytes(&mut ple.conv_history)));
+        parts.push(as_bytes(&mut state.ngram_previous));
+        Some(parts)
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], _marks: Marks) {
+        let ratio = self.cfg.indexer_compress_ratio.max(1);
+        for layer in self.state.qsa.iter_mut().flatten() {
+            layer.tail_count = (tokens.len() % ratio) as u8;
+        }
+        self.pos = tokens.len();
+        self.tokens = tokens.to_vec();
+        self.images = PromptImages::default();
+    }
+
+    fn winds_back(&self, _pos: usize) -> bool {
+        false
+    }
 }
 
 impl Qwen4ExpRunner {

@@ -490,6 +490,7 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
     let mut params = SamplingParams::greedy(4);
     params.max_tokens = 4;
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt_tokens: Some(ids.clone()),
         ..GenerateRequest::new("", params)
     };
@@ -673,6 +674,7 @@ fn tiny_engine_adapter_speculative_parity_stream_cache_and_disables() {
     let mut params = SamplingParams::greedy(8);
     params.ignore_eos = true;
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt_tokens: Some(prompt.clone()),
         ..GenerateRequest::new("", params)
     };
@@ -1559,6 +1561,7 @@ fn real_checkpoint_short_cpu_run() {
     let start = std::time::Instant::now();
     let out = engine
         .generate_text(&GenerateRequest {
+            beginnings: Vec::new(),
             prompt_tokens: Some(prompt_ids),
             ..GenerateRequest::new("", SamplingParams::greedy(3))
         })

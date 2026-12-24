@@ -45,6 +45,7 @@ use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     ExpertMatrix, ExpertView, HostExperts, RoutedExpert, VramExperts,
 };
+use crate::keeps::{InVram, Marks, Rows};
 use crate::planner::MIB;
 use crate::prompt_images::PromptImages;
 use crate::EngineError;
@@ -3305,7 +3306,7 @@ pub struct DeepSeekV41GpuRunner {
     scratch: Arc<wgpu::Buffer>,
     state: Arc<wgpu::Buffer>,
     /// With the Engram history.
-    checkpoints: Checkpoints<[u32; 3]>,
+    checkpoints: Checkpoints,
     caches: Arc<RowCaches>,
     ids: Arc<wgpu::Buffer>,
     exp_pool: Arc<wgpu::Buffer>,
@@ -3327,6 +3328,55 @@ pub struct DeepSeekV41GpuRunner {
     mark: Option<usize>,
     #[cfg(test)]
     fail_next_readback: std::cell::Cell<bool>,
+}
+
+impl InVram for DeepSeekV41GpuRunner {
+    fn gpu(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.shared.device, &self.shared.queue)
+    }
+
+    fn rows(&self) -> Vec<Rows<'_>> {
+        let cfg = &self.shared.cfg;
+        let caches = [
+            (&self.caches.compress, cfg.head_dim),
+            (&self.caches.index, cfg.index_head_dim),
+        ];
+        let rows = caches.into_iter().flat_map(|(layers, row)| {
+            let layers = layers.iter().zip(&cfg.compress_ratios);
+            layers.filter_map(move |(cache, &ratio)| {
+                let row = row as u64 * 4;
+                Some(Rows::of_groups(cache.as_ref()?, row, ratio as usize))
+            })
+        });
+        rows.collect()
+    }
+
+    fn state(&self, _pos: usize, _marks: Marks) -> Vec<(&wgpu::Buffer, u64)> {
+        vec![(&*self.state, self.state.size())]
+    }
+
+    /// The Engram history.
+    fn marks(&self) -> Marks {
+        self.engram_history
+    }
+
+    fn checkpoints(&self) -> Option<&Checkpoints> {
+        Some(&self.checkpoints)
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], known: usize, marks: Marks) {
+        self.checkpoints.forget_after(known);
+        self.images = PromptImages::default();
+        self.pos = tokens.len();
+        self.tokens = tokens.to_vec();
+        self.engram_history = marks;
+        self.shared_topk.clear();
+        self.shared_candidates.clear();
+    }
 }
 
 impl Drop for DeepSeekV41GpuRunner {

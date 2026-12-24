@@ -12,6 +12,9 @@ use crate::host_experts::{
     default_host_expert_budget_mib, release_mapping, EvalScratch, ExpertActivation, ExpertLayer,
     HostExperts, RoutedExpert,
 };
+use crate::keeps::{as_bytes, HostRows, InMemory, Keeps, Marks, Memory};
+#[cfg(feature = "gpu")]
+use crate::keeps::{InVram, Rows, Vram};
 use crate::memory::{effective_low_memory, HostMemory};
 use crate::minimaxm3::config::MinimaxM3Config;
 #[cfg(feature = "gpu")]
@@ -790,7 +793,72 @@ pub struct MinimaxM3Runner {
     logits: Vec<f32>,
 }
 
+impl InMemory for MinimaxM3Runner {
+    fn rows(&mut self) -> Vec<HostRows<'_>> {
+        let cfg = self.model.config();
+        let half = cfg.n_head_kv * cfg.head_dim * 2;
+        let keys = cfg.indexer_head_dim * 4;
+        let layers = self.state.layers.iter_mut().flat_map(|layer| {
+            [
+                HostRows::Fixed(as_bytes(&mut layer.k), half),
+                HostRows::Fixed(as_bytes(&mut layer.v), half),
+                HostRows::Fixed(as_bytes(&mut layer.idx_k), keys),
+            ]
+        });
+        layers.collect()
+    }
+
+    fn state(&mut self, _pos: usize, _marks: Marks) -> Option<Vec<&mut [u8]>> {
+        None
+    }
+
+    fn at(&self) -> usize {
+        self.state.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], _marks: Marks) {
+        self.state.pos = tokens.len();
+    }
+
+    fn winds_back(&self, _pos: usize) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl InVram for MinimaxM3Runner {
+    fn gpu(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        let dense = self.model.dense.as_ref();
+        dense.expect("the attention runs on the GPU").gpu()
+    }
+
+    fn rows(&self) -> Vec<Rows<'_>> {
+        let cache = self.state.gpu.as_ref();
+        cache.map_or_else(Vec::new, |cache| cache.rows(self.model.config()))
+    }
+
+    fn at(&self) -> usize {
+        self.state.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], _known: usize, _marks: Marks) {
+        self.state.pos = tokens.len();
+    }
+}
+
 impl MinimaxM3Runner {
+    /// Copies of the conversation, for which the cache on the GPU has to be there.
+    pub(crate) fn keeps<R>(&mut self, then: impl FnOnce(&mut dyn Keeps) -> R) -> Option<R> {
+        #[cfg(feature = "gpu")]
+        if let Some(dense) = self.model.dense.as_ref().filter(|dense| dense.attends()) {
+            if self.state.gpu.is_none() {
+                self.state.gpu = Some(GpuCache::new(dense, self.capacity).ok()?);
+            }
+            return Some(then(&mut Vram(self)));
+        }
+        Some(then(&mut Memory(self)))
+    }
+
     pub fn new(model: Arc<MinimaxM3Model>, capacity: usize) -> Result<Self, EngineError> {
         let state = if model.gpu_attention() {
             model.config().validate_capacity(capacity)?;

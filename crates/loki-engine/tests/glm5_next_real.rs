@@ -703,6 +703,7 @@ fn glm5_real_gpu_greedy_parity_and_speed() {
         let mut params = SamplingParams::greedy(4);
         params.ignore_eos = true;
         let req = GenerateRequest {
+            beginnings: Vec::new(),
             prompt: r1_prompt.clone(),
             prompt_tokens: Some(R1_PROMPT_IDS.to_vec()),
             parse_reasoning: false,
@@ -781,6 +782,7 @@ fn glm5_real_gpu_greedy_parity_and_speed() {
         let mut params = SamplingParams::greedy(4);
         params.ignore_eos = true;
         let req = GenerateRequest {
+            beginnings: Vec::new(),
             prompt: r1_prompt,
             prompt_tokens: Some(R1_PROMPT_IDS.to_vec()),
             parse_reasoning: false,

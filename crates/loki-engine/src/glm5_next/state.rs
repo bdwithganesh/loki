@@ -2,6 +2,7 @@
 //! CPU runner.
 
 use crate::glm5_next::config::{Glm5NextConfig, MixerKind};
+use crate::keeps::{as_bytes, HostRows};
 
 /// Recurrent state of one KDA layer.
 #[derive(Debug, Clone)]
@@ -130,6 +131,43 @@ impl SlotState {
             mla,
             tokens: Vec::new(),
         }
+    }
+
+    /// What belongs to positions, for copies of the conversation.
+    pub(crate) fn rows(&mut self, cfg: &Glm5NextConfig) -> Vec<HostRows<'_>> {
+        self.mla
+            .iter_mut()
+            .flatten()
+            .flat_map(|layer| {
+                let layer = &mut **layer;
+                let group = cfg.indexer.kpool.max(1);
+                [
+                    HostRows::Growing(&mut layer.latent, cfg.mla.kv_lora, 1),
+                    HostRows::Growing(&mut layer.idx_keys, cfg.indexer.dim, group),
+                ]
+            })
+            .collect()
+    }
+
+    /// The rest of the state.
+    pub(crate) fn parts(&mut self) -> Vec<&mut [u8]> {
+        let kda = self.kda.iter_mut().flatten().flat_map(|layer| {
+            let layer = &mut **layer;
+            [as_bytes(&mut layer.conv), as_bytes(&mut layer.ssm)]
+        });
+        let mla = self.mla.iter_mut().flatten().flat_map(|layer| {
+            let layer = &mut **layer;
+            [as_bytes(&mut layer.tail_k), as_bytes(&mut layer.tail_gate)]
+        });
+        kda.chain(mla).collect()
+    }
+
+    /// Both hold the conversation `tokens` now.
+    pub(crate) fn go_on(&mut self, cfg: &Glm5NextConfig, tokens: &[u32]) {
+        for layer in self.mla.iter_mut().flatten() {
+            layer.tail_count = tokens.len() % cfg.indexer.kpool.max(1);
+        }
+        self.tokens = tokens.to_vec();
     }
 
     pub fn reset(&mut self) {

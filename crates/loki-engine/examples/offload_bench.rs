@@ -46,6 +46,7 @@ fn make_options() -> EngineOptions {
 
 fn request(max_tokens: usize) -> GenerateRequest {
     GenerateRequest {
+        beginnings: Vec::new(),
         prompt: String::new(),
         prompt_tokens: Some(
             b"The capital of France is"

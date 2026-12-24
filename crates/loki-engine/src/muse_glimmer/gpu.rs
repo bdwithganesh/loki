@@ -29,6 +29,7 @@ use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::OnDemand;
+use crate::keeps::{Both, InVram, Keeps, Marks, Memory, Rows, Vram};
 use crate::muse_glimmer::config::{
     source_rotary_split_half, MuseGlimmerConfig, MuseGlimmerGpuSummary,
 };
@@ -2110,7 +2111,7 @@ pub struct MuseGlimmerGpuRunner {
     /// Rows of a key and a value per position of each GPU layer.
     kv_layers: Vec<wgpu::Buffer>,
     /// Of the sliding layers, with `high_water`.
-    checkpoints: Checkpoints<usize>,
+    checkpoints: Checkpoints,
     act_layout: ActLayout,
     /// Tokens the GPU has not finished yet.
     queued: VecDeque<wgpu::SubmissionIndex>,
@@ -2126,6 +2127,54 @@ pub struct MuseGlimmerGpuRunner {
     prompt_caches: Option<Vec<wgpu::BindGroup>>,
     /// Image rows of the current prompt.
     images: PromptImages,
+}
+
+impl InVram for MuseGlimmerGpuRunner {
+    fn gpu(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.shared.device, &self.shared.queue)
+    }
+
+    fn rows(&self) -> Vec<Rows<'_>> {
+        let bytes = self.shared.cfg.kv_dim() as u64 * 4;
+        let layers = self.kv_layers.iter().zip(&self.shared.layers);
+        layers
+            .filter(|(_, layer)| !layer.sliding)
+            .map(|(kv, _)| Rows::new(kv, bytes))
+            .collect()
+    }
+
+    /// Before a window has wrapped around, only its first rows count.
+    fn state(&self, _pos: usize, [high_water, ..]: Marks) -> Vec<(&wgpu::Buffer, u64)> {
+        let cfg = &self.shared.cfg;
+        let rows = cfg.ring_rows(self.capacity).min(high_water as usize);
+        let bytes = (rows * cfg.kv_dim()) as u64 * 4;
+        let layers = self.sliding_layers();
+        layers.into_iter().map(|kv| (kv, bytes)).collect()
+    }
+
+    /// The last position ever written, which says what the windows still hold.
+    fn marks(&self) -> Marks {
+        [self.high_water as u32, 0, 0]
+    }
+
+    fn checkpoints(&self) -> Option<&Checkpoints> {
+        Some(&self.checkpoints)
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], known: usize, [high_water, ..]: Marks) {
+        self.checkpoints.forget_after(known);
+        self.images = PromptImages::default();
+        self.pos = tokens.len();
+        self.high_water = high_water as usize;
+    }
+
+    fn winds_back(&self, pos: usize) -> bool {
+        self.check_rewind(pos).is_ok()
+    }
 }
 
 impl MuseGlimmerGpuRunner {
@@ -2215,8 +2264,8 @@ impl MuseGlimmerGpuRunner {
         let shared = Arc::clone(&self.shared);
         let mut checkpoints = std::mem::take(&mut self.checkpoints);
         let state = self.sliding_layers();
-        let info = self.high_water;
-        checkpoints.save(&shared.device, &shared.queue, self.pos, &state, info);
+        let marks = self.marks();
+        checkpoints.save(&shared.device, &shared.queue, self.pos, &state, marks);
         self.checkpoints = checkpoints;
     }
 
@@ -2234,13 +2283,13 @@ impl MuseGlimmerGpuRunner {
         let state = self.sliding_layers();
         let restored = checkpoints.restore(&shared.device, &shared.queue, pos, &state);
         self.checkpoints = checkpoints;
-        let Some((reached, high_water)) = restored else {
+        let Some((reached, [high_water, ..])) = restored else {
             self.reset();
             return 0;
         };
         self.images.truncate(pos);
         self.pos = reached;
-        self.high_water = high_water;
+        self.high_water = high_water as usize;
         reached
     }
 
@@ -3029,6 +3078,14 @@ pub struct MuseGlimmerHybridRunner {
 }
 
 impl MuseGlimmerHybridRunner {
+    /// Copies of the conversation.
+    pub(crate) fn keeps<R>(&mut self, then: impl FnOnce(&mut dyn Keeps) -> R) -> R {
+        then(&mut Both(
+            &mut Vram(&mut self.gpu),
+            &mut Memory(&mut self.cpu),
+        ))
+    }
+
     pub fn new(
         gguf: Arc<GgufFile>,
         cfg: MuseGlimmerConfig,

@@ -1,16 +1,19 @@
 //! High-level engine API: loading, chat rendering, generation and streaming.
 
+mod keeping;
+
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use loki_gguf::GgufFile;
 use loki_tokenizer::{ModelKind, StreamDecoder, Tokenizer};
 use serde::{Deserialize, Serialize};
 
+use self::keeping::{change_conversation, keep_conversation, open_kept, Keeper};
 use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
 use crate::config::{
     Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat, MoeFastPath,
@@ -41,6 +44,10 @@ use crate::glm5_next::MAX_GLM5_EXPERT_CACHE_MIB;
 #[cfg(feature = "gpu")]
 use crate::gpu_memory::default_vram_budget_mib_for;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
+#[cfg(feature = "gpu")]
+use crate::keeps::{Both, Vram};
+use crate::keeps::{Keeps, Memory};
+use crate::kept::FEWEST_TOKENS;
 use crate::kv_page::{
     KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
 };
@@ -77,6 +84,7 @@ use crate::muse_glimmer::gpu::{
 };
 use crate::muse_glimmer::runner::MuseGlimmerRunner;
 use crate::offload::{geometry_from_gguf, plan_offload, OffloadMode, OffloadPolicy, TierPlan};
+use crate::parking::Parking;
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::qwen4exp::config::{Qwen4ExpConfig, ARCH as QWEN4EXP_ARCH, MAX_QWEN4_EXPERT_CACHE_MIB};
 #[cfg(feature = "gpu")]
@@ -93,7 +101,6 @@ use crate::speculative::{
     SpeculativeMode, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
 };
 use crate::EngineError;
-
 /// Default KV-cache capacity when `context_size` is not given explicitly.
 pub const DEFAULT_CONTEXT_CAP: usize = 8192;
 /// Requested contexts up to this size are reserved at load time. Longer ones are
@@ -104,8 +111,6 @@ const MAX_RESERVED_CONTEXT: usize = 65_536;
 const DEFAULT_DENSE_VRAM_BUDGET_MIB: u64 = 15_360;
 /// Most slots without an explicit number.
 const MOST_AUTOMATIC_SLOTS: usize = 6;
-/// Most memory for parked conversations unless the user gives another size.
-const MOST_PARKED_BYTES: u64 = 16 << 30;
 /// What the Qwen4 runners reserve; their half-float cache takes little memory.
 const QWEN4EXP_RESERVED_CONTEXT: usize = 2 * DEFAULT_CONTEXT_CAP;
 /// Shortest context that many slots get so that the weights stay on the GPU.
@@ -214,6 +219,8 @@ pub struct EngineOptions {
     /// MiB of main memory for conversations that had to leave their slot, so that many
     /// can take turns. `None` takes a part of the memory that is free, 0 none.
     pub parking_mib: Option<u64>,
+    /// Where conversations are kept that outlive the program. `None` keeps none.
+    pub disk_cache: Option<DiskCache>,
     /// Optional directory enabling paged / streamed GPU KV cache with a disk
     /// tier (requires the GPU backend; CPU KV paging is not implemented).
     pub kv_page_dir: Option<PathBuf>,
@@ -297,6 +304,7 @@ impl Default for EngineOptions {
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -619,6 +627,61 @@ impl HybridRunner {
             });
         }
         Ok(())
+    }
+}
+
+/// Positions in a prompt after which others may go on in another way.
+struct Stops<'a> {
+    /// Ascending.
+    at: Vec<usize>,
+    /// Whether the end of the prompt is one of them for want of checkpoints.
+    at_the_tail: bool,
+    /// Another one that has turned out only now.
+    more: &'a dyn Fn() -> Option<usize>,
+    /// Called for each of them when it has been read.
+    arrived: &'a mut dyn FnMut(&mut RunnerBackend, usize),
+}
+
+impl Stops<'_> {
+    fn ask(&mut self, pos: usize) {
+        if let Some(more) = (self.more)().filter(|more| *more > pos) {
+            if let Err(at) = self.at.binary_search(&more) {
+                self.at.insert(at, more);
+            }
+        }
+    }
+
+    fn are_at(&self, pos: usize) -> bool {
+        self.at.binary_search(&pos).is_ok()
+    }
+
+    /// Those after `from` and before `to`, together with `tail`.
+    fn between(&self, from: usize, to: usize, tail: Option<usize>) -> Vec<usize> {
+        let all = self.at.iter().copied().chain(tail);
+        let mut stops: Vec<usize> = all.filter(|&at| from < at && at < to).collect();
+        stops.sort_unstable();
+        stops.dedup();
+        stops
+    }
+}
+
+/// A folder for what was read of conversations, see [`EngineOptions::disk_cache`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskCache {
+    pub folder: PathBuf,
+    /// MiB that it may take, for all models together.
+    pub mib: u64,
+    /// What the model reads faster than this is not written.
+    pub worth: Duration,
+}
+
+impl DiskCache {
+    pub fn new(folder: impl Into<PathBuf>, mib: u64) -> Self {
+        Self {
+            folder: folder.into(),
+            mib,
+            worth: Duration::from_secs(1),
+        }
     }
 }
 
@@ -1076,16 +1139,43 @@ impl RunnerBackend {
         }
     }
 
-    /// Whether the cache can be copied to the main memory and back.
-    fn can_park(&self) -> bool {
-        match self {
-            RunnerBackend::Cpu(_) => true,
+    /// Copies of the conversation in this slot. `None` if the backend cannot make any.
+    fn keeps<R>(&mut self, then: impl FnOnce(&mut dyn Keeps) -> R) -> Option<R> {
+        Some(match self {
+            RunnerBackend::Cpu(r) => then(&mut Memory(r)),
+            RunnerBackend::Qwen4Exp(r) => then(&mut Memory(&mut **r)),
             #[cfg(feature = "gpu")]
-            RunnerBackend::Gpu(g) => !g.is_paged(),
+            RunnerBackend::Qwen4ExpGpu(r) => then(&mut Vram(&mut **r)),
+            RunnerBackend::MinimaxM3(r) => return r.keeps(then),
+            RunnerBackend::Mimo2(r) => then(&mut Memory(&mut **r)),
+            RunnerBackend::DeepSeekV41(r) => then(&mut Memory(&mut **r)),
             #[cfg(feature = "gpu")]
-            RunnerBackend::Hybrid(h) => !h.gpu.is_paged(),
-            _ => false,
-        }
+            RunnerBackend::DeepSeekV41Gpu(r) => then(&mut Vram(&mut **r)),
+            RunnerBackend::Glm5Next(r) => then(&mut Memory(&mut **r)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextGpu(r) => then(&mut Vram(&mut **r)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextHybrid(r) => r.keeps(then),
+            RunnerBackend::MuseGlimmer(r) => then(&mut Memory(&mut **r)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => then(&mut Vram(&mut **r)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.keeps(then),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Gpu(r) => then(&mut Vram(&mut **r)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Hybrid(r) => r.keeps(then),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) if g.is_paged() => return None,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => then(&mut Vram(g)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) if h.gpu.is_paged() => return None,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => {
+                then(&mut Both(&mut Memory(&mut h.cpu), &mut Vram(&mut h.gpu)))
+            }
+        })
     }
 
     fn snapshot_kv_prefix(&mut self, rows: usize) -> Result<Vec<u8>, EngineError> {
@@ -1355,7 +1445,11 @@ impl RunnerBackend {
             RunnerBackend::MuseGlimmerGpu(r) => return Ok(r.wind_back(pos)),
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(r) => return Ok(r.wind_back(pos)),
-            _ => self.rewind(pos),
+            _ => {
+                // Reading in batches is faster than replaying token by token.
+                let reached = self.keeps(|slot| slot.reach(pos));
+                self.rewind(reached.unwrap_or(pos));
+            }
         }
         if self.position() > pos {
             // Its sliding window does not reach back that far.
@@ -1375,27 +1469,33 @@ impl RunnerBackend {
         embeds: &[(usize, &[f32])],
         positions: &[[u32; 3]],
         router_bias: &[f32],
+        stops: &mut Stops<'_>,
     ) -> Result<Option<Vec<f32>>, EngineError> {
         let mut pos = start_pos;
         let end = start_pos + tokens.len();
-        let mark = end.saturating_sub(CHECKPOINT_TAIL);
+        let tail = end.saturating_sub(CHECKPOINT_TAIL);
         let copies = self.keeps_checkpoints();
         let piece_tokens = self.prefill_piece();
         let mut checkpoint = start_pos;
         while !cancelled() {
+            stops.ask(pos);
             let unread = pos - checkpoint;
-            let due = pos == mark && unread >= CHECKPOINT_MIN_TOKENS;
+            let due = pos == tail && unread >= CHECKPOINT_MIN_TOKENS || stops.are_at(pos);
             if copies && (due || unread >= CHECKPOINT_SPACING) {
                 self.checkpoint();
                 checkpoint = pos;
             }
             let mut next = end.min(pos + piece_tokens);
-            let marked = pos < mark && mark < next && mark - checkpoint >= CHECKPOINT_MIN_TOKENS;
-            if copies && marked {
-                if self.checkpoint_at(mark) {
-                    checkpoint = mark;
+            let tail = Some(tail).filter(|&tail| {
+                (copies || stops.at_the_tail) && tail >= checkpoint + CHECKPOINT_MIN_TOKENS
+            });
+            let mut within = stops.between(pos, next, tail).into_iter();
+            if let Some(stop) = within.next() {
+                if copies && self.checkpoint_at(stop) {
+                    checkpoint = stop;
+                    next = within.next().unwrap_or(next);
                 } else {
-                    next = mark;
+                    next = stop;
                 }
             }
             let piece = &tokens[pos - start_pos..next - start_pos];
@@ -1425,6 +1525,9 @@ impl RunnerBackend {
             let logits = crate::cancel::scope(&cancelled, run)?;
             if self.position() != next {
                 break;
+            }
+            for stop in stops.between(pos, next + 1, tail.filter(|_| !copies)) {
+                (stops.arrived)(self, stop);
             }
             if next == end {
                 return Ok(logits);
@@ -1965,6 +2068,9 @@ pub enum StreamEvent {
 pub struct GenerateRequest {
     /// Raw prompt text. Ignored when `prompt_tokens` is set.
     pub prompt: String,
+    /// Bytes at the beginning of `prompt` that other conversations may have as well, such as
+    /// instructions and tools. What was read of them is kept for the others.
+    pub beginnings: Vec<usize>,
     /// Pre-tokenized prompt IDs; bypasses tokenization of `prompt`.
     pub prompt_tokens: Option<Vec<u32>>,
     pub params: SamplingParams,
@@ -1989,6 +2095,7 @@ impl GenerateRequest {
     pub fn new(prompt: impl Into<String>, params: SamplingParams) -> Self {
         Self {
             prompt: prompt.into(),
+            beginnings: Vec::new(),
             prompt_tokens: None,
             params,
             parse_reasoning: true,
@@ -2184,6 +2291,10 @@ struct SlotPool {
     /// liveness checks under the pool mutex report the dead worker even while the thread is
     /// still unwinding and `JoinHandle::is_finished()` is still false.
     worker_exited: bool,
+    /// Since when a slot has a conversation that is not kept anywhere else.
+    unkept: Vec<Option<Instant>>,
+    /// The slot whose conversation is being copied; it is busy for that time only.
+    copying: Option<usize>,
     #[cfg(test)]
     acquire_waiters: usize,
     #[cfg(test)]
@@ -2763,7 +2874,9 @@ struct Inner {
     reserved: usize,
     fingerprint: u64,
     prompt_cache_dir: Option<PathBuf>,
-    parking: crate::parking::Parking,
+    parking: Arc<Parking>,
+    /// Goes before the slots do.
+    keeper: Option<Keeper>,
     warnings: Arc<Mutex<Vec<String>>>,
     tokenizer: Tokenizer,
     config: ModelConfig,
@@ -5634,6 +5747,7 @@ impl Drop for SlotGuard<'_> {
                 recovered = self.inner.recover_dead_persistence_locked(&mut pool);
             }
             if self.inner.prompt_cache {
+                pool.unkept[self.index] = (!tokens.is_empty()).then(Instant::now);
                 pool.cache_tokens[self.index] = tokens.clone();
                 if let Some(_dir) = &self.inner.prompt_cache_dir {
                     if pool.clearing {
@@ -6090,6 +6204,10 @@ impl<'a> SlotOpGuard<'a> {
                 }
                 continue;
             }
+            if pool.copying == Some(slot) {
+                pool = inner.pool_cv.wait(pool).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
             if pool.busy[slot] {
                 return Err(EngineError::SlotBusy { slot });
             }
@@ -6217,7 +6335,11 @@ fn shrink_idle_slots(inner: &Inner) {
             continue;
         };
         if runner.can_resize() && runner.capacity() > inner.reserved {
-            pool.cache_tokens[index].clear();
+            let tokens = std::mem::take(&mut pool.cache_tokens[index]);
+            pool.unkept[index] = None;
+            if inner.parking.kept.is_on() {
+                let _ = keep_conversation(&inner.parking.kept, &mut runner, &tokens);
+            }
             runner.reset();
             // The slot keeps its larger buffers if the smaller ones do not fit.
             let _ = runner.resize(inner.reserved);
@@ -6411,12 +6533,13 @@ fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
                 (cached.len(), common_prefix_len(cached, prompt_ids))
             });
             let best_pos = if inner.prompt_cache {
-                choose_slot(cached, inner.parking.stats().limit_bytes > 0)
+                choose_slot(cached, inner.parking.kept.is_on())
             } else {
                 0
             };
             let slot_idx = pool.free.remove(best_pos);
             pool.busy[slot_idx] = true;
+            pool.unkept[slot_idx] = None;
             let cached = if inner.prompt_cache {
                 pool.cache_tokens[slot_idx].clone()
             } else {
@@ -6448,49 +6571,6 @@ fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
             inner.waiter_cv.notify_all();
         }
     }
-}
-
-/// Bring the conversation of a prompt back into the slot it got, if it is parked, and
-/// park the one that has to leave.
-fn change_conversation(slot: &mut SlotGuard<'_>, prompt: &[u32]) {
-    let inner = slot.inner;
-    let shared = common_prefix_len(&slot.cached, prompt);
-    let current = slot.runner_ref().position() == slot.cached.len();
-    let tokens = slot.cached.len();
-    let bytes = slot_cache::expected_payload_bytes(&inner.config, tokens, inner.kv_type);
-    // A regenerated answer is not missed.
-    let missed = tokens - shared >= crate::parking::FEWEST_TOKENS;
-    if missed && current && inner.parking.takes(tokens, bytes.unwrap_or(0)) {
-        // Without a copy its tokens are read again some time.
-        if let Ok(cache) = slot.runner_mut().snapshot_kv_prefix(tokens) {
-            let tokens = slot.cached.clone();
-            inner.parking.put(tokens, cache);
-        }
-    }
-    let least = shared + crate::parking::FEWEST_TOKENS;
-    let Some((tokens, cache)) = inner.parking.find(prompt, least) else {
-        return;
-    };
-    match slot
-        .runner_mut()
-        .restore_kv_prefix_checked(tokens.len(), &cache)
-    {
-        Ok(()) => slot.cached = tokens,
-        Err(failure) if failure.slot_invalidated => slot.cached.clear(),
-        Err(_) => {}
-    }
-}
-
-/// Bytes for parked conversations: at most a quarter of the memory that is free.
-fn parking_bytes(options: &EngineOptions, runner: &RunnerBackend, memory: &HostMemory) -> usize {
-    if !options.prompt_cache || !runner.can_park() {
-        return 0;
-    }
-    let bytes = match options.parking_mib {
-        Some(mib) => mib.saturating_mul(1 << 20),
-        None => (memory.available_bytes().unwrap_or(0) / 4).min(MOST_PARKED_BYTES),
-    };
-    usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
 fn validate_paging_options(
@@ -7340,7 +7420,7 @@ impl Engine {
             }
         }
         let mut deepseek_runtime: Option<DeepSeekRuntime> = None;
-        let (runners, mut backend_label) = if deepseek_v41 {
+        let (mut runners, mut backend_label) = if deepseek_v41 {
             let dcfg = deepseek_cfg.as_ref().expect("deepseek config built above");
             let companion = if !extras.no_engram && dcfg.table_attached {
                 opened_companion.as_ref()
@@ -7704,7 +7784,9 @@ impl Engine {
             vision: vision_summary,
             memory: Some(memory_plan),
         };
-        let parking = parking_bytes(&options, &runners[0], &HostMemory::query());
+        let (kept, kept_warning) =
+            open_kept(&options, &mut runners[0], fingerprint, &HostMemory::query());
+        let parking = Arc::new(Parking::new(kept));
         let slots: Vec<Arc<Mutex<RunnerBackend>>> = runners
             .into_iter()
             .map(|runner| Arc::new(Mutex::new(runner)))
@@ -7722,6 +7804,8 @@ impl Engine {
             clear_epoch: 0,
             sync_persist_inflight: 0,
             worker_exited: false,
+            unkept: vec![None; slot_count],
+            copying: None,
             #[cfg(test)]
             acquire_waiters: 0,
             #[cfg(test)]
@@ -7732,7 +7816,7 @@ impl Engine {
             clear_waiters: 0,
         }));
         let pool_cv = Arc::new(Condvar::new());
-        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let warnings = Arc::new(Mutex::new(Vec::from_iter(kept_warning)));
         let persistence = match (&options.prompt_cache_dir, options.prompt_cache) {
             (Some(dir), true) => {
                 let context = Arc::new(PersistenceContext {
@@ -7780,6 +7864,9 @@ impl Engine {
             }
             _ => None,
         };
+        let keeper = options.disk_cache.as_ref().and_then(|disk| {
+            Keeper::start(&slots, &pool, &pool_cv, &parking, &warnings, disk.worth)
+        });
         let keep_host_guard = offload_tier.is_some() || dense_tier.is_some();
         let inner = Inner {
             slots,
@@ -7790,7 +7877,8 @@ impl Engine {
             reserved,
             fingerprint,
             prompt_cache_dir: options.prompt_cache_dir.clone(),
-            parking: crate::parking::Parking::new(parking),
+            parking,
+            keeper,
             warnings,
             tokenizer,
             config,
@@ -8042,7 +8130,7 @@ impl Engine {
         (0..self.inner.slots.len())
             .map(|i| SlotStatus {
                 id: i,
-                busy: pool.busy[i],
+                busy: pool.busy[i] && pool.copying != Some(i),
                 cached_tokens: pool.cache_tokens[i].len(),
             })
             .collect()
@@ -8051,6 +8139,15 @@ impl Engine {
     /// Handles to this model: the memory is free again when the last one is dropped.
     pub fn handles(&self) -> usize {
         Arc::strong_count(&self.inner)
+    }
+
+    /// Write what was read to the disk without waiting for a pause, see
+    /// [`EngineOptions::disk_cache`]. Call it before the program ends if handles to this
+    /// model may be left.
+    pub fn keep_now(&self) {
+        if let Some(keeper) = &self.inner.keeper {
+            keeper.keep_now();
+        }
     }
 
     /// Conversations that wait in the main memory for a slot.
@@ -8079,7 +8176,7 @@ impl Engine {
     /// prevents slot operations from requeueing old-epoch autosaves after a clear starts or
     /// finishes. The epoch is also released by an RAII guard if the clear panics.
     pub fn clear_prompt_cache(&self) {
-        self.inner.parking.clear();
+        self.inner.parking.kept.clear();
         if self.inner.persistence.is_none() && self.inner.prompt_cache_dir.is_none() {
             let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
             for tokens in pool.cache_tokens.iter_mut() {
@@ -8496,6 +8593,7 @@ impl Engine {
         let starts_in_reasoning =
             crate::chat::rendered_chat_starts_in_reasoning(&prompt, opts.add_generation_prompt);
         Ok(crate::chat::RenderedChat {
+            beginnings: crate::chat::beginnings_of(&prompt, messages),
             prompt,
             starts_in_reasoning,
         })
@@ -8656,15 +8754,20 @@ impl Engine {
 
         let mut slot = acquire_slot(inner, &prompt_ids);
         let mut reading = None;
+        let mut stops_at = Vec::new();
         if vision.is_some() {
             // Image-conditioned KV state depends on the embeddings, not just
             // the token ids: never reuse or advertise it for prefix caching.
             slot.uncacheable = true;
-        } else if inner.prompt_cache && inner.parking.stats().limit_bytes > 0 {
+            if inner.parking.kept.is_on() {
+                let tokens = std::mem::take(&mut slot.cached);
+                let _ = keep_conversation(&inner.parking.kept, slot.runner_mut(), &tokens);
+            }
+        } else if inner.parking.kept.is_on() {
             let have = common_prefix_len(&slot.cached, &prompt_ids);
             let cancelled = || cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed));
             reading = Some(inner.parking.read(&prompt_ids, have, cancelled));
-            change_conversation(&mut slot, &prompt_ids);
+            stops_at.extend(change_conversation(&mut slot, &prompt_ids));
         }
         let mut look = (inner.speculative != SpeculativeMode::Off
             && slot.runner_mut().supports_lookahead())
@@ -8735,6 +8838,43 @@ impl Engine {
                 rope_positions = batch.rope_positions(prompt_ids.len(), positions);
             }
             slot.make_room(prompt_ids.len() + limit.min(DECODE_ROOM))?;
+            let kept = &inner.parking.kept;
+            let state = reading.is_some() && {
+                let state = slot.runner_mut().keeps(|slot| slot.has_state());
+                state == Some(true)
+            };
+            if state && prompt_ids.len() - reused >= FEWEST_TOKENS {
+                for &end in &req.beginnings {
+                    let beginning = req.prompt.get(..end).unwrap_or_default();
+                    let beginning = tok.encode_raw(beginning);
+                    stops_at.push(common_prefix_len(&beginning, &prompt_ids));
+                }
+            }
+            stops_at.retain(|&at| {
+                let new = || kept.find(&prompt_ids[..at]).tokens < at;
+                at >= reused.max(FEWEST_TOKENS) && at < prompt_ids.len() && new()
+            });
+            stops_at.sort_unstable();
+            stops_at.dedup();
+            let shared = std::cell::RefCell::new(stops_at.clone());
+            let more = || {
+                let more = reading.as_ref()?.wanted().filter(|_| state)?;
+                let mut shared = shared.borrow_mut();
+                if !shared.contains(&more) {
+                    shared.push(more);
+                }
+                Some(more)
+            };
+            let mut stops = Stops {
+                at: stops_at,
+                at_the_tail: state,
+                more: &more,
+                arrived: &mut |runner, at| {
+                    let shared = shared.borrow().contains(&at);
+                    // Without it, others read these tokens themselves.
+                    let _ = runner.keeps(|slot| kept.keep(slot, &prompt_ids[..at], &[at], shared));
+                },
+            };
             let last = slot.runner_mut().prefill_unless(
                 is_cancelled,
                 tail,
@@ -8742,6 +8882,7 @@ impl Engine {
                 &embed_pairs,
                 &rope_positions,
                 vision.map_or(&[], |batch| &batch.router_bias),
+                &mut stops,
             )?;
             let done = slot.runner_ref().position();
             // A cancelled prompt may even have lost some of the reused tokens.
@@ -8758,10 +8899,10 @@ impl Engine {
             }
             // Others wait for the beginning of this prompt.
             let wanted = reading.as_ref().and_then(crate::parking::Reading::wanted);
-            if let Some(count) = wanted.filter(|&count| count <= done) {
-                if let Ok(cache) = slot.runner_mut().snapshot_kv_prefix(count) {
-                    inner.parking.share(prompt_ids[..count].to_vec(), cache);
-                }
+            if let Some(count) = wanted.filter(|&count| count <= done && !state) {
+                let beginning = &prompt_ids[..count];
+                let keep = |slot: &mut dyn Keeps| kept.keep(slot, beginning, &[count], true);
+                let _ = slot.runner_mut().keeps(keep);
             }
             drop(reading.take());
             if !cancelled && limit > 1 && spec_mode == SpeculativeMode::Draft {
@@ -8775,6 +8916,11 @@ impl Engine {
         }
         let prompt_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let prompt_tokens = prompt_ids.len();
+        if !cancelled {
+            inner
+                .parking
+                .note_reading(prompt_tokens - reused, prompt_ms);
+        }
 
         // --- Decode state ---
         let stop_ids: Vec<u32> = {
@@ -9841,6 +9987,7 @@ mod tests {
                 draft_max: DEFAULT_DRAFT_MAX,
                 prompt_cache_dir,
                 parking_mib: None,
+                disk_cache: None,
                 kv_page_dir: None,
                 kv_pool_mib: None,
                 kv_page_kib: None,
@@ -10014,6 +10161,7 @@ mod tests {
 
     fn tiny_request(tokens: Vec<u32>) -> GenerateRequest {
         GenerateRequest {
+            beginnings: Vec::new(),
             prompt: String::new(),
             prompt_tokens: Some(tokens),
             params: SamplingParams::greedy(4),
@@ -10449,9 +10597,15 @@ mod tests {
             looks.set(looks.get() + 1);
             looks.get() >= 5
         };
+        let mut no_stops = Stops {
+            at: Vec::new(),
+            at_the_tail: false,
+            more: &|| None,
+            arrived: &mut |_, _| {},
+        };
         let logits = slot
             .runner_mut()
-            .prefill_unless(stop_at_fifth_look, &prompt, 0, &[], &[], &[])
+            .prefill_unless(stop_at_fifth_look, &prompt, 0, &[], &[], &[], &mut no_stops)
             .unwrap();
         assert!(logits.is_none() && looks.get() == 5);
         let done = slot.runner_ref().position();
@@ -10460,7 +10614,7 @@ mod tests {
         let rest = &prompt[done..];
         let pieces = slot
             .runner_mut()
-            .prefill_unless(|| false, rest, done, &[], &[], &[])
+            .prefill_unless(|| false, rest, done, &[], &[], &[], &mut no_stops)
             .unwrap();
         drop(slot);
         let whole = load();
@@ -12507,6 +12661,7 @@ mod tests {
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: Some(cache_dir.clone()),
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -13590,6 +13745,7 @@ mod tests {
                 draft_max: DEFAULT_DRAFT_MAX,
                 prompt_cache_dir: None,
                 parking_mib: None,
+                disk_cache: None,
                 kv_page_dir: Some(page_dir.clone()),
                 kv_pool_mib: Some(1),
                 kv_page_kib: None,
@@ -13647,6 +13803,7 @@ mod tests {
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: Some(auto_dir.clone()),
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: Some(page_dir),
             kv_pool_mib: Some(1),
             kv_page_kib: Some(4),
@@ -13776,6 +13933,7 @@ mod tests {
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: Some(page_dir.clone()),
             kv_pool_mib: Some(1),
             kv_page_kib: None,
@@ -13823,6 +13981,7 @@ mod tests {
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: Some(page_dir),
             kv_pool_mib: Some(1),
             kv_page_kib: None,
@@ -13874,6 +14033,7 @@ mod tests {
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -13894,6 +14054,7 @@ mod tests {
 
     pub(super) fn moe_request(tokens: Vec<u32>, max_tokens: usize) -> GenerateRequest {
         GenerateRequest {
+            beginnings: Vec::new(),
             prompt: String::new(),
             prompt_tokens: Some(tokens),
             params: SamplingParams {
@@ -14572,6 +14733,7 @@ mod tests {
         let model = temp_test_path("dense-host-tier.gguf");
         write_tiny_llama_model(&model);
         let req = GenerateRequest {
+            beginnings: Vec::new(),
             prompt: String::new(),
             prompt_tokens: Some(vec![1, 2, 3, 4]),
             params: SamplingParams {

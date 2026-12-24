@@ -36,6 +36,7 @@ use wgpu::util::DeviceExt;
 use crate::gpu::{create_gpu_device, QUANT_SEGMENTS_WGSL};
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::keeps::{InVram, Marks, Rows};
 use crate::lookahead::{Draft, Speculation, SpeculativeRunner};
 use crate::prompt_images::PromptImages;
 use crate::qwen4exp::config::{Qwen4ExpConfig, Qwen4ExpGpuLayout, HC_STREAMS, PLE_LAYER};
@@ -3585,9 +3586,6 @@ fn build_scratch(cfg: &Qwen4ExpConfig, draft: bool) -> Result<ScratchOffsets, En
 }
 
 /// GPU/hybrid runner for one sequence slot of Qwen4-35B-A3B.
-/// `committed`, `written` and `draft_pos` of a checkpoint.
-type StateMarks = [usize; 3];
-
 pub struct Qwen4ExpGpuRunner {
     shared: Arc<Qwen4ExpGpuShared>,
     gpu_id: u64,
@@ -3613,7 +3611,7 @@ pub struct Qwen4ExpGpuRunner {
     index_ring: wgpu::Buffer,
     ple_ring: wgpu::Buffer,
     draft_state: wgpu::Buffer,
-    checkpoints: Checkpoints<StateMarks>,
+    checkpoints: Checkpoints,
     images: PromptImages,
     active_experts: wgpu::Buffer,
     batch_experts: wgpu::Buffer,
@@ -3622,6 +3620,73 @@ pub struct Qwen4ExpGpuRunner {
     so: ScratchOffsets,
     fail_next_readback: Cell<bool>,
     fail_next_staging: Cell<bool>,
+}
+
+impl InVram for Qwen4ExpGpuRunner {
+    fn gpu(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.shared.device, &self.shared.queue)
+    }
+
+    fn rows(&self) -> Vec<Rows<'_>> {
+        let cfg = &self.shared.cfg;
+        let half = cfg.kv_dim() as u64 * 2;
+        let keys = cfg.indexer_head_dim as u64 * 2;
+        self.cache
+            .layers
+            .iter()
+            .flat_map(|cache| {
+                [
+                    Rows::new(&cache.k, half),
+                    Rows::new(&cache.v, half),
+                    Rows::of_groups(&cache.pooled, keys, cfg.indexer_compress_ratio),
+                ]
+            })
+            .collect()
+    }
+
+    fn state(&self, _pos: usize, _marks: Marks) -> Vec<(&wgpu::Buffer, u64)> {
+        let state = [
+            &self.gdn_state,
+            &self.index_ring,
+            &self.ple_ring,
+            &self.draft_state,
+        ];
+        state.map(|buffer| (buffer, buffer.size())).to_vec()
+    }
+
+    /// Tokens folded into the recurrent state, one past the last position ever written, and
+    /// what the draft block has seen for certain.
+    fn marks(&self) -> Marks {
+        let seen = if self.ahead.is_empty() {
+            self.draft_pos
+        } else {
+            self.draft_pos.min(self.ahead_from)
+        };
+        [self.committed, self.written, seen].map(|mark| mark as u32)
+    }
+
+    fn checkpoints(&self) -> Option<&Checkpoints> {
+        Some(&self.checkpoints)
+    }
+
+    fn at(&self) -> usize {
+        self.pos
+    }
+
+    fn go_on(&mut self, tokens: &[u32], known: usize, marks: Marks) {
+        self.checkpoints.forget_after(known);
+        if !self.images.is_empty() {
+            self.set_images(PromptImages::default());
+        }
+        self.queued.clear();
+        self.pos = tokens.len();
+        self.tokens = tokens.to_vec();
+        self.set_marks(marks);
+    }
+
+    fn winds_back(&self, pos: usize) -> bool {
+        pos >= self.committed && self.written - pos <= RECENT_POSITIONS
+    }
 }
 
 impl Drop for Qwen4ExpGpuRunner {
@@ -4048,7 +4113,7 @@ impl Qwen4ExpGpuRunner {
             &self.ple_ring,
             &self.draft_state,
         ];
-        let marks = [self.committed, self.written, self.draft_pos];
+        let marks = self.marks();
         self.checkpoints
             .save(&shared.device, &shared.queue, self.pos, &state, marks);
     }
@@ -4060,7 +4125,7 @@ impl Qwen4ExpGpuRunner {
             return Ok(self.pos);
         }
         let mut reached = pos;
-        if pos >= self.committed && self.written - pos <= RECENT_POSITIONS {
+        if self.winds_back(pos) {
             self.checkpoints.forget_after(pos);
             self.draft_pos = self.draft_pos.min(pos);
         } else {
@@ -4082,8 +4147,7 @@ impl Qwen4ExpGpuRunner {
                 return Ok(0);
             };
             reached = saved;
-            [self.committed, self.written, self.draft_pos] = marks;
-            self.ahead.clear();
+            self.set_marks(marks);
         }
         self.pos = reached;
         self.tokens.truncate(reached);
@@ -4091,6 +4155,12 @@ impl Qwen4ExpGpuRunner {
             self.write_rope_positions(pos);
         }
         Ok(reached)
+    }
+
+    /// The state is that of `marks` again.
+    fn set_marks(&mut self, marks: Marks) {
+        [self.committed, self.written, self.draft_pos] = marks.map(|mark| mark as usize);
+        self.ahead.clear();
     }
 
     /// Diagnostics hook: force the next logits/router readback to fail so

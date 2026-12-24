@@ -274,6 +274,7 @@ fn options() -> EngineOptions {
 
 fn greedy_request(tokens: Vec<u32>) -> GenerateRequest {
     GenerateRequest {
+        beginnings: Vec::new(),
         prompt: String::new(),
         prompt_tokens: Some(tokens),
         params: SamplingParams {

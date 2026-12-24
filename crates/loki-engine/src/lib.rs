@@ -46,6 +46,8 @@ mod gpu_stream;
 pub mod grammar;
 pub mod host_cache;
 mod host_experts;
+mod keeps;
+mod kept;
 mod kv_page;
 pub mod lookahead;
 mod math_ops;
@@ -113,7 +115,7 @@ pub use forward::{KvCache, Runner};
 pub use generate::{
     is_own_architecture, validate_deepseek_v41_options, validate_glm5_next_options,
     validate_mimo2_options, validate_minimaxm3_options, validate_muse_options,
-    validate_qwen4exp_options, DeepSeekLoadExtras, Engine, EngineOptions, FinishReason,
+    validate_qwen4exp_options, DeepSeekLoadExtras, DiskCache, Engine, EngineOptions, FinishReason,
     GenerateRequest, GenerationOutput, GenerationStats, LogprobsConfig, ModelInfo, SlotStatus,
     StreamEvent, TokenLogprobEntry, TokenLogprobTop, DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB,
     DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB, DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS,

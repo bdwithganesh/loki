@@ -109,6 +109,15 @@ impl<'a> Resize<'a> {
             }
             require_host_memory(bytes)?;
         }
+        self.create(label, bytes, usage)
+    }
+
+    fn create(
+        &self,
+        label: &str,
+        bytes: u64,
+        usage: wgpu::BufferUsages,
+    ) -> Result<wgpu::Buffer, EngineError> {
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -126,6 +135,19 @@ impl<'a> Resize<'a> {
             ))),
             None => Ok(buffer),
         }
+    }
+
+    /// A buffer of `bytes` for reading results.
+    pub(crate) fn readback(&self, bytes: u64) -> Result<wgpu::Buffer, EngineError> {
+        if bytes > self.device.limits().max_buffer_size {
+            return Err(EngineError::ContextMemory(format!(
+                "a copy of {} exceeds the GPU's limit",
+                gib(bytes)
+            )));
+        }
+        self.create("loki-copy-out", bytes, {
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST
+        })
     }
 
     /// Replace `buffer` by one of `bytes` that starts with the `keep` first bytes
