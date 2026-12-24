@@ -1028,6 +1028,7 @@ fn qwen4exp_synthetic_gpu_runner_matches_cpu() {
 }
 
 #[cfg(feature = "gpu")]
+#[track_caller]
 fn expect_gpu_err(
     res: Result<Arc<loki_engine::qwen4exp::Qwen4ExpGpuShared>, EngineError>,
 ) -> EngineError {

@@ -1958,8 +1958,9 @@ impl GpuShared {
         let mut total_floats: usize = 0;
         let mut alloc = |n: usize| -> Result<u32, String> {
             let off = total_floats;
+            // Some kernels write vec4s.
             total_floats = total_floats
-                .checked_add(n)
+                .checked_add(n.next_multiple_of(4))
                 .ok_or_else(|| "batch activation size overflow".to_string())?;
             if total_floats > u32::MAX as usize {
                 return Err("batch activation scratch exceeds 2^32 floats".to_string());
@@ -1985,7 +1986,7 @@ impl GpuShared {
                 0
             },
             scores: alloc(scores_len)?,
-            logits: alloc(mul(VERIFY_MAX, cfg.n_vocab, "logits")?)?,
+            logits: alloc(mul(VERIFY_MAX, self.logits_step(), "logits")?)?,
         };
         let act_bytes = (total_floats as u64)
             .checked_mul(4)
@@ -3817,8 +3818,9 @@ impl GpuShared {
         let mut total_floats: usize = 0;
         let mut alloc = |n: usize| -> Result<u32, String> {
             let off = total_floats;
+            // Some kernels write vec4s.
             total_floats = total_floats
-                .checked_add(n)
+                .checked_add(n.next_multiple_of(4))
                 .ok_or_else(|| "multi-slot scratch size overflow".to_string())?;
             if total_floats > u32::MAX as usize {
                 return Err("multi-slot scratch exceeds 2^32 floats".to_string());
@@ -3841,7 +3843,7 @@ impl GpuShared {
             ffn_act: alloc(mul(MD_MAX_ROWS, ff, "ffn_act")?)?,
             ffn_out: alloc(mul(MD_MAX_ROWS, e, "ffn_out")?)?,
             scores: alloc(scores_len)?,
-            logits: alloc(mul(MD_MAX_ROWS, vocab, "logits")?)?,
+            logits: alloc(mul(MD_MAX_ROWS, self.logits_step(), "logits")?)?,
         };
         let act_bytes = (total_floats as u64)
             .checked_mul(4)
@@ -4536,6 +4538,32 @@ impl GpuShared {
         pass.dispatch_workgroups(gx.max(1), gy.max(1), gz.max(1));
     }
 
+    /// Floats between the logits of two tokens that a kernel for several computes.
+    fn logits_step(&self) -> usize {
+        match self.weight_format {
+            // `stored_matrix.wgsl` writes four rows at once.
+            GpuWeightFormat::Auto => self.cfg.n_vocab.next_multiple_of(4),
+            _ => self.cfg.n_vocab,
+        }
+    }
+
+    /// Copy the logits of `rows` tokens from a buffer and the float in it where they
+    /// begin, and leave out what is between them.
+    fn copy_logits(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        (from, at): (&wgpu::Buffer, u32),
+        to: &wgpu::Buffer,
+        rows: usize,
+    ) {
+        let bytes = self.cfg.n_vocab as u64 * 4;
+        let step = self.logits_step() as u64 * 4;
+        for row in 0..rows as u64 {
+            let source = u64::from(at) * 4 + row * step;
+            encoder.copy_buffer_to_buffer(from, source, to, row * bytes, bytes);
+        }
+    }
+
     /// Read `rows` logits rows from the multi-slot staging buffer, applying
     /// logit scale / softcap to each row.
     fn read_md_logits(&self, md: &MdResources, rows: usize) -> Result<Vec<f32>, String> {
@@ -4653,13 +4681,7 @@ impl GpuShared {
             }
         }
         let n_vocab = self.cfg.n_vocab;
-        encoder.copy_buffer_to_buffer(
-            &md.act,
-            md.logits_off as u64 * 4,
-            &md.staging,
-            0,
-            (rows * n_vocab * 4) as u64,
-        );
+        self.copy_logits(&mut encoder, (&md.act, md.logits_off), &md.staging, rows);
         self.queue.submit(Some(encoder.finish()));
         let all = self.read_md_logits(md, rows)?;
         let mut out = Vec::with_capacity(rows);
@@ -5938,14 +5960,8 @@ impl GpuRunner {
             for op in &batch.ops_head {
                 Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
             }
-            let bytes = (b * n_vocab * 4) as u64;
-            encoder.copy_buffer_to_buffer(
-                &batch.act,
-                batch.logits_off as u64 * 4,
-                &self.staging,
-                0,
-                bytes,
-            );
+            let logits = (&batch.act, batch.logits_off);
+            shared.copy_logits(&mut encoder, logits, &self.staging, b);
             shared.queue.submit(Some(encoder.finish()));
         }
         let logits = self.read_logits_rows(b)?;
@@ -6029,14 +6045,8 @@ impl GpuRunner {
                 for op in &batch.ops_head {
                     Self::encode_batch_op(encoder, &shared, op, batch, b);
                 }
-                let bytes = (b * n_vocab * 4) as u64;
-                encoder.copy_buffer_to_buffer(
-                    &batch.act,
-                    batch.logits_off as u64 * 4,
-                    &self.staging,
-                    0,
-                    bytes,
-                );
+                let logits = (&batch.act, batch.logits_off);
+                shared.copy_logits(encoder, logits, &self.staging, b);
             };
             let mut lock = paged.lock();
             let resident = lock.resident_mode_fits(paged.gpu_layers, last_pos);
@@ -7221,6 +7231,40 @@ mod tests {
         }
         assert!(checked > 100, "only {checked} shaders found");
     }
+
+    /// A GPU may write a whole vector where a shader writes one component of it. Metal
+    /// does, so that two workgroups undid what the other one had written.
+    #[test]
+    fn shaders_write_whole_vectors_to_buffers() {
+        let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+        for file in std::fs::read_dir(shaders).unwrap() {
+            let path = file.unwrap().path();
+            let source = std::fs::read_to_string(&path).unwrap();
+            let buffers: Vec<&str> = source
+                .lines()
+                .filter(|line| line.contains("read_write>") && line.contains("array<vec4"))
+                .filter_map(|line| line.split_once("read_write>")?.1.split(':').next())
+                .map(str::trim)
+                .collect();
+            for (number, line) in source.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default().trim();
+                let Some((target, _)) = code.split_once(" = ") else {
+                    continue;
+                };
+                let component = target.contains("][") || target.contains("].");
+                let written = target.split('[').next().unwrap_or_default();
+                // One workgroup writes all four rows of a vector there.
+                let known = path.ends_with("muse_gemv.wgsl");
+                assert!(
+                    known || !component || !buffers.contains(&written),
+                    "{}:{}: `{code}` writes a part of a vector",
+                    path.display(),
+                    number + 1
+                );
+            }
+        }
+    }
+
     #[test]
     fn row_grid_maps_every_row_once() {
         for &(rows, expected_gx, expected_gy) in &[

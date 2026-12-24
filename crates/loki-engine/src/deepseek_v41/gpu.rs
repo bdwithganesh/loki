@@ -5155,7 +5155,8 @@ mod tests {
             .zip(lg.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(diff < 1e-4, "quant rewind diff {diff}");
+        let diff = relative(diff, &lc);
+        assert!(diff < 1e-5, "quant rewind relative diff {diff}");
     }
 
     /// Another turn of a conversation continues from the last checkpoint that it

@@ -49,15 +49,11 @@ fn collect(at: u32, t: u32) -> vec4<f32> {
     return sum;
 }
 
-// Rows `4 quad .. 4 quad + 4` of a result of `rows` rows at `out`.
-fn store(out: u32, quad: u32, rows: u32, value: vec4<f32>) {
-    for (var r: u32 = 0u; r < 4u; r = r + 1u) {
-        let row = quad * 4u + r;
-        if (row < rows) {
-            let at = out + row;
-            X[at >> 2u][at & 3u] = value[r];
-        }
-    }
+// Rows `4 quad .. 4 quad + 4` of the result at `out`, a multiple of 4. After the last
+// row there may be padding: to write a single component is no way out, since a GPU may
+// write all four then, and undo what another workgroup does.
+fn store(out: u32, quad: u32, value: vec4<f32>) {
+    X[out / 4u + quad] = value;
 }
 
 fn bias(offset: u32, quad: u32, rows: u32) -> vec4<f32> {
@@ -126,7 +122,9 @@ fn main(
     workgroupBarrier();
     if (lane < count) {
         let value = collect(0u, lane) + bias(p.bias_off, quad, p.rows);
-        store(p.out_off + (first + lane) * p.rows, quad, p.rows, value);
+        // Only the vocabulary may have an odd size.
+        let step = (p.rows + 3u) / 4u * 4u;
+        store(p.out_off + (first + lane) * step, quad, value);
     }
 }
 
@@ -172,7 +170,7 @@ fn main(
     workgroupBarrier();
     if (lane < count) {
         let value = collect(0u, lane) + bias(bias_off, quad, rows);
-        store(out + (first + lane) * rows, quad, rows, value);
+        store(out + (first + lane) * rows, quad, value);
     }
 }
 
@@ -199,7 +197,7 @@ fn main(
     if (lane < count) {
         let gate = collect(0u, lane);
         let value = gate / (vec4<f32>(1.0) + exp(-gate)) * collect(1u, lane);
-        store(p.out_off + (first + lane) * p.rows, quad, p.rows, value);
+        store(p.out_off + (first + lane) * p.rows, quad, value);
     }
 }
 

@@ -3340,10 +3340,12 @@ mod tests {
 
     #[test]
     fn error_scopes_capture_validation_errors_and_clean_ops() {
-        let Ok((_, device, queue)) = crate::gpu::test_shared_device() else {
+        // A device of its own, since the scopes would also be those of all other tests.
+        let Some(gpu) = crate::gpu_headless::open() else {
             eprintln!("skipping error_scopes_capture_validation_errors_and_clean_ops: no usable wgpu adapter");
             return;
         };
+        let (device, queue) = (Arc::new(gpu.device), gpu.queue);
         let scopes = DeviceErrorScopes::new(&device);
         let src = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("muse-test-src"),

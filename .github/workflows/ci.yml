@@ -1,8 +1,8 @@
 name: CI
 
-# Builds and tests on every system that Loki supports. The runners have no GPU, so
-# the GPU tests skip themselves here; run `cargo test --release` on a computer with
-# one before changing shaders.
+# Builds and tests on every system that Loki supports. Only the macOS runner has a
+# GPU; the GPU tests skip themselves on the others. Run `cargo test --release` on a
+# computer with one before changing shaders.
 
 on:
   push:
@@ -19,6 +19,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
   # Faster to build than the settings for releases, and nearly as fast to run.
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"

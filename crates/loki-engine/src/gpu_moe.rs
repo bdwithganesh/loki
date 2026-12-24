@@ -4091,8 +4091,13 @@ mod tests {
 
     pub(super) fn assert_bits_eq(a: &[f32], b: &[f32], what: &str) {
         assert_eq!(a.len(), b.len(), "{what}: length");
+        // Every kernel is compiled on its own, and the compiler of Metal decides in each
+        // one anew which products and sums become a single operation.
+        let same = |x: f32, y: f32| {
+            x.to_bits() == y.to_bits() || (cfg!(target_os = "macos") && (x - y).abs() < 1e-5)
+        };
         for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
-            if x.to_bits() != y.to_bits() {
+            if !same(*x, *y) {
                 panic!(
                     "{what}: logit {i} differs: {x:?} ({:#010x}) vs {y:?} ({:#010x})",
                     x.to_bits(),
