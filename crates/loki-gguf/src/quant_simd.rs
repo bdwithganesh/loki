@@ -82,6 +82,7 @@ fn avx512_caps() -> bool {
 fn backend_cpu_supported(backend: SimdBackend) -> bool {
     match backend {
         SimdBackend::Scalar => true,
+        SimdBackend::Neon => false,
         SimdBackend::Avx2 => avx2_caps(),
         SimdBackend::Avx512 => avx512_caps(),
     }
@@ -237,7 +238,7 @@ fn avx2_type_supported(ty: GgmlType) -> bool {
 
 fn type_supported_for_resolved_backend(backend: SimdBackend, ty: GgmlType) -> bool {
     match backend {
-        SimdBackend::Scalar => false,
+        SimdBackend::Scalar | SimdBackend::Neon => false,
         SimdBackend::Avx2 => avx2_type_supported(ty),
         SimdBackend::Avx512 => crate::quant_simd_avx512::supports(ty),
     }
@@ -246,7 +247,7 @@ fn type_supported_for_resolved_backend(backend: SimdBackend, ty: GgmlType) -> bo
 #[cfg(test)]
 fn dot_supported_for(backend: SimdBackend, ty: GgmlType) -> bool {
     match backend {
-        SimdBackend::Scalar => false,
+        SimdBackend::Scalar | SimdBackend::Neon => false,
         SimdBackend::Avx2 => backend_cpu_supported(SimdBackend::Avx2) && avx2_type_supported(ty),
         SimdBackend::Avx512 => {
             backend_cpu_supported(SimdBackend::Avx512) && crate::quant_simd_avx512::supports(ty)
@@ -273,7 +274,7 @@ unsafe fn dispatch_dot(backend: SimdBackend, ty: GgmlType, row: &[u8], x: &[f32]
     debug_assert_eq!(x.len() % ty.block_size(), 0);
     debug_assert_eq!(row.len(), x.len() / ty.block_size() * ty.type_size());
     match backend {
-        SimdBackend::Scalar => None,
+        SimdBackend::Scalar | SimdBackend::Neon => None,
         SimdBackend::Avx512 => crate::quant_simd_avx512::try_dot(ty, row, x),
         SimdBackend::Avx2 => try_dot_avx2(ty, row, x),
     }
@@ -346,7 +347,7 @@ fn dequant_type_supported(ty: GgmlType) -> bool {
 #[cfg(test)]
 fn dequant_supported_for(backend: SimdBackend, ty: GgmlType) -> bool {
     match backend {
-        SimdBackend::Scalar => false,
+        SimdBackend::Scalar | SimdBackend::Neon => false,
         SimdBackend::Avx2 => backend_cpu_supported(SimdBackend::Avx2) && dequant_type_supported(ty),
         SimdBackend::Avx512 => {
             backend_cpu_supported(SimdBackend::Avx512)
@@ -378,7 +379,7 @@ fn dispatch_dequant(backend: SimdBackend, ty: GgmlType, row: &[u8], out: &mut [f
     }
     unsafe {
         match backend {
-            SimdBackend::Scalar => return false,
+            SimdBackend::Scalar | SimdBackend::Neon => return false,
             SimdBackend::Avx512 => return crate::quant_simd_avx512::dequantize_row(ty, row, out),
             SimdBackend::Avx2 => match ty {
                 GgmlType::Q4_0 => dequant_q4_0(row, out),
@@ -2901,7 +2902,7 @@ mod tests {
             let auto_label = match auto {
                 SimdBackend::Avx512 => "avx512",
                 SimdBackend::Avx2 => "avx2",
-                SimdBackend::Scalar => "scalar",
+                SimdBackend::Scalar | SimdBackend::Neon => "scalar",
             };
             println!(
                 "| {} | {:.1} | {:.1} | {:.1} | {} | {} | {} | {} | {} |",

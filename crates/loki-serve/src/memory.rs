@@ -31,59 +31,7 @@ fn mib(bytes: u64) -> u64 {
 
 /// Total physical host RAM in bytes when it can be queried.
 pub fn physical_memory_bytes() -> Option<u64> {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct MemoryStatusEx {
-            dw_length: u32,
-            dw_memory_load: u32,
-            ull_total_phys: u64,
-            ull_avail_phys: u64,
-            ull_total_page_file: u64,
-            ull_avail_page_file: u64,
-            ull_total_virtual: u64,
-            ull_avail_virtual: u64,
-            ull_avail_extended_virtual: u64,
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
-        }
-        let mut status = MemoryStatusEx {
-            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
-            dw_memory_load: 0,
-            ull_total_phys: 0,
-            ull_avail_phys: 0,
-            ull_total_page_file: 0,
-            ull_avail_page_file: 0,
-            ull_total_virtual: 0,
-            ull_avail_virtual: 0,
-            ull_avail_extended_virtual: 0,
-        };
-        // SAFETY: `status` is a properly initialized, correctly sized
-        // MEMORYSTATUSEX buffer owned for the duration of the call.
-        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
-        if ok != 0 && status.ull_total_phys > 0 {
-            Some(status.ull_total_phys)
-        } else {
-            None
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-                return kb.checked_mul(1024);
-            }
-        }
-        None
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        None
-    }
+    loki_formats::memory::HostMemory::cached().total_bytes()
 }
 
 /// Result of evaluating a hosting configuration against physical RAM.

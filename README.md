@@ -102,7 +102,7 @@ and what bounds them is in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 
 | You have | What to expect |
 |---|---|
-| No graphics card | Everything runs on the processor, with kernels for AVX-512, AVX2 and plain Rust for the rest, ARM included. An 8B model needs about 6 GB of free memory. The largest models run too, but slowly. |
+| No graphics card | Everything runs on the processor, with kernels for AVX-512, AVX2 and ARM, and plain Rust for the rest. An 8B model needs about 6 GB of free memory. The largest models run too, but slowly. |
 | A graphics unit inside the processor | Loki measures it against the cores once and takes whichever is faster. |
 | A card with 4 to 6 GB | An 8B model is divided between card and processor: 21 tokens/s with 4 GB of video memory and 36 with 5.5 GB, measured with that limit on the RTX 4080. |
 | A card with 8 to 12 GB | 8B models run completely on the card, with room for a long context. |

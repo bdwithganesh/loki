@@ -92,6 +92,13 @@ first one of a few hundred tokens (two runs for the new version):
 | Qwen2.5-0.5B, about 1200 tokens | 81 | 589 |
 | Qwen3-8B, about 1200 tokens | 17.5 | 105 |
 
+| Processor with four ARM cores (Neoverse N2, a GitHub runner) | Before the ARM kernels | Now |
+|---|---:|---:|
+| SmolLM2-135M, reading a prompt | 480 | 593 |
+| SmolLM2-135M, generating | 40 | 60 |
+| Qwen3-0.6B, reading a prompt | 60 | 130 |
+| Qwen3-0.6B, generating | 13.4 | 18.2 |
+
 Where it came from:
 
 1. **Whole matrices instead of one vector after the other.** A prompt goes through the layers in
@@ -122,6 +129,8 @@ Ideas that could still help, none of them built yet:
 - integer dot products and cooperative matrices, which WebGPU's shader language does not offer yet
 - one shared prefix for several conversations
 - a cache in 8 bits for the models with an engine of their own
+- products of bytes for `Q8_0` and the other formats with small blocks on ARM, and the matrix
+  instructions of newer ARM processors
 
 ## Older recorded runs
 

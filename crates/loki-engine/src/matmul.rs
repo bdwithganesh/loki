@@ -1,8 +1,6 @@
 //! Dense `f32` matrix product for the vision tower.
 
-use loki_gguf::quant::simd_backend;
-#[cfg(target_arch = "x86_64")]
-use loki_gguf::quant::SimdBackend;
+use loki_gguf::quant::{simd_backend, SimdBackend};
 
 /// Destination of [`products`]: value `(row, input)` is `row * row_stride +
 /// input * input_stride` values behind the pointer.
@@ -43,6 +41,8 @@ pub(crate) unsafe fn products(rows: &[f32], inputs: &[f32], cols: usize, out: Ou
         SimdBackend::Avx512 => products_avx512(rows, inputs, cols, out),
         #[cfg(target_arch = "x86_64")]
         SimdBackend::Avx2 => products_avx2(rows, inputs, cols, out),
+        #[cfg(target_arch = "aarch64")]
+        SimdBackend::Neon => products_neon(rows, inputs, cols, out),
         _ => tiles::<1, 1>(rows, inputs, cols, out, [scalar; 4]),
     }
 }
@@ -175,6 +175,50 @@ unsafe fn kernel_avx2<const R: usize, const I: usize>(
             let mut lanes = [0f32; 8];
             _mm256_storeu_ps(lanes.as_mut_ptr(), *sum);
             let mut sum: f32 = lanes.iter().sum();
+            for c in whole..cols {
+                sum += *rows.add(r * cols + c) * *inputs.add(i * cols + c);
+            }
+            *out.at(r, i).ptr = sum;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn products_neon(rows: &[f32], inputs: &[f32], cols: usize, out: Output) {
+    let kernels: [Kernel; 4] = [
+        kernel_neon::<4, 4>,
+        kernel_neon::<4, 1>,
+        kernel_neon::<1, 4>,
+        kernel_neon::<1, 1>,
+    ];
+    tiles::<4, 4>(rows, inputs, cols, out, kernels)
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn kernel_neon<const R: usize, const I: usize>(
+    rows: *const f32,
+    inputs: *const f32,
+    cols: usize,
+    out: Output,
+) {
+    use std::arch::aarch64::*;
+    let mut sums = [[vdupq_n_f32(0.0); I]; R];
+    let whole = cols / 4 * 4;
+    for c in (0..whole).step_by(4) {
+        let mut row = [vdupq_n_f32(0.0); R];
+        for (r, row) in row.iter_mut().enumerate() {
+            *row = vld1q_f32(rows.add(r * cols + c));
+        }
+        for i in 0..I {
+            let input = vld1q_f32(inputs.add(i * cols + c));
+            for r in 0..R {
+                sums[r][i] = vfmaq_f32(sums[r][i], row[r], input);
+            }
+        }
+    }
+    for (r, sums) in sums.iter().enumerate() {
+        for (i, sum) in sums.iter().enumerate() {
+            let mut sum = vaddvq_f32(*sum);
             for c in whole..cols {
                 sum += *rows.add(r * cols + c) * *inputs.add(i * cols + c);
             }

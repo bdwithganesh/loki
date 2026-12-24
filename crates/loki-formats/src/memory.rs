@@ -485,7 +485,80 @@ fn query_host_memory() -> HostMemory {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// What the system can hand out is all but the memory of programs, of the kernel and of
+/// the compressor: pages of files go when they are needed, like on Linux.
+#[cfg(target_os = "macos")]
+fn query_host_memory() -> HostMemory {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+
+    /// `vm_statistics64` of the system headers.
+    #[repr(C, align(8))]
+    #[derive(Default)]
+    struct VmStatistics {
+        free: u32,
+        active: u32,
+        inactive: u32,
+        wired: u32,
+        events: [u64; 9],
+        purgeable: u32,
+        speculative: u32,
+        compressor_events: [u64; 4],
+        compressor: u32,
+        throttled: u32,
+        external: u32,
+        internal: u32,
+        uncompressed_in_compressor: u64,
+    }
+    const HOST_VM_INFO64: c_int = 4;
+    extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            old: *mut c_void,
+            old_len: *mut usize,
+            new: *mut c_void,
+            new_len: usize,
+        ) -> c_int;
+        fn mach_host_self() -> u32;
+        fn host_statistics64(host: u32, flavor: c_int, info: *mut i32, count: *mut u32) -> c_int;
+    }
+    let number = |name: &CStr| {
+        let (mut value, mut len) = (0u64, size_of::<u64>());
+        // SAFETY: the system writes at most `len` bytes to `value`. Shorter integers fill
+        // the lower bytes, as all of these computers are little-endian.
+        let failed = unsafe {
+            sysctlbyname(
+                name.as_ptr(),
+                std::ptr::from_mut(&mut value).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (failed == 0 && value > 0).then_some(value)
+    };
+    let Some(total) = number(c"hw.memsize") else {
+        return HostMemory::default();
+    };
+    let mut pages = VmStatistics::default();
+    let mut count = (size_of::<VmStatistics>() / size_of::<i32>()) as u32;
+    // SAFETY: the system writes at most `count` integers to `pages`.
+    let failed = unsafe {
+        let host = mach_host_self();
+        let to = std::ptr::from_mut(&mut pages).cast();
+        host_statistics64(host, HOST_VM_INFO64, to, &mut count)
+    };
+    let available = number(c"hw.pagesize").filter(|_| failed == 0).map(|page| {
+        let programs = u64::from(pages.internal.saturating_sub(pages.purgeable));
+        let used = programs + u64::from(pages.wired) + u64::from(pages.compressor);
+        total.saturating_sub(used * page)
+    });
+    HostMemory {
+        total_bytes: Some(total),
+        available_bytes: available.filter(|&bytes| bytes > 0),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn query_host_memory() -> HostMemory {
     HostMemory::default()
 }

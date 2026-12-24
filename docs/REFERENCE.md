@@ -126,7 +126,9 @@ uses a metadata-only PyTorch view (no storage decompression or tensor gathers). 
   concrete choice). AVX-512 bit-exact dequantize-row wideners (`Q4_0`/`Q5_0`/`Q8_0`/`Q4_K`/`Q6_K`,
   1.49–2.31× microbench) serve the batched row-reuse path, which also has an AVX-512 f32 batch-dot
   variant (near parity with AVX2 on Zen 4; no standalone prefill speedup is claimed from it). Only
-  `I64`/`F64` remain scalar, and non-x86_64 or non-AVX2+FMA hosts use the portable scalar fallback.
+  `I64`/`F64` remain scalar. 64-bit ARM has **NEON** kernels for `F32`/`F16`/`BF16`, `Q4_0`–`Q8_0`,
+  `Q2_K`–`Q6_K`, `IQ4_NL`/`IQ4_XS` and `MXFP4`, and dot products of bytes for all formats with blocks of
+  256 values where the processor has them. Everything else uses the portable scalar fallback.
   See [docs/CPU_AVX512.md](CPU_AVX512.md) for design, per-type coverage, auto/forced policy,
   and benchmarks. Rayon is used only for large projections such as the vocabulary head.
 - **GPU inference (pure Rust, wgpu + WGSL)** for dense `llama`/`mistral`/`qwen2`/`qwen3` models:

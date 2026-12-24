@@ -26,6 +26,7 @@ The first release.
   [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 - Weights stay quantized on the GPU, so a model needs about as much video memory as its file.
 - A GPU inside the processor is only used if it is faster than the cores.
+- The processor has kernels for AVX-512, AVX2 and 64-bit ARM.
 
 ### Fixed before the release
 
@@ -34,3 +35,4 @@ These bugs were in earlier versions of the `master` branch:
 - the output head of Qwen4 was wrong on the GPU
 - long prompts of large models could make Windows reset the GPU
 - budgets for video memory ignored how much the driver really grants
+- work that kept a GPU busy for more than five seconds gave wrong results without an error

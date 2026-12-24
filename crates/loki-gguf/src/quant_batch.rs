@@ -11,12 +11,18 @@
 //! rounding of `f32` sums. An integer product of two such vectors takes half the
 //! instructions and half the memory traffic of a floating-point one.
 //!
-//! Every instruction set gives the same result bit for bit.
+//! Every instruction set gives the same result bit for bit, except for ARM processors
+//! with dot products of bytes: they take the weights as bytes with an integer step per
+//! group, and the vectors as two bytes per value (module `bytes`). That is as exact, and
+//! rounds the sums of the blocks in another order.
 
 use crate::quant::{f16_to_f32, GgmlType, QuantError};
 use crate::quant_tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
 };
+
+#[cfg(any(target_arch = "aarch64", test))]
+mod bytes;
 
 /// Rows that are decoded and multiplied together.
 pub const BATCH_ROWS: usize = 4;
@@ -116,6 +122,8 @@ pub struct BatchScratch {
     rows: Vec<Line<i16, 32>>,
     scales: Vec<Scales>,
     sums: Vec<Line<f32, 16>>,
+    #[cfg(target_arch = "aarch64")]
+    bytes: bytes::Scratch,
 }
 
 /// The number of vectors from which on [`dot_rows`] is faster than
@@ -140,6 +148,12 @@ pub fn min_vectors(ty: GgmlType) -> Option<usize> {
     known.then(|| match level() {
         #[cfg(target_arch = "x86_64")]
         Level::Vnni | Level::Avx512 if crate::quant_simd_avx512::decodes_i16(ty) => 2,
+        // One of a few formats that `dot_row` reads as fast as this decodes them.
+        #[cfg(target_arch = "aarch64")]
+        _ if matches!(ty, GgmlType::Q3_K | GgmlType::IQ4_XS) => 2,
+        #[cfg(target_arch = "aarch64")]
+        _ => 1,
+        #[cfg(not(target_arch = "aarch64"))]
         _ => 4,
     })
 }
@@ -177,6 +191,16 @@ pub fn dot_rows(
         panic!("vector {bad} is outside of the batch");
     }
     let level = level();
+    #[cfg(target_arch = "aarch64")]
+    if level == Level::Bytes {
+        let totals = scratch
+            .bytes
+            .dot_rows(ty, rows, vectors, members, bytes::arm::products);
+        for (position, totals) in totals.iter().enumerate() {
+            emit(position, *totals);
+        }
+        return Ok(());
+    }
     scratch
         .rows
         .resize(STEP * BATCH_ROWS * (BLOCK / 32), Line([0; 32]));
@@ -284,6 +308,9 @@ enum Level {
     Avx512,
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    /// Dot products of bytes, see the module `bytes`.
+    #[cfg(target_arch = "aarch64")]
+    Bytes,
     Portable,
 }
 
@@ -296,8 +323,12 @@ fn level() -> Level {
             SimdBackend::Avx512 if std::arch::is_x86_feature_detected!("avx512vnni") => Level::Vnni,
             SimdBackend::Avx512 => Level::Avx512,
             SimdBackend::Avx2 => Level::Avx2,
-            SimdBackend::Scalar => Level::Portable,
+            SimdBackend::Scalar | SimdBackend::Neon => Level::Portable,
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::quant_neon::enabled() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        return Level::Bytes;
     }
     #[cfg(not(target_arch = "x86_64"))]
     Level::Portable
@@ -319,6 +350,8 @@ fn decode_block(level: Level, ty: GgmlType, block: &[u8], out: &mut [i16; BLOCK]
         },
         #[cfg(target_arch = "x86_64")]
         Level::Avx2 => unsafe { decode_avx2(ty, block, out) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Bytes => decode_portable(ty, block, out),
         Level::Portable => decode_portable(ty, block, out),
     }
 }
@@ -364,7 +397,7 @@ fn offsets_k4(block: &[u8], scales: &mut Scales) {
 
 /// The 16 signed 6-bit scales of Q3_K.
 #[inline(always)]
-fn scales_q3_k(raw: &[u8]) -> [i16; 16] {
+pub(crate) fn scales_q3_k(raw: &[u8]) -> [i16; 16] {
     std::array::from_fn(|i| {
         let low = (raw[i % 8] >> (4 * (i / 8))) & 0xF;
         let high = (raw[8 + i % 4] >> (2 * (i / 4))) & 3;
@@ -637,6 +670,8 @@ fn dot_blocks(
         Level::Avx512 => unsafe { x86::dot_avx512(weights, vectors, sums) },
         #[cfg(target_arch = "x86_64")]
         Level::Avx2 => unsafe { x86::dot_avx2(weights, vectors, sums) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Bytes => dot_blocks(Level::Portable, weights, vectors, sums),
         Level::Portable => {
             for (vector, sums) in vectors.iter().zip(sums) {
                 dot_portable(weights, vector, sums);
@@ -898,11 +933,11 @@ mod x86 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::quant::{dequantize_block, dot_row};
 
-    const TYPES: [GgmlType; 13] = [
+    pub(super) const TYPES: [GgmlType; 13] = [
         GgmlType::Q2_K,
         GgmlType::Q3_K,
         GgmlType::Q4_K,
@@ -919,6 +954,7 @@ mod tests {
     ];
 
     fn levels() -> Vec<Level> {
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut levels = vec![Level::Portable];
         #[cfg(target_arch = "x86_64")]
         {
@@ -932,7 +968,7 @@ mod tests {
         levels
     }
 
-    struct Noise(u64);
+    pub(crate) struct Noise(pub(crate) u64);
 
     impl Noise {
         fn next(&mut self) -> u64 {
@@ -943,7 +979,7 @@ mod tests {
         }
 
         /// Random blocks with finite scales.
-        fn row(&mut self, ty: GgmlType, blocks: usize) -> Vec<u8> {
+        pub(crate) fn row(&mut self, ty: GgmlType, blocks: usize) -> Vec<u8> {
             let size = ty.type_size();
             let mut row: Vec<u8> = (0..blocks * size)
                 .map(|_| (self.next() >> 32) as u8)
@@ -964,13 +1000,28 @@ mod tests {
                         block[55] = block[55] & 0x0f | 0x20;
                         [(); 2]
                     }
+                    GgmlType::Q4_1 | GgmlType::Q5_1 => [0, 2].map(&mut scale),
+                    GgmlType::MXFP4 => {
+                        block[0] = 120 + block[0] % 8;
+                        [(); 2]
+                    }
+                    GgmlType::F32 => {
+                        let value = self.vector(1)[0];
+                        block.copy_from_slice(&value.to_le_bytes());
+                        [(); 2]
+                    }
+                    GgmlType::BF16 => {
+                        let value = self.vector(1)[0];
+                        block.copy_from_slice(&value.to_le_bytes()[2..]);
+                        [(); 2]
+                    }
                     _ => [0, 0].map(&mut scale),
                 };
             }
             row
         }
 
-        fn vector(&mut self, len: usize) -> Vec<f32> {
+        pub(crate) fn vector(&mut self, len: usize) -> Vec<f32> {
             (0..len)
                 .map(|_| (self.next() >> 40) as f32 / (1 << 23) as f32 - 1.0)
                 .collect()

@@ -143,6 +143,21 @@ fn simd_env_probe() {
         probe_main();
         return;
     }
+    if cfg!(target_arch = "aarch64") {
+        // NEON is always there; formats without a kernel for it use plain loops.
+        for (simd, backend) in [
+            (None, "Neon"),
+            (Some("not-a-backend"), "Neon"),
+            (Some("scalar"), "Scalar"),
+        ] {
+            let fields = run_probe(simd);
+            for (key, value) in [("backend", backend), ("Q4_K", backend), ("I32", "Scalar")] {
+                assert_eq!(fields[key], value, "LOKI_SIMD={simd:?} {key}");
+            }
+            assert_eq!(fields["dot_finite"], "true");
+        }
+        return;
+    }
     let (avx2, avx512, f16c) = cpu_caps();
     let auto_backend = if avx512 {
         "Avx512"

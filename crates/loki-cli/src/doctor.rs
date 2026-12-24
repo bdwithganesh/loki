@@ -126,6 +126,7 @@ fn examine(models_dir: &Path) -> Report {
             kernels: match simd_backend() {
                 SimdBackend::Avx512 => "AVX-512",
                 SimdBackend::Avx2 => "AVX2",
+                SimdBackend::Neon => "NEON",
                 SimdBackend::Scalar => "portable",
             },
         },
@@ -381,13 +382,28 @@ fn cpu_name() -> Option<String> {
     Some(name.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|name| !name.is_empty())
 }
 
+#[cfg(target_os = "macos")]
 #[cfg(not(target_arch = "x86_64"))]
 fn cpu_name() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()?;
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Some(name).filter(|name| !name.is_empty())
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_os = "macos")))]
+fn cpu_name() -> Option<String> {
     let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-    let line = info
-        .lines()
-        .find(|line| line.starts_with("model name") || line.starts_with("Model"))?;
-    Some(line.split_once(':')?.1.trim().to_string())
+    let field = |name: &str| {
+        let line = info.lines().find(|line| line.starts_with(name))?;
+        Some(line.split_once(':')?.1.trim().to_string())
+    };
+    // ARM processors only have a number, unless the system names the computer.
+    field("model name")
+        .or_else(|| field("Model"))
+        .or_else(|| field("CPU part").map(|part| format!("ARM processor, part {part}")))
 }
 
 #[cfg(test)]

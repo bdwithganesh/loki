@@ -4,6 +4,8 @@ pub mod builder;
 pub mod quant;
 pub mod quant_batch;
 pub mod quant_convert;
+#[cfg(target_arch = "aarch64")]
+mod quant_neon;
 mod quant_simd;
 #[cfg(target_arch = "x86_64")]
 mod quant_simd_avx512;

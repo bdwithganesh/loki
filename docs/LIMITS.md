@@ -16,8 +16,10 @@ Loki is developed on Windows 11 with an NVIDIA card (Vulkan).
 | macOS on Apple silicon, Metal | the test suite, GPU tests included, for every change; no large models |
 | Linux x64 and ARM64 | the test suite without a GPU for every change; no GPU, no large models |
 
-There are kernels for AVX-512 and AVX2. Other processors, ARM included, use plain Rust code,
-which is correct and slower.
+There are kernels for AVX-512, AVX2 and ARM (NEON, faster with the dot products that most
+processors since 2018 have). Others use plain Rust code, which is correct and slower. Two
+places have no ARM kernels yet: the attention of MiniMax on the processor, and formats with
+grids (IQ1 to IQ3) in models whose width is not a multiple of 256.
 
 ## Speed
 

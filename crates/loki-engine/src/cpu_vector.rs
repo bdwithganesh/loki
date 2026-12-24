@@ -395,7 +395,7 @@ macro_rules! versions {
                 match simd_backend() {
                     SimdBackend::Avx512 => avx512($($arg),*),
                     SimdBackend::Avx2 => avx2($($arg),*),
-                    SimdBackend::Scalar => $body::<__m128>($($arg),*),
+                    SimdBackend::Neon | SimdBackend::Scalar => $body::<__m128>($($arg),*),
                 }
             }
             #[cfg(target_arch = "aarch64")]

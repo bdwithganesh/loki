@@ -1091,7 +1091,7 @@ pub fn dequantize_row(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), 
 /// Selected once per process from runtime CPU feature detection, with an
 /// optional `LOKI_SIMD=avx512|avx2|scalar` override for benchmarking and
 /// parity testing. An invalid or unsupported override falls back to automatic
-/// selection (AVX-512 when supported, else AVX2+FMA, else scalar).
+/// selection (AVX-512 when supported, else AVX2+FMA, else scalar; NEON on ARM).
 ///
 /// In automatic AVX-512 mode, a small set of types that measured equal or
 /// slower with 512-bit kernels on Zen 4 (`NVFP4`, `IQ2_XXS`, `IQ2_XS`,
@@ -1100,8 +1100,11 @@ pub fn dequantize_row(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), 
 /// [`simd_backend_for`] to query the concrete backend for a type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimdBackend {
-    /// Portable scalar fallback (also used on non-x86_64 targets).
+    /// Portable scalar fallback.
     Scalar,
+    /// 128-bit kernels of 64-bit ARM processors, with dot products of bytes where the
+    /// processor has them.
+    Neon,
     /// AVX2+FMA 256-bit kernels (the historical x86_64 baseline).
     Avx2,
     /// AVX-512 kernels requiring `avx512f`, `avx512bw`, `avx512dq`, `avx512vl`,
@@ -1120,10 +1123,12 @@ pub fn simd_backend() -> SimdBackend {
     {
         crate::quant_simd::active_backend()
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        SimdBackend::Scalar
+    #[cfg(target_arch = "aarch64")]
+    if crate::quant_neon::enabled() {
+        return SimdBackend::Neon;
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    SimdBackend::Scalar
 }
 
 /// Concrete backend that [`dot_row`] dispatches to for `ty` under the active
@@ -1138,6 +1143,10 @@ pub fn simd_backend_for(ty: GgmlType) -> SimdBackend {
     #[cfg(target_arch = "x86_64")]
     {
         crate::quant_simd::active_backend_for(ty)
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::quant_neon::supports(ty) {
+        return simd_backend();
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -1188,11 +1197,11 @@ pub fn dequantize_tensor(ty: GgmlType, data: &[u8], numel: usize) -> Result<Vec<
     Ok(out)
 }
 
-/// Whether [`dot_row`] dispatches to a runtime SIMD kernel (AVX-512 or
-/// AVX2+FMA, per [`simd_backend`]) for `ty`.
+/// Whether [`dot_row`] dispatches to a runtime SIMD kernel (per [`simd_backend`])
+/// for `ty`.
 ///
-/// Always `false` on non-x86_64 targets, on CPUs without SIMD support, and when
-/// `LOKI_SIMD=scalar`; under AVX2, `F16` also requires F16C.
+/// Always `false` on CPUs without SIMD support and when `LOKI_SIMD=scalar`; under
+/// AVX2, `F16` also requires F16C.
 pub fn dot_simd_supported(ty: GgmlType) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1200,8 +1209,7 @@ pub fn dot_simd_supported(ty: GgmlType) -> bool {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = ty;
-        false
+        simd_backend_for(ty) != SimdBackend::Scalar
     }
 }
 
@@ -1233,6 +1241,10 @@ pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
 
     #[cfg(target_arch = "x86_64")]
     if let Some(v) = crate::quant_simd::try_dot(ty, row, x) {
+        return Ok(v);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(v) = crate::quant_neon::try_dot(ty, row, x) {
         return Ok(v);
     }
 
