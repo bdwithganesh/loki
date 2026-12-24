@@ -1099,11 +1099,9 @@ cargo build --release
 
 The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
 
-Native installer/packaging scaffolding for Windows (portable ZIP, WiX MSI, NSIS), Linux
-(`.tar.gz`, `.deb`, `.rpm`) and macOS (`.pkg`, `.dmg`) lives under `packaging/`, with a
-release CI workflow in `.github/workflows/release.yml`. See
-[docs/PACKAGING.md](PACKAGING.md) for build commands, install paths, signing notes and
-the current verification status (only the Windows portable ZIP is built and smoke-tested so far).
+Releases for Windows, Linux and macOS are built and tested by
+`.github/workflows/release.yml`. See [docs/PACKAGING.md](PACKAGING.md) for the files, install
+paths, signing notes and the scripts for further kinds of installers.
 
 ```powershell
 # See the built-in catalog (SmolLM2-135M, Qwen2.5-0.5B, Qwen3-0.6B, Llama-3.2-1B, TinyLlama)

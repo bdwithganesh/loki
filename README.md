@@ -30,9 +30,19 @@ at 154 tokens/s on a 16 GB card, and models of 150 to 200 GB still run on a desk
 
 ## Start
 
-Download Loki for Windows, Linux or macOS from the
-[latest release](https://github.com/bdwithganesh/loki/releases/latest), or build it with
-Rust 1.89 or newer:
+Download the [latest release](https://github.com/bdwithganesh/loki/releases/latest) and
+unpack it. Loki is one program, there is nothing to install:
+
+| System | File |
+|---|---|
+| Windows 10 and 11 | `loki-windows-x64.zip` |
+| Linux on Intel and AMD | `loki-linux-x64.tar.gz`, or the `.deb` for Debian and Ubuntu |
+| Linux on ARM | `loki-linux-arm64.tar.gz`, or the `.deb` |
+| Mac with Apple silicon | `loki-macos-arm64.tar.gz` |
+| Mac with Intel | `loki-macos-x64.tar.gz` |
+
+The files are not signed yet, so Windows and macOS ask before they start Loki the first
+time. With Rust 1.89 or newer you can also build it yourself:
 
 ```sh
 cargo install --locked --git https://github.com/bdwithganesh/loki loki-cli
