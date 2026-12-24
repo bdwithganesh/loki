@@ -992,6 +992,10 @@ struct BenchArgs {
     model: String,
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
+    /// Use N tokens of built-in text (prose, code, tables) as the prompt; every run begins at
+    /// another place of it, and more than about 1700 tokens repeat it.
+    #[arg(long, value_name = "N", conflicts_with_all = ["prompt", "messages", "system"])]
+    prompt_tokens: Option<usize>,
     /// JSON array of chat messages: [{"role":"user","content":"..."}]; makes the benchmark a chat request.
     #[arg(long)]
     messages: Option<String>,
@@ -1810,9 +1814,50 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     Ok(())
 }
 
+/// Prose, code and tables on many subjects: a model with experts is only as fast as
+/// the experts that a text needs allow.
+const BENCH_TEXT: &str = include_str!("bench_text.txt");
+
+/// `paragraphs` paragraphs of [`BENCH_TEXT`]. Every run begins with another one, and
+/// longer texts repeat them.
+fn bench_text(run: usize, paragraphs: usize) -> String {
+    let text = BENCH_TEXT.replace('\r', "");
+    let all: Vec<&str> = text.trim_end().split("\n\n").collect();
+    let from = |i: usize| all[(run * 5 + i) % all.len()];
+    (0..paragraphs)
+        .map(|i| from(i).to_owned() + "\n\n")
+        .collect()
+}
+
+/// The first `count` tokens of the text for this run.
+fn bench_tokens(run: usize, count: usize, tokenize: impl Fn(&str) -> Vec<u32>) -> Vec<u32> {
+    let mut paragraphs = 16;
+    loop {
+        let mut tokens = tokenize(&bench_text(run, paragraphs));
+        if tokens.len() >= count {
+            tokens.truncate(count);
+            return tokens;
+        }
+        paragraphs *= 2;
+    }
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[middle]
+    } else {
+        (values[middle - 1] + values[middle]) / 2.0
+    }
+}
+
 fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     if args.runs == 0 {
         bail!("--runs must be at least 1");
+    }
+    if args.prompt_tokens == Some(0) {
+        bail!("--prompt-tokens must be at least 1");
     }
     let path = resolve_model(&args.model, models_dir)?;
     let engine = load_model(&path, args.ctx_size, rt, true)?;
@@ -1855,12 +1900,15 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
         args.prompt.clone()
     };
     let mut results = Vec::new();
+    let mut speeds = Vec::new();
     for run in 0..args.runs {
         // Benchmarks must always evaluate the full prompt.
         engine.clear_prompt_cache();
         let req = GenerateRequest {
             prompt: prompt.clone(),
-            prompt_tokens: None,
+            prompt_tokens: args
+                .prompt_tokens
+                .map(|count| bench_tokens(run, count, |text| engine.tokenize(text, true))),
             params: params.clone(),
             parse_reasoning: false,
             starts_in_reasoning: false,
@@ -1871,6 +1919,12 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
         let t0 = Instant::now();
         let out = engine.generate_text(&req)?;
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let prompt_speed = if out.stats.prompt_ms > 0.0 {
+            out.stats.prompt_tokens as f64 * 1000.0 / out.stats.prompt_ms
+        } else {
+            0.0
+        };
+        speeds.push((prompt_speed, out.stats.tokens_per_second));
         if args.json {
             results.push(serde_json::json!({
                 "run": run,
@@ -1904,11 +1958,7 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
                 run + 1,
                 out.stats.prompt_tokens,
                 out.stats.prompt_ms,
-                if out.stats.prompt_ms > 0.0 {
-                    out.stats.prompt_tokens as f64 * 1000.0 / out.stats.prompt_ms
-                } else {
-                    0.0
-                },
+                prompt_speed,
                 out.stats.completion_tokens,
                 out.stats.decode_ms,
                 out.stats.tokens_per_second,
@@ -1917,6 +1967,15 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
                 spec_info
             );
         }
+    }
+    if !args.json && args.runs > 1 {
+        let (prompts, decodes) = speeds.into_iter().unzip();
+        println!(
+            "median of {} runs: prompt {:.1} tok/s, decode {:.1} tok/s",
+            args.runs,
+            median(prompts),
+            median(decodes)
+        );
     }
     if args.json {
         println!(
@@ -2129,6 +2188,19 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bench_prompts_have_the_wanted_length_and_differ() {
+        let words = |text: &str| text.split_whitespace().map(|w| w.len() as u32).collect();
+        for count in [1, 100, 1000, 5000] {
+            let first = bench_tokens(0, count, words);
+            assert_eq!(first.len(), count);
+            assert!(count == 1 || first != bench_tokens(1, count, words));
+        }
+        assert!(!bench_text(0, 40).contains('\r'));
+        assert_eq!(median(vec![3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(vec![4.0, 1.0, 2.0, 3.0]), 2.5);
+    }
 
     #[test]
     fn quant_type_parsing_accepts_case_and_hyphens() {

@@ -1,0 +1,52 @@
+The lighthouse at the end of the northern pier was built in 1874, after three ships had been lost in a single winter. Its first keeper, a retired sail maker, kept a diary in which he noted the weather, the colour of the sea and the names of all vessels that passed. On clear nights he counted more than forty. He wrote that the hardest part of the work was not the cold but the silence between two storms, when there was nothing to repair and nobody to talk to.
+
+A binary search needs a sorted list. It compares the wanted value with the element in the middle and continues in the half that can still contain it. Every step halves what is left, so a list of a million entries takes about twenty comparisons. The usual mistake is an overflow in the sum of the two bounds, which is why careful programs add half of the difference to the lower bound instead.
+
+fn find(sorted: &[i64], wanted: i64) -> Option<usize> {
+    let (mut low, mut high) = (0, sorted.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        match sorted[middle].cmp(&wanted) {
+            std::cmp::Ordering::Equal => return Some(middle),
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Greater => high = middle,
+        }
+    }
+    None
+}
+
+Bread rises because yeast turns sugar into carbon dioxide, and a net of gluten holds the gas. Warm dough rises quickly but tastes flat; a night in the refrigerator slows the yeast down and gives bacteria the time to make the acids that we notice as flavour. Bakers therefore speak of time as an ingredient. A simple loaf takes 500 grams of flour, 350 grams of water, 10 grams of salt and 2 grams of dry yeast, twelve hours of patience and forty minutes in a very hot oven.
+
+The committee met on the second Tuesday of March to discuss the budget of the library. Attendance had grown by eleven percent, while the money for new books had stayed the same for six years. Two members proposed longer opening hours on weekends. A third one asked how many visitors came only for the reading room, where it is warm and quiet, and whether that was not reason enough to keep it open. The vote was postponed until the figures of the last quarter were known.
+
+| Planet  | Distance from the sun (million km) | Length of a day | Moons |
+|---------|------------------------------------|-----------------|-------|
+| Mercury | 57.9                               | 176 days        | 0     |
+| Venus   | 108.2                              | 117 days        | 0     |
+| Earth   | 149.6                              | 24 hours        | 1     |
+| Mars    | 227.9                              | 24.7 hours      | 2     |
+
+In a market with perfect competition no single seller can set the price. If one of them asks for more, the buyers go to the next stall. Real markets are rarely like that. Customers do not know all prices, moving to another supplier costs time, and a familiar name is worth something. Economists call the difference between what a buyer would have paid and what the thing cost the consumer surplus, and a good part of advertising is an attempt to make it smaller.
+
+La estación estaba casi vacía cuando llegó el último tren. Una mujer con una maleta verde preguntó si todavía había autobuses hacia el centro, y el vigilante señaló la parada al otro lado de la plaza. Había dejado de llover, pero el agua seguía corriendo por las calles y las luces de los faros se reflejaban en ella como en un espejo.
+
+To change the tyre of a bicycle, first let out the rest of the air and press both edges of the tyre away from the rim. Two levers are enough to lift one side over it. Pull out the tube, pump it up a little and listen for the hole, or hold it under water and look for bubbles. Before the new tube goes in, feel along the inside of the tyre with your fingers: whatever made the first hole may still be there, and it will not wait long to make the next one.
+
+The heart of an adult at rest beats about seventy times a minute and moves some five litres of blood in that time, which is nearly all there is. During hard work it can move four times as much. The left side is stronger than the right one, because it has to supply the whole body, while the right side only sends the blood through the lungs. Both are parts of the same muscle and beat together, started by a small group of cells that need no signal from the brain.
+
+SELECT customers.name, COUNT(orders.id) AS orders, SUM(orders.total) AS revenue
+FROM customers
+LEFT JOIN orders ON orders.customer_id = customers.id
+WHERE orders.created_at >= '2024-01-01'
+GROUP BY customers.name
+HAVING SUM(orders.total) > 1000
+ORDER BY revenue DESC
+LIMIT 20;
+
+My grandmother kept her recipes in a tin that had once held biscuits. Most of them were written on the backs of envelopes, and none of them said how long anything had to stay in the oven. When I asked her, she said that one could smell it. I have her tin now, and I have added a card with the times and temperatures that I found out by burning things. The smell, I have to admit, is the better method, but it takes thirty years to learn.
+
+A violin string that is pressed down in the middle sounds an octave higher, since half the length vibrates at twice the frequency. Two thirds of the length give a fifth, three quarters a fourth. The Greeks knew these ratios and concluded that the world was made of numbers. What they could not solve is that twelve perfect fifths do not quite add up to seven octaves. Every tuning since then has been a decision about where to hide the difference, and a modern piano spreads it evenly over all keys, so that everything is a little wrong and nothing is wrong enough to hurt.
+
+Solve for x: 3x + 7 = 2(x + 9) - 4. First remove the brackets, which gives 3x + 7 = 2x + 18 - 4, and then add the numbers on the right side, 3x + 7 = 2x + 14. Subtract 2x from both sides and then 7, and what is left is x = 7. To check it, put the result into the first equation: 3 * 7 + 7 = 28, and 2 * (7 + 9) - 4 = 28.
+
+The rain in the mountains fell for four days. On the fifth the river had taken the lower bridge, and the people of the village stood on the bank and looked at the place where it had been. The oldest of them said that it had happened before, in the year when his father was born, and that the next bridge had been built two metres higher. Nobody asked whether that had been high enough. They went home, fetched ropes and planks, and by evening one could cross again, if one did not look down.

@@ -420,7 +420,9 @@ fn concurrent_positional_reads_and_writes() {
     // Phase 2: all regions are complete; readers on all 128 blocks (including
     // blocks owned by other threads) verify the final patterns while writers
     // keep rewriting their own regions concurrently. Every read must be one
-    // untorn pattern from the owning writer's seed range. Seeds are laid out
+    // untorn pattern from the owning writer's seed range. Only Windows promises
+    // that for a block that is written at the same time; elsewhere a lock per
+    // block stands in for the owner of the file. Seeds are laid out
     // as `(owner + 1) * 1e9 + round * BLOCKS + block`, so the reader can
     // recover the owner, round and block from the tag alone.
     const SEED_STRIDE: u64 = 1_000_000_000;
@@ -435,8 +437,10 @@ fn concurrent_positional_reads_and_writes() {
         file.write_at(block, &buf).unwrap();
     }
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let locks: Arc<Vec<_>> = Arc::new((0..BLOCKS).map(|_| std::sync::RwLock::new(())).collect());
     let mut writers = Vec::new();
     for t in 0..WRITERS {
+        let locks = Arc::clone(&locks);
         let file = Arc::clone(&file);
         let done = Arc::clone(&done);
         writers.push(std::thread::spawn(move || {
@@ -448,6 +452,7 @@ fn concurrent_positional_reads_and_writes() {
                     let seed = (t + 1) * SEED_STRIDE + round * BLOCKS + block;
                     let mut buf = AlignedBuffer::new_blocks(1);
                     tagged_pattern(seed, &mut buf);
+                    let _alone = (!cfg!(windows)).then(|| locks[block as usize].write().unwrap());
                     file.write_at(block, &buf).unwrap();
                 }
                 round += 1;
@@ -456,6 +461,7 @@ fn concurrent_positional_reads_and_writes() {
     }
     let mut readers = Vec::new();
     for r in 0..4u64 {
+        let locks = Arc::clone(&locks);
         let file = Arc::clone(&file);
         readers.push(std::thread::spawn(move || {
             let mut checked = 0u64;
@@ -463,7 +469,10 @@ fn concurrent_positional_reads_and_writes() {
                 // Deterministic pseudo-random block order.
                 let block = ((r + 1) * 7919 + i * 104_729) % BLOCKS;
                 let mut back = AlignedBuffer::new_blocks(1);
-                file.read_at(block, &mut back).unwrap();
+                {
+                    let _shared = (!cfg!(windows)).then(|| locks[block as usize].read().unwrap());
+                    file.read_at(block, &mut back).unwrap();
+                }
                 let seed = verify_tagged(&back);
                 let owner = seed / SEED_STRIDE - 1;
                 let inner = seed % SEED_STRIDE;

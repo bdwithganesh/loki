@@ -58,7 +58,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+# With "thin", the kernels for the CPU generate tokens at less than half the speed:
+# measured with 1.100, 45 instead of 130 tokens/s of Qwen3-0.6B. "fat" is as fast as
+# "off" but takes twice as long to build.
+lto = "off"
 codegen-units = 1
 # The server and the engine turn a panic into an error of the request that hit
 # it; aborting would end every other request with it.

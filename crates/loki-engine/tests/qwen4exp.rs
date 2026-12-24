@@ -1073,12 +1073,12 @@ fn qwen4exp_synthetic_gpu_budget_capacity_and_bounds() {
     ));
     assert!(matches!(err, EngineError::UnsupportedFeature(_)));
     assert!(err.to_string().contains("exceeds the VRAM left"), "{err}");
-    // Context capacity beyond the adapter buffer/binding limit is rejected
-    // before any large buffer is created.
+    // Context capacity beyond the adapter buffer/binding limit, or what shaders can
+    // address if the limit is higher, is rejected before any large buffer is created.
     let err = expect_gpu_err(Qwen4ExpGpuShared::new(
         Arc::clone(&gguf),
         cfg.clone(),
-        200_000_000,
+        2_000_000_000,
         1,
         None,
         Some(1),
