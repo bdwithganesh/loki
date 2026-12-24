@@ -1276,6 +1276,8 @@ impl RunnerBackend {
     /// Have the next prompt leave a checkpoint when it passes `pos`. Returns
     /// whether the backend is able to; see [`Self::checkpoint`].
     fn checkpoint_at(&mut self, pos: usize) -> bool {
+        #[cfg(not(feature = "gpu"))]
+        let _ = pos;
         match self {
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(r) => r.checkpoint_at(pos),
@@ -6239,6 +6241,8 @@ fn affordable_slots(
     memory: &HostMemory,
     low_memory: bool,
 ) -> usize {
+    #[cfg(not(feature = "gpu"))]
+    let _ = low_memory;
     let context = options.context_size.unwrap_or(DEFAULT_CONTEXT_CAP);
     let context = context.min(config.context_length).min(MAX_RESERVED_CONTEXT);
     let arch = gguf.architecture().unwrap_or_default();
