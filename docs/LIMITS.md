@@ -1,0 +1,76 @@
+# Limits
+
+What Loki does not do, and what each engine refuses. An option that an engine cannot honor is an
+error with a clear message. The full table of options for each architecture is in
+[`COMPATIBILITY.md`](COMPATIBILITY.md).
+
+## Platforms
+
+Loki is developed on Windows 11 with an NVIDIA card (Vulkan).
+
+| Platform | What has been checked |
+|---|---|
+| Windows x64, NVIDIA, Vulkan | everything, with real models of every family |
+| Windows x64, Direct3D 12 | Llama and Qwen3 with real models. The six models with an engine of their own (below) need Vulkan or Metal, because the Direct3D shader compiler rejects some of their kernels |
+| AMD integrated GPU, Vulkan | the kernels and three small models |
+| macOS on Apple silicon, Metal | the test suite, GPU tests included, for every change; no large models |
+| Linux x64 and ARM64 | the test suite without a GPU for every change; no GPU, no large models |
+
+There are kernels for AVX-512 and AVX2. Other processors, ARM included, use plain Rust code,
+which is correct and slower.
+
+## Speed
+
+- Memory bandwidth divided by the weights that one token needs is the upper bound of generation.
+  [`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md) does the arithmetic for every model.
+- Loki uses one GPU. Several cards are not combined.
+- One request with a model that does not fit onto the GPU uses the whole computer. Further
+  requests take turns with it.
+- Muse-Glimmer reads prompts token by token on the processor and when it is divided between GPU
+  and processor. It is quick only when all of it is on the GPU (15 GB of video memory).
+
+## Models with an engine of their own
+
+Qwen4, MiMo-V2.6-Flash, Muse-Glimmer, GLM-5.3-Flash, MiniMax-M3.1-Flash and
+DeepSeek-V4.1-Flash. For them, these are not supported: `--kv-type int8`, `--kv-page-dir`,
+`--prompt-cache-dir`, saved slots, other values of `--gpu-weights`, and `--offload-mode`.
+
+| Model | Notes |
+|---|---|
+| Qwen4-35B-A3B | next-token prediction and repetition of the prompt speed up the GPU engine. `--gpu-layers` takes all layers or none |
+| MiMo-V2.6-Flash | the prediction layers of the file are checked and not used; no audio |
+| Muse-Glimmer 1.5 30B | on the GPU, matrices in F32, IQ4_XS, Q5_K and Q6_K; other types run on the processor. No DFlash2 drafts |
+| GLM-5.3-Flash | the prediction layer of the file is checked and not used |
+| MiniMax-M3.1-Flash | dense weights on the GPU, attention and experts on the processor. Its cache takes 150 KB for every token |
+| DeepSeek-V4.1-Flash | reads the `.ninfer` pair of the model and its Engram table. Without the table (`--no-engram`) answers get worse. No DSpark drafts |
+
+Speculative decoding with a draft model works for them on the processor only.
+
+## Llama, Mistral, Qwen2, Qwen3, Mixtral, Qwen3-MoE
+
+- Their cache has a fixed size: as many positions as fit into spare memory, at least 8192 if the
+  model was trained for that.
+- Several requests share one pass of the GPU if the whole model and all caches are on it. Models
+  with experts run one request after the other.
+- The fast path for experts on the GPU needs room for at least one complete layer of them.
+
+## Files
+
+- Legacy GGML files and ONNX can be inspected and not loaded.
+- PyTorch files must be plain ZIP checkpoints. Pre-quantized, scripted and encrypted ones are
+  rejected. Loki reads their pickle data with a small interpreter of its own that cannot run code.
+- `loki convert` writes GGUF. Models with an engine of their own cannot be converted, `.ninfer`
+  containers of Qwen4 and Muse-Glimmer folders from Hugging Face excepted.
+
+## Input and output
+
+- Images are PNG or JPEG. The part of a model that looks at images runs on the processor.
+- No audio, no video, no embeddings endpoint, one answer per request (`n` = 1).
+- JSON schemas: types, properties, required, enum, arrays and nesting. `$ref` and up to 64
+  properties per object are the limits; unsupported keywords are an error.
+
+## Same input, same output?
+
+With `temperature` 0 the small models give the same text on every run. For models whose experts
+are divided between GPU and processor, who computes an expert depends on the time it takes, and the
+two round differently in the last bits. That can change a word when two are almost equally likely.

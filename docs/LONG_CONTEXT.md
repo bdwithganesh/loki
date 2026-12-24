@@ -47,7 +47,7 @@ Two limits are worth knowing before you paste a whole library into a chat:
 |---|---|
 | `--ctx-size N` | Longest context. Up to 65,536 tokens are reserved when the model loads; larger values are a limit, and the memory is taken when needed. |
 | `LOKI_RESERVED_CONTEXT=N` | Positions to reserve at the start for models whose cache grows. Useful if you know that every chat will be long. |
-| `--max-concurrency N` | Conversations at the same time. Each has a cache of its own. |
+| `--max-concurrency N` | Conversations at the same time. Each has a cache of its own. Without it, `loki serve` takes as many as leave the whole model on the GPU, up to 6, and 2 for models with experts. |
 
 `loki info MODEL` prints the default context (`context_capacity`), the part reserved
 from the start (`context_reserved`) and its size in bytes for the CPU backend. The GPU

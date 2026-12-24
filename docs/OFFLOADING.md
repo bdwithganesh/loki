@@ -358,12 +358,12 @@ The standard llama-family GPU MoE engine (`GpuMoe`) accepts an optional shared
 * `notes`: human-readable assumptions, tier sizes, and caveats.
 
 Active bytes per token use quantized tensor byte sizes from the GGUF for
-host/CPU/disk bytes and GPU-format sizes (`--gpu-weights` f16/f32/q8_0; via
+host/CPU/disk bytes and GPU-format sizes (`--gpu-weights` auto/f16/f32/q8_0; via
 `planner::tensor_gpu_bytes`) for VRAM-resident/uploaded bytes: dense = all
 layers + head; MoE = non-expert weights + `n_expert_used/n_expert` of each
 layer's routed-expert bytes + head (KV-cache reads are not included in the
-active-byte weight roofline). Because a 4-bit Q4_K_M file expands to ~f16 on
-GPU, GPU-mode active bytes/rooflines are larger than the on-disk bytes; each
+active-byte weight roofline). With `--gpu-weights auto` the GPU keeps the types
+of the file; `f16` and `f32` make a 4-bit file about four and eight times as large there. Each
 row's `vram/ram/stream` split in `TierPlan` uses the matching format.
 GPU residency checks sum GPU-format layer weights, the GPU-format head, KV for
 the GPU layers (unless `--kv-page-dir` paged KV is active, in which case the

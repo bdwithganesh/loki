@@ -236,8 +236,8 @@ Q3_K 94 / Q4_K 45 / Q5_K 2) on an RTX 4080 16 GB + 96 GB RAM.
 - `--moe-fast-path auto|off`: `auto` = parallel host staging and background
   host-cache prefetch worker; `off` = serial staging and no prefetch worker.
   Both produce identical tokens.
-- `--gpu-weights` must stay at the default (`f16` is the raw-GGUF-storage
-  marker); `f32`/`q8_0` are rejected. `--kv-type int8`/`f32` are rejected
+- `--gpu-weights` must stay at the default (`auto`: the weights as
+  they are in the file); `f32`/`q8_0` are rejected. `--kv-type int8`/`f32` are rejected
   (the backend reports `kv_type = "f32"`). NextN/MTP drafting,
   `--prompt-cache-dir` snapshots, paged KV flags (`--kv-page-dir`,
   `--kv-pool-mib`, `--kv-page-kib`) and audio remain rejected with

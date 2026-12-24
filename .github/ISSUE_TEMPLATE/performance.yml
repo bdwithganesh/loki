@@ -1,0 +1,24 @@
+name: Speed on your hardware
+description: Measurements, good or bad. They show where Loki needs work
+labels: [performance]
+body:
+  - type: textarea
+    id: bench
+    attributes:
+      label: Output of `loki bench MODEL --prompt-tokens 1500 --max-tokens 200 --runs 3`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `loki doctor`
+      description: It lists your processor, memory, GPUs and models. Remove what you do not want to share.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else?
+      description: Settings, other programs on the GPU, or what you would have expected.

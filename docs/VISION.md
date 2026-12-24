@@ -19,7 +19,7 @@ positions of the prompt.
 ## Usage
 
 ```powershell
-loki run model.gguf --mmproj mmproj.gguf --image photo.png --prompt "Describe this image" --max-tokens 200
+loki run model.gguf --mmproj mmproj.gguf --image photo.png --system "Be brief." --prompt "Describe this image"
 loki run model.gguf --mmproj mmproj.gguf --image photo.jpg --messages '[{"role":"user","content":"\uFFFCWhat is shown?"}]'
 loki serve model.gguf --mmproj mmproj.gguf
 loki run DeepSeek-V4.1-Flash-1214.ninfer --image photo.png --prompt "Describe this image"

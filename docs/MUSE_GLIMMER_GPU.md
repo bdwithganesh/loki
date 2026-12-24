@@ -134,7 +134,7 @@ phase/layer/context, never an uncaptured-error panic.
   MiB)` or the same with `hybrid` and `N/52 layers`.
 - `--vram-budget-mib B`: total VRAM budget in MiB (default 15,360 for
   Muse-Glimmer; positive integer).
-- `--gpu-weights` must remain the default (`f16` raw-GGUF marker); `f32`/`q8_0`
+- `--gpu-weights` must remain the default (`auto`); `f32`/`q8_0`
   are rejected because the runner executes stored F32/IQ4_XS/Q5_K/Q6_K blocks
   directly. Matrices using other GGML types (e.g. Q8_0 on a synthetic file) are
   rejected with a clear `UnsupportedFeature`.

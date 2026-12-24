@@ -1197,11 +1197,32 @@ Custom files can be downloaded with
 `loki download --repo owner/repo --file model.gguf [--revision main] [--output path]`.
 `--models-dir DIR` (or `LOKI_MODELS_DIR`) changes the model directory.
 
+Everyday commands:
+
+```sh
+loki doctor                                   # hardware, and which models in the folder fit
+loki run MODEL "question"                     # asks as a chat message
+loki run MODEL --prompt "text"                # continues the text as it is
+loki chat MODEL                               # a conversation in the terminal
+loki serve MODEL --open                       # chat page and API
+loki download owner/name --list               # what a repository offers
+loki download owner/name:Q4_K_M [--vision]    # with the file for image input
+loki bench MODEL --prompt-tokens 1500 --max-tokens 200 --runs 3
+```
+
+`run`, `chat`, `serve` and `bench` download a repository or catalog model that is not there yet.
+
+Environment variables for the GPU: `LOKI_GPU_ADAPTER` picks a GPU by a part of its name,
+`LOKI_GPU_BACKEND=vulkan|dx12|metal` the graphics interface. Models with an engine of their own
+(Qwen4, Muse-Glimmer, GLM, MiMo, MiniMax, DeepSeek) need Vulkan or Metal; the others also run on
+Direct3D 12, where loading and the first prompt take about ten seconds longer because the shaders
+are compiled in every process.
+
 ## Server
 
 ```powershell
-.\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
-# optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N|auto
+.\target\release\loki.exe serve smollm2-135m-instruct --open
+# optional: --device auto|cpu|gpu   --gpu-weights auto|f16|f32|q8_0   --gpu-layers N|auto
 #           --kv-type f16|int8     --vram-budget-mib 12288
 #           --mmproj PATH          (vision projector of the model, see VISION.md; LOKI_MMPROJ)
 #           --image-max-pixels N   (scale larger images down to N pixels; default 1003520 for Qwen4, 602112 for DeepSeek, 200704 otherwise; LOKI_IMAGE_MAX_PIXELS)
@@ -1214,7 +1235,11 @@ Custom files can be downloaded with
 #           --mimo2-prefill-chunk N      (mimo2 GPU batched-prefill chunk 1..=32; default 16; 1 = sequential)
 #           --moe-fast-path auto|off     (auto: device-routed complete fast path or layer-pinned partial prefix; off: legacy host routing, no pinning/preload)
 #           --moe-expert-format auto|raw|f16|f32|q8_0   (auto: raw expert blocks when supported)
-#           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
+#           --max-concurrency N    (requests at the same time; chosen from the free memory without it)
+#           --max-queue 128        (requests that may wait for a slot; further ones get 503 with Retry-After)
+#           --max-body-mib 96      (largest request, images included)
+#           --port 8080   --host 127.0.0.1   --api-key secret   --model-id my-model
+#           --allowed-hosts NAMES  (host names that browsers may use without an API key)
 ```
 
 Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-budget-mib`,
@@ -1226,8 +1251,10 @@ Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-
 a path, catalog id, or file name inside `--models-dir`
 (resolved before the server config is built). Serve-only `--prompt-cache-dir DIR` and
 `--slot-save-path DIR` read `LOKI_PROMPT_CACHE_DIR` and `LOKI_SLOT_SAVE_PATH`; the startup log
-prints configured directories. `loki serve` defaults to 6 concurrent slots. Each slot
-holds one KV cache of `--ctx-size` tokens; size `--ctx-size` and `--max-concurrency` together to fit
+prints configured directories. Without `--max-concurrency`, `loki serve` takes as many slots as
+leave every layer on the GPU, up to 6, and 2 for models with experts, whose cache would shrink. Each
+slot has a KV cache of its own, which for the six large models grows with the conversation
+([`LONG_CONTEXT.md`](LONG_CONTEXT.md)). Size `--ctx-size` and `--max-concurrency` together to fit
 VRAM/RAM (GPU/CPU KV is 2 bytes/value in `f16` or ~1 byte/value + small per-head scales in `int8`).
 Requests sharing a prompt prefix on the same slot skip prefill for the cached prefix. With
 `--gpu-layers N` only the last N layers and the output head occupy VRAM, so larger models/contexts
