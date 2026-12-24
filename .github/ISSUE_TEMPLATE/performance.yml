@@ -5,7 +5,7 @@ body:
   - type: textarea
     id: bench
     attributes:
-      label: Output of `loki bench MODEL --prompt-tokens 1500 --max-tokens 200 --runs 3`
+      label: Output of `loki bench MODEL --prompt-tokens 1500 --max-tokens 200 --runs 7`
       render: text
     validations:
       required: true

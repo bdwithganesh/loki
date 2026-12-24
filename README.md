@@ -26,7 +26,7 @@ One program, written in Rust. No Python, no CUDA toolkit, no cloud.
 Loki loads GGUF, SafeTensors and PyTorch models and answers through a chat page in your
 browser, the command line, or an API that OpenAI and Anthropic clients understand. It uses
 the graphics card, the processor, main memory and the SSD together, so a 35B model answers
-at 154 tokens/s on a 16 GB card, and models of 150 to 200 GB still run on a desktop.
+at 157 tokens/s on a 16 GB card, and models of 150 to 200 GB still run on a desktop.
 
 ## Start
 
@@ -68,31 +68,31 @@ from `loki models`. Loki chooses the device, the memory split and the context by
 
 ## Speed
 
-Measured with `loki bench --prompt-tokens 1500 --max-tokens 200 --runs 3` (median) and
+Measured with `loki bench --prompt-tokens 1500 --max-tokens 200` (median of several runs) and
 default settings on a Ryzen 9 7950X, 96 GB DDR5-6000 and an RTX 4080 16 GB, Windows 11,
 Vulkan. *Prompt* is how fast Loki reads, *answer* how fast it writes, for one request.
 
 | Model | Size | Uses | Prompt tokens/s | Answer tokens/s |
 |---|---:|---|---:|---:|
-| SmolLM2-135M Q4_K_M | 0.1 GB | GPU | 25,900 | 782 |
-| Qwen2.5-0.5B Q4_K_M | 0.5 GB | GPU | 14,600 | 621 |
-| Qwen3-0.6B Q4_K_M | 0.4 GB | GPU | 12,300 | 533 |
-| Qwen3-8B Q4_K_M | 5 GB | GPU | 1,165 | 103 |
-| Muse-Glimmer 1.5 30B | 15 GB | GPU | 288 | 33.5 |
-| Qwen4-35B-A3B Q4_K_M | 39 GB | GPU + RAM | 307 | 154 |
-| MiMo-V2.6-Flash Q3_K_M | 152 GB | GPU + RAM + SSD | 179 | 9.7 |
-| GLM-5.3-Flash Q3_K_XL | 148 GB | GPU + RAM + SSD | 176 | 8.7 |
-| DeepSeek-V4.1-Flash | 148 GB | GPU + RAM + SSD | 110 | 8.1 |
-| MiniMax-M3.1-Flash Q3_K_M | 204 GB | GPU + RAM + SSD | 151 | 4.4 |
+| SmolLM2-135M Q4_K_M | 0.1 GB | GPU | 26,100 | 782 |
+| Qwen2.5-0.5B Q4_K_M | 0.5 GB | GPU | 14,600 | 622 |
+| Qwen3-0.6B Q4_K_M | 0.4 GB | GPU | 12,300 | 534 |
+| Qwen3-8B Q4_K_M | 5 GB | GPU | 1,157 | 104 |
+| Muse-Glimmer 1.5 30B | 15 GB | GPU | 281 | 33.7 |
+| Qwen4-35B-A3B Q4_K_M | 39 GB | GPU + RAM | 336 | 157 |
+| MiMo-V2.6-Flash Q3_K_M | 152 GB | GPU + RAM + SSD | 177 | 10.1 |
+| GLM-5.3-Flash Q3_K_XL | 148 GB | GPU + RAM + SSD | 170 | 9.2 |
+| DeepSeek-V4.1-Flash | 148 GB | GPU + RAM + SSD | 99 | 9.0 |
+| MiniMax-M3.1-Flash Q3_K_M | 204 GB | GPU + RAM + SSD | 155 | 4.8 |
 
 The same computer without its graphics card (`--device cpu`):
 
 | Model | Prompt tokens/s | Answer tokens/s |
 |---|---:|---:|
-| SmolLM2-135M Q4_K_M | 3,650 | 224 |
-| Qwen2.5-0.5B Q4_K_M | 1,700 | 115 |
-| Qwen3-0.6B Q4_K_M | 1,210 | 71 |
-| Qwen3-8B Q4_K_M | 128 | 13 |
+| SmolLM2-135M Q4_K_M | 3,560 | 238 |
+| Qwen2.5-0.5B Q4_K_M | 1,700 | 125 |
+| Qwen3-0.6B Q4_K_M | 1,210 | 80 |
+| Qwen3-8B Q4_K_M | 118 | 13 |
 
 A chat keeps what it has read, so the next message starts within a fraction of a second on
 the smaller models and after 3 to 6 seconds on the largest. How these numbers come about
@@ -104,7 +104,7 @@ and what bounds them is in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 |---|---|
 | No graphics card | Everything runs on the processor, with kernels for AVX-512, AVX2 and ARM, and plain Rust for the rest. An 8B model needs about 6 GB of free memory. The largest models run too, but slowly. |
 | A graphics unit inside the processor | Loki measures it against the cores once and takes whichever is faster. |
-| A card with 4 to 6 GB | An 8B model is divided between card and processor: 21 tokens/s with 4 GB of video memory and 36 with 5.5 GB, measured with that limit on the RTX 4080. |
+| A card with 4 to 6 GB | An 8B model is divided between card and processor: 23 tokens/s with 4 GB of video memory and 41 with 5.5 GB, measured with that limit on the RTX 4080. |
 | A card with 8 to 12 GB | 8B models run completely on the card, with room for a long context. |
 | A card with 16 GB | 30B dense models, and 35B mixture-of-experts models with their experts in main memory. |
 | The same with 64 GB or more RAM and a fast SSD | Mixture-of-experts models larger than all of your memory. |

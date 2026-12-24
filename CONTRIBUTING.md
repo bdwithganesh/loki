@@ -3,7 +3,7 @@
 Thank you for your interest. These help most:
 
 - **Measurements from your hardware.** Run `loki doctor` and
-  `loki bench MODEL --prompt-tokens 1500 --max-tokens 200 --runs 3` and open a
+  `loki bench MODEL --prompt-tokens 1500 --max-tokens 200 --runs 7` and open a
   [performance report](https://github.com/bdwithganesh/loki/issues/new/choose). AMD, Intel and
   Apple GPUs, ARM processors and small cards are the most interesting.
 - **Bugs**, with the command, the model and the complete output.

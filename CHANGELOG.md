@@ -21,7 +21,7 @@ The first release.
 
 ### Speed
 
-- Prompts are read 9 to 55 times as fast as before the release, depending on the model, and long
+- Prompts are read 8 to 55 times as fast as before the release, depending on the model, and long
   conversations no longer slow small models down much. The measurements are in
   [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 - Weights stay quantized on the GPU, so a model needs about as much video memory as its file.

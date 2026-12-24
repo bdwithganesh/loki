@@ -8,49 +8,55 @@ PCIe 4.0 x16, Gen5 NVMe, Windows 11, Vulkan, driver 621.47. Measured on 2026-12-
 ## Measure it yourself
 
 ```sh
-loki bench MODEL --prompt-tokens 1500 --max-tokens 200 --runs 3
+loki bench MODEL --prompt-tokens 1500 --max-tokens 200 --runs 7
 ```
 
 It reads 1500 tokens of English text, writes 200 and prints the median. Nothing is cached between
 runs. The first run after an update of the GPU driver or of Loki is slower, because the driver
-compiles the shaders. With `--device cpu` it leaves the GPU alone, and `--vram-budget-mib N` shows
-what a smaller card would have to hold.
+compiles the shaders. On the RTX 4080 one more run is slower, about seven seconds after the start:
+everything stops once for up to two seconds and is 3 to 4 % faster afterwards. The driver probably
+replaces its shaders by better ones then. Seven runs keep both out of the median.
+
+With `--device cpu` the command leaves the GPU alone, and `--vram-budget-mib N` shows what a smaller
+card would have to hold.
 
 ## Results
 
-Default settings, one request, median of three runs.
+Default settings, one request, median of seven runs, of three for the six models below Qwen3-8B (five
+for Qwen4). The first run of the four largest is slower, up to half, while their experts arrive in
+memory.
 
 | Model | Prompt tokens/s | Answer tokens/s |
 |---|---:|---:|
-| SmolLM2-135M Q4_K_M | 25,945 | 782 |
-| Qwen2.5-0.5B Q4_K_M | 14,603 | 621 |
-| Qwen3-0.6B Q4_K_M | 12,288 | 533 |
-| Qwen3-8B Q4_K_M | 1,165 | 103 |
-| Muse-Glimmer 1.5 30B | 288 | 33.5 |
-| Qwen4-35B-A3B Q4_K_M | 307 | 154 |
-| MiMo-V2.6-Flash Q3_K_M | 179 | 9.7 |
-| GLM-5.3-Flash Q3_K_XL | 176 | 8.7 |
-| MiniMax-M3.1-Flash Q3_K_M | 151 | 4.4 |
-| DeepSeek-V4.1-Flash | 110 | 8.1 |
+| SmolLM2-135M Q4_K_M | 26,069 | 782 |
+| Qwen2.5-0.5B Q4_K_M | 14,634 | 622 |
+| Qwen3-0.6B Q4_K_M | 12,268 | 534 |
+| Qwen3-8B Q4_K_M | 1,157 | 104 |
+| Muse-Glimmer 1.5 30B | 281 | 33.7 |
+| Qwen4-35B-A3B Q4_K_M | 336 | 157 |
+| MiMo-V2.6-Flash Q3_K_M | 177 | 10.1 |
+| GLM-5.3-Flash Q3_K_XL | 170 | 9.2 |
+| MiniMax-M3.1-Flash Q3_K_M | 155 | 4.8 |
+| DeepSeek-V4.1-Flash | 99 | 9.0 |
 
 Without the graphics card (`--device cpu`):
 
 | Model | Prompt tokens/s | Answer tokens/s |
 |---|---:|---:|
-| SmolLM2-135M Q4_K_M | 3,655 | 224 |
-| Qwen2.5-0.5B Q4_K_M | 1,701 | 115 |
-| Qwen3-0.6B Q4_K_M | 1,209 | 71 |
-| Qwen3-8B Q4_K_M | 128 | 12.9 |
+| SmolLM2-135M Q4_K_M | 3,564 | 238 |
+| Qwen2.5-0.5B Q4_K_M | 1,699 | 125 |
+| Qwen3-0.6B Q4_K_M | 1,207 | 80 |
+| Qwen3-8B Q4_K_M | 118 | 12.7 |
 
 Qwen3-8B with less video memory. The limit is artificial: a real small card also computes more
 slowly than an RTX 4080.
 
 | `--vram-budget-mib` | Layers on the GPU | Prompt tokens/s | Answer tokens/s |
 |---:|---|---:|---:|
-| 7300 | all | 855 | 101 |
-| 6500 | 35 of 36 | 981 | 55 |
-| 5500 | 31 of 36 | 525 | 36 |
-| 4000 | 22 of 36 | 253 | 20.5 |
+| 7300 | all | 1,113 | 104 |
+| 6500 | 35 of 36 | 970 | 60 |
+| 5500 | 31 of 36 | 528 | 41 |
+| 4000 | 22 of 36 | 264 | 23 |
 
 The GPU inside the 7950X (two compute units) generates 12.5 tokens/s with Qwen3-0.6B and the
 sixteen cores 88. Without a graphics card, `--device auto` measures both and takes the faster one.
@@ -76,15 +82,15 @@ first one of a few hundred tokens (two runs for the new version):
 
 | Reading a prompt | Before | Now |
 |---|---:|---:|
-| Qwen3-0.6B, GPU | 458–554 | 12,288 |
-| Qwen3-0.6B, processor | 22 | 1,209 |
-| Qwen3-8B, processor | 14 | 128 |
-| Qwen3-8B, 4000 MiB of video memory | 17 | 253 |
-| Muse-Glimmer 1.5 30B | 29 | 288 |
-| MiMo-V2.6-Flash | 13.6 | 179 |
-| GLM-5.3-Flash | 8.9 | 176 |
-| MiniMax-M3.1-Flash | 9.6 | 151 |
-| DeepSeek-V4.1-Flash | 9 | 110 |
+| Qwen3-0.6B, GPU | 458–554 | 12,268 |
+| Qwen3-0.6B, processor | 22 | 1,207 |
+| Qwen3-8B, processor | 14 | 118 |
+| Qwen3-8B, 4000 MiB of video memory | 17 | 264 |
+| Muse-Glimmer 1.5 30B | 29 | 281 |
+| MiMo-V2.6-Flash | 13.6 | 177 |
+| GLM-5.3-Flash | 8.9 | 170 |
+| MiniMax-M3.1-Flash | 9.6 | 155 |
+| DeepSeek-V4.1-Flash | 9 | 99 |
 
 | Generating after a long conversation | Before | Now |
 |---|---:|---:|

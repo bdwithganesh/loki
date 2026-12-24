@@ -1207,7 +1207,7 @@ loki chat MODEL                               # a conversation in the terminal
 loki serve MODEL --open                       # chat page and API
 loki download owner/name --list               # what a repository offers
 loki download owner/name:Q4_K_M [--vision]    # with the file for image input
-loki bench MODEL --prompt-tokens 1500 --max-tokens 200 --runs 3
+loki bench MODEL --prompt-tokens 1500 --max-tokens 200 --runs 7
 ```
 
 `run`, `chat`, `serve` and `bench` download a repository or catalog model that is not there yet.
