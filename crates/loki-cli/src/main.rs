@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, FromArgMatches, Parser, Subcommand};
 use loki::engine::{
     ChatMessage, ChatOptions, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
     GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType, MoeExpertFormat, MoeFastPath,
@@ -16,6 +16,8 @@ use loki::serve::{self, ServerConfig};
 mod agent;
 mod doctor;
 mod download;
+mod launch;
+mod project;
 mod quality;
 
 #[derive(Parser, Debug)]
@@ -475,6 +477,8 @@ impl From<CliKvType> for KvCacheType {
 
 #[derive(Clone, Debug)]
 struct RuntimeFlags {
+    /// Only for commands that go on with what they have read before.
+    disk_cache: Option<loki::engine::DiskCache>,
     device: Device,
     gpu_weights: GpuWeightFormat,
     gpu_layers: GpuLayers,
@@ -740,6 +744,14 @@ enum Commands {
     Chat(ChatArgs),
     /// Let the model work in a folder: read, search, change files, calculate, run commands.
     Agent(agent::AgentArgs),
+    /// Start Claude Code, Codex, OpenCode or another program with a model of this computer.
+    Launch(launch::LaunchArgs),
+    /// What Loki knows about the project you are in: its map, definitions, notes and changes.
+    /// Needs no model.
+    Project(project::ProjectArgs),
+    /// Give this knowledge to other programs, as a server for the Model Context Protocol on
+    /// the standard streams.
+    Mcp(project::Place),
     /// Benchmark prompt prefill and token decode throughput.
     Bench(BenchArgs),
     /// Measure what tools, skills and checks change for a model.
@@ -1211,6 +1223,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             draft_max: rt.spec.draft_max,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: rt.disk_cache.clone(),
             kv_page_dir: rt.kv_page_dir.clone(),
             kv_pool_mib: rt.kv_pool_mib,
             kv_page_kib: rt.kv_page_kib,
@@ -1463,6 +1476,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     };
 
     let req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt,
         prompt_tokens: None,
         params,
@@ -1478,6 +1492,17 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 }
 
 async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
+    serve::serve(server_config(args, models_dir, rt)?).await
+}
+
+/// The options of `loki serve` as they are without any argument.
+fn serve_args(args: &[String]) -> Result<ServeArgs> {
+    let command = ServeArgs::augment_args(clap::Command::new("serve").no_binary_name(true));
+    let matches = command.try_get_matches_from(args)?;
+    Ok(ServeArgs::from_arg_matches(&matches)?)
+}
+
+fn server_config(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<ServerConfig> {
     // Without a model the server takes the last one, or lets the user choose on its page.
     let path = match &args.model {
         Some(model) => resolve_model(model, models_dir)?,
@@ -1486,7 +1511,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
     let deepseek = rt.deepseek_extras_for(&path);
     let settings_file = args.tools.settings_file();
     let agent = args.tools.config(args.workspace)?;
-    let config = ServerConfig {
+    Ok(ServerConfig {
         agent,
         deepseek_if_chosen: rt.deepseek_extras(true),
         models_dir: Some(models_dir.to_owned()),
@@ -1510,6 +1535,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         draft_max: rt.spec.draft_max,
         prompt_cache_dir: args.prompt_cache_dir,
         parking_mib: args.parking_mib,
+        disk_cache: args.tools.disk_cache(),
         slot_save_path: args.slot_save_path,
         kv_page_dir: rt.kv_page_dir,
         kv_pool_mib: rt.kv_pool_mib,
@@ -1531,8 +1557,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         max_body_mib: args.max_body_mib.max(1),
         allowed_hosts: args.allowed_hosts,
         open_browser: args.open,
-    };
-    serve::serve(config).await
+    })
 }
 
 fn cmd_models(args: ModelsArgs, models_dir: &Path) -> Result<()> {
@@ -1851,6 +1876,7 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
             continue;
         }
         let req = GenerateRequest {
+            beginnings: rendered.beginnings,
             prompt: rendered.prompt,
             prompt_tokens: Some(prompt_ids),
             params: params.clone(),
@@ -1967,6 +1993,7 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
         // Benchmarks must always evaluate the full prompt.
         engine.clear_prompt_cache();
         let req = GenerateRequest {
+            beginnings: Vec::new(),
             prompt: prompt.clone(),
             prompt_tokens: args
                 .prompt_tokens
@@ -2173,18 +2200,27 @@ fn main() -> Result<()> {
 #[tokio::main]
 async fn start() -> Result<()> {
     let cli = Cli::parse();
+    let log: tracing_subscriber::fmt::writer::BoxMakeWriter = match &cli.command {
+        // The screen belongs to the other program.
+        Commands::Launch(_) => match agent::log_file("launch.log") {
+            Some(file) => tracing_subscriber::fmt::writer::BoxMakeWriter::new(file),
+            None => tracing_subscriber::fmt::writer::BoxMakeWriter::new(io::sink),
+        },
+        _ => tracing_subscriber::fmt::writer::BoxMakeWriter::new(io::stderr),
+    };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new("loki_serve=info,loki_engine=info,loki_cli=info")
             }),
         )
-        .with_writer(io::stderr)
+        .with_writer(log)
         .with_ansi(false)
         .try_init();
 
     let models_dir = cli.models_dir.clone();
     let rt = RuntimeFlags {
+        disk_cache: None,
         device: cli.device.into(),
         gpu_weights: cli.gpu_weights.into(),
         gpu_layers: cli.gpu_layers.unwrap_or(GpuLayers::All),
@@ -2242,6 +2278,22 @@ async fn start() -> Result<()> {
             }
             cmd_serve(args, &models_dir, resolve(&rt)?).await
         }
+        Commands::Project(args) => project::run(&args),
+        Commands::Mcp(place) => project::serve(&place),
+        Commands::Launch(args) => {
+            let folder = agent::data_dir();
+            let config = async |model: Option<&str>, port: u16| {
+                // A conversation and its helpers: more slots would leave less context for each.
+                let mut serve = vec![format!("--port={port}"), "--slots=2".to_owned()];
+                if let Some(model) = model {
+                    download::ensure(model, &models_dir).await?;
+                    serve.push(model.to_owned());
+                }
+                server_config(serve_args(&serve)?, &models_dir, resolve(&rt)?)
+            };
+            let code = launch::run(args, folder, config).await?;
+            std::process::exit(code);
+        }
         Commands::Download(args) => download::run(args, &models_dir).await,
         Commands::Doctor(args) => doctor::run(args, &models_dir),
         Commands::Models(args) => cmd_models(args, &models_dir),
@@ -2260,7 +2312,9 @@ async fn start() -> Result<()> {
         Commands::Agent(args) => {
             download::ensure(&args.model, &models_dir).await?;
             let path = resolve_model(&args.model, &models_dir)?;
-            let engine = load_model(&path, args.ctx_size, resolve(&rt)?, true)?;
+            let mut rt = resolve(&rt)?;
+            rt.disk_cache = args.tools.disk_cache();
+            let engine = load_model(&path, args.ctx_size, rt, true)?;
             tokio::task::spawn_blocking(move || agent::run(&args, engine)).await?
         }
         Commands::Quality(args) => {
@@ -2854,6 +2908,7 @@ mod tests {
 
     fn test_runtime_flags() -> RuntimeFlags {
         RuntimeFlags {
+            disk_cache: None,
             device: Device::Cpu,
             gpu_weights: GpuWeightFormat::F16,
             gpu_layers: GpuLayers::Fixed(0),

@@ -11,10 +11,13 @@
 
 pub mod check;
 mod first;
+mod fold;
 mod form;
 mod helpers;
+pub mod mcp;
 mod model;
 mod opinion;
+pub mod project;
 mod prompt;
 pub mod quality;
 pub mod rank;
@@ -27,6 +30,7 @@ pub mod tools;
 
 pub use helpers::{Doing, News, MOST_HELPERS};
 pub use model::{Ask, Call, Model, ModelError, Piece, Reply};
+pub use project::Project;
 pub use prompt::{expand, instructions};
 pub use run::{run, Decision, End, Event, Finished, Options, User};
 pub use skills::{Skill, Skills};

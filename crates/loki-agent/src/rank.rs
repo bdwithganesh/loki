@@ -90,61 +90,186 @@ pub fn scores<T: AsRef<str>>(texts: &[T], query: &str) -> Vec<f64> {
     scores
 }
 
-/// The passages of `files`, pairs of a path and a text, that fit `query` best. Those that
-/// contain it word for word come first.
+/// The parts of names like `GpuContext`, for programs.
+fn humps(word: &str) -> impl Iterator<Item = &str> {
+    let mut cuts = vec![0];
+    let mut before = ' ';
+    for (at, c) in word.char_indices() {
+        if c.is_uppercase() && before.is_lowercase() {
+            cuts.push(at);
+        }
+        before = c;
+    }
+    cuts.push(word.len());
+    let count = cuts.len();
+    (0..count - 1)
+        .map(move |at| &word[cuts[at]..cuts[at + 1]])
+        .filter(move |_| count > 2)
+}
+
+/// Something that is searched for in many texts, of which each is seen only once.
+pub struct Query {
+    wanted: Vec<String>,
+    exact: String,
+}
+
+/// What a text has of it.
+#[derive(Default)]
+pub struct Found {
+    /// The best passages with their length and how often they have each wanted word.
+    passages: Vec<(Passage, f64, Vec<u16>)>,
+    /// Passages of the text, how many of them have each word, and their length in all.
+    count: usize,
+    with: Vec<usize>,
+    length: f64,
+}
+
+/// Passages of one text that are remembered.
+const PER_TEXT: usize = 8;
+
+impl Query {
+    pub fn new(query: &str) -> Self {
+        let mut wanted = words(query);
+        for word in query.split(|c: char| !c.is_alphanumeric()) {
+            wanted.extend(humps(word).flat_map(words));
+        }
+        wanted.sort();
+        wanted.dedup();
+        Self {
+            wanted,
+            exact: query.trim().trim_matches('"').to_lowercase(),
+        }
+    }
+
+    /// Look at one text. In a `program` parts of names count as words.
+    pub fn read(&self, path: &str, text: &str, program: bool) -> Found {
+        let lower = if text.is_ascii() {
+            text.to_ascii_lowercase()
+        } else {
+            text.to_lowercase()
+        };
+        let mut found = Found {
+            with: vec![0; self.wanted.len()],
+            ..Found::default()
+        };
+        // Words begin with their stems.
+        if !self.wanted.iter().any(|word| lower.contains(word.as_str())) {
+            found.count = (text.len() / 40).div_ceil(LINES / 2);
+            // Half of each passage is also in the next one, and a word has about six letters.
+            found.length = text.len() as f64 / 3.0;
+            return found;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let counted: Vec<(f64, Vec<u16>)> = lines
+            .iter()
+            .map(|line| {
+                let mut counts = vec![0; self.wanted.len()];
+                let mut all = words(line);
+                if program {
+                    let names = line.split(|c: char| !c.is_alphanumeric());
+                    all.extend(names.flat_map(humps).flat_map(words));
+                }
+                for word in &all {
+                    if let Ok(at) = self.wanted.binary_search(word) {
+                        counts[at] += 1;
+                    }
+                }
+                (all.len() as f64, counts)
+            })
+            .collect();
+        for line in (0..lines.len()).step_by(LINES / 2) {
+            let end = (line + LINES).min(lines.len());
+            let mut length = 0.0;
+            let mut counts = vec![0u16; self.wanted.len()];
+            for (words, some) in &counted[line..end] {
+                length += words;
+                for (count, some) in counts.iter_mut().zip(some) {
+                    *count = count.saturating_add(*some);
+                }
+            }
+            found.count += 1;
+            found.length += length;
+            for (with, count) in found.with.iter_mut().zip(&counts) {
+                *with += usize::from(*count > 0);
+            }
+            if counts.iter().any(|&count| count > 0) {
+                let passage = Passage {
+                    path: path.to_owned(),
+                    line: line + 1,
+                    text: lines[line..end].join("\n"),
+                    score: 0.0,
+                };
+                found.passages.push((passage, length, counts));
+            }
+            if end == lines.len() {
+                break;
+            }
+        }
+        if found.passages.len() > PER_TEXT {
+            let worth = |(passage, _, counts): &(Passage, f64, Vec<u16>)| {
+                let different = counts.iter().filter(|&&count| count > 0).count();
+                let all: usize = counts.iter().map(|&count| usize::from(count.min(4))).sum();
+                let exact = passage.text.to_lowercase().contains(&self.exact);
+                std::cmp::Reverse((exact, different, all))
+            };
+            found.passages.sort_by_cached_key(worth);
+            found.passages.truncate(PER_TEXT);
+        }
+        found
+    }
+
+    /// The best passages of all texts. Those that contain the query word for word come first.
+    pub fn best(&self, found: Vec<Found>, most: usize) -> Vec<Passage> {
+        let count = found.iter().map(|found| found.count).sum::<usize>() as f64;
+        let length = found.iter().map(|found| found.length).sum::<f64>();
+        let average = (length / count.max(1.0)).max(1.0);
+        let rare: Vec<f64> = (0..self.wanted.len())
+            .map(|word| {
+                let with = found.iter().filter_map(|found| found.with.get(word));
+                let with = with.sum::<usize>() as f64;
+                ((count - with + 0.5).max(0.5) / (with + 0.5) + 1.0).ln()
+            })
+            .collect();
+        let mut passages: Vec<Passage> = Vec::new();
+        for (mut passage, length, counts) in found.into_iter().flat_map(|found| found.passages) {
+            let size = 0.25 + 0.75 * length / average;
+            let scores = counts.iter().zip(&rare).map(|(&count, rare)| {
+                let count = f64::from(count);
+                rare * count * 2.2 / (count + 1.2 * size)
+            });
+            passage.score = scores.sum();
+            if !self.exact.is_empty() && passage.text.to_lowercase().contains(&self.exact) {
+                passage.score += 100.0;
+            }
+            passages.push(passage);
+        }
+        passages.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut best: Vec<Passage> = Vec::new();
+        for passage in passages {
+            let overlaps = |other: &Passage| {
+                other.path == passage.path && other.line.abs_diff(passage.line) < LINES
+            };
+            if !best.iter().any(overlaps) {
+                best.push(passage);
+            }
+            if best.len() == most {
+                break;
+            }
+        }
+        best
+    }
+}
+
+/// The passages of `files`, pairs of a path and a text, that fit `query` best.
 pub fn search(
     files: impl IntoIterator<Item = (String, String)>,
     query: &str,
     most: usize,
 ) -> Vec<Passage> {
-    let mut passages = Vec::new();
-    for (path, text) in files {
-        let lines: Vec<&str> = text.lines().collect();
-        // Half of each passage is also in the next one, so that none cuts an answer apart.
-        for line in (0..lines.len()).step_by(LINES / 2) {
-            let end = (line + LINES).min(lines.len());
-            passages.push(Passage {
-                path: path.clone(),
-                line: line + 1,
-                text: lines[line..end].join("\n"),
-                score: 0.0,
-            });
-            if end == lines.len() {
-                break;
-            }
-        }
-    }
-    let texts: Vec<&str> = passages
-        .iter()
-        .map(|passage| passage.text.as_str())
-        .collect();
-    let exact = query.trim().trim_matches('"').to_lowercase();
-    let scores: Vec<f64> = scores(&texts, query)
-        .into_iter()
-        .zip(&texts)
-        .map(|(score, text)| {
-            let found = !exact.is_empty() && text.to_lowercase().contains(&exact);
-            score + if found { 100.0 } else { 0.0 }
-        })
-        .collect();
-    for (passage, score) in passages.iter_mut().zip(scores) {
-        passage.score = score;
-    }
-    passages.retain(|passage| passage.score > 0.0);
-    passages.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut best: Vec<Passage> = Vec::new();
-    for passage in passages {
-        let overlaps = |other: &Passage| {
-            other.path == passage.path && other.line.abs_diff(passage.line) < LINES
-        };
-        if !best.iter().any(overlaps) {
-            best.push(passage);
-        }
-        if best.len() == most {
-            break;
-        }
-    }
-    best
+    let query = Query::new(query);
+    let files = files.into_iter();
+    let found = files.map(|(path, text)| query.read(&path, &text, false));
+    query.best(found.collect(), most)
 }
 
 #[cfg(test)]
@@ -160,6 +285,21 @@ mod tests {
         let found = search([file], "who keeps the archive access number?", 3);
         assert!(found[0].text.contains("Okafor"));
         assert!((322..=334).contains(&found[0].line));
+    }
+
+    #[test]
+    fn names_in_programs_have_parts() {
+        let query = Query::new("gpu context");
+        let text = "fn a() {}\nstruct GpuContext {}\n";
+        assert!(!query
+            .best(vec![query.read("a.rs", text, true)], 1)
+            .is_empty());
+        assert!(query
+            .best(vec![query.read("a.rs", text, false)], 1)
+            .is_empty());
+        let query = Query::new("GpuContext");
+        let found = query.read("a.txt", "the context of the gpu", false);
+        assert_eq!(query.best(vec![found], 1).len(), 1);
     }
 
     #[test]

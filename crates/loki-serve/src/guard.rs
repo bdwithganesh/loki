@@ -14,11 +14,13 @@ tokio::task_local! {
 }
 
 /// Facts about the current request that its parsers need.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct RequestScope {
     /// The client runs on this computer, so it may name image files on it.
     pub local_client: bool,
     pub max_body_mib: usize,
+    /// The name of the work that a program of this computer does, see [`crate::work`].
+    pub work: Option<String>,
 }
 
 impl RequestScope {
@@ -30,15 +32,37 @@ impl RequestScope {
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .is_none_or(|ConnectInfo(addr)| addr.ip().to_canonical().is_loopback());
+        let local_client = loopback && !proxied;
+        let mut names = keys(req.headers()).filter_map(|key| crate::work::split(key).1);
         Self {
-            local_client: loopback && !proxied,
+            local_client,
             max_body_mib,
+            work: names.next().filter(|_| local_client).map(str::to_owned),
         }
     }
 
     pub async fn run<F: std::future::Future>(self, future: F) -> F::Output {
         SCOPE.scope(self, future).await
     }
+}
+
+/// The keys that a request brings.
+pub(crate) fn keys(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    let given = headers.get(header::AUTHORIZATION);
+    let given = given
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        });
+    let other = headers.get("x-api-key").and_then(|key| key.to_str().ok());
+    given.into_iter().chain(other).map(str::trim)
+}
+
+/// The name of the work that the current request belongs to.
+pub(crate) fn work() -> Option<String> {
+    SCOPE.try_with(|scope| scope.work.clone()).ok().flatten()
 }
 
 /// Whether the current request may name image files on this computer.

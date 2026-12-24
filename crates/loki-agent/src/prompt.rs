@@ -21,6 +21,19 @@ pub fn instructions(tools: &Toolbox, today: &str, own: &str) -> String {
              Change a file with edit_file instead of writing it again.\n",
         );
     }
+    if tools.project.is_some() {
+        text.push_str(
+            "- The project is known: its map is in the first request, find_code shows where a name \
+             is defined and used, search_files finds the rest. Look up every function, type and \
+             file before you name or use it, and never guess a name.\n\
+             - Keep decisions, commands that work and wishes of the user with remember.\n",
+        );
+    } else if tools.has("remember") {
+        text.push_str(
+            "- When the user tells you something about themselves or how they want things that \
+             counts for later conversations as well, keep it with remember.\n",
+        );
+    }
     if tools.page {
         text.push_str(
             "- After you wrote a page, call show_page, correct what it reports, and show it again.\n",
@@ -87,7 +100,8 @@ pub(crate) fn short_instructions(tools: &Toolbox, today: &str, own: &str) -> Str
 }
 
 /// Messages as the model gets them: `skill` names instructions that belong to the message,
-/// `files` lists what the user has attached. Both stay the same on every later turn, so
+/// `files` lists what the user has attached, `project` is what was known when the
+/// conversation began. They stay the same on every later turn, so
 /// what the model has read can be reused. Without `bodies` skills are left out.
 pub fn expand(messages: &[Value], tools: &Toolbox, bodies: bool) -> Vec<Value> {
     let expanded = messages.iter().map(|message| {
@@ -97,6 +111,17 @@ pub fn expand(messages: &[Value], tools: &Toolbox, bodies: bool) -> Vec<Value> {
         };
         let skill = fields.remove("skill");
         let files = fields.remove("files");
+        let project = fields.remove("project");
+        let project = project.as_ref().and_then(Value::as_str);
+        // First, because other conversations about the project begin with the same.
+        if let Some(project) = project.filter(|_| bodies) {
+            let known = format!("<project>\n{}\n</project>\n\n", project.trim_end());
+            match &mut message["content"] {
+                Value::String(text) => text.insert_str(0, &known),
+                Value::Array(parts) => parts.insert(0, json!({"type": "text", "text": known})),
+                _ => {}
+            }
+        }
         let mut added = String::new();
         let names: Vec<&str> = files
             .iter()

@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::check;
 use crate::first;
+use crate::fold;
 use crate::form;
 use crate::helpers::{self, News};
 use crate::model::{Ask, Call, Model, ModelError, Piece, Reply};
@@ -62,6 +63,8 @@ pub enum Event<'a> {
     Text(&'a str),
     /// The skill for the request.
     Skill(&'a str),
+    /// What is known about the project, which now belongs to the request.
+    Project(&'a str),
     /// A tool begins.
     Call(&'a Call),
     Result(&'a Call, &'a Outcome),
@@ -126,6 +129,7 @@ pub fn run(
     let own = own_instructions(messages);
     if !options.plain {
         note_files(tools, messages);
+        brief(model, tools, messages, user);
     }
     if options.pick_skill && !options.plain {
         pick_skill(tools, messages, user);
@@ -183,6 +187,7 @@ pub fn run(
             });
         }
         let last = steps(messages) >= options.steps || stuck(messages);
+        work.make_room(messages, last, user)?;
         let mut reply = work.reply(messages, last, user)?;
         let wants_program = !last && !options.plain && wants_program(tools, messages);
         if reply.calls.is_empty() && wants_program {
@@ -299,6 +304,9 @@ pub fn run(
                 }
             }
             doubts.append(&mut mistakes);
+            if let (Some(project), true, false) = (&tools.project, tools.is_first, options.plain) {
+                project.done(&tools.request, &text);
+            }
             return Ok(Finished {
                 end: End::Done,
                 text,
@@ -358,6 +366,9 @@ const SEEN: &str =
     "This gives only what you have seen already. If the request is about everything \
                     in a file, compute it with run_code from lines(path) or csv(path).";
 
+const UNCHANGED: &str =
+    "[This is the same text that you have read further above. It has not changed since.]";
+
 impl Work<'_> {
     /// Look at the files of a new request.
     fn look(&self, messages: &mut Vec<Value>, user: &mut dyn User) {
@@ -400,7 +411,9 @@ impl Work<'_> {
                     Decision::Yes => {
                         user.on(Event::Call(&call));
                         let skill = request(messages).map(|request| &request["skill"]);
-                        if let Some(before) = repeated(messages, &call) {
+                        // What a summary stands for is not there to be read again.
+                        let seen = &messages[fold::covered(messages)..];
+                        if let Some(before) = repeated(seen, &call) {
                             Outcome::bad(format!(
                                 "{AGAIN} Use what you know, or do something different. The result \
                                  was:\n{}",
@@ -420,9 +433,14 @@ impl Work<'_> {
                             if user.stopped() {
                                 return Err(ModelError::Stopped);
                             }
-                            if shows_nothing_new(messages, &call, &outcome) {
+                            if shows_nothing_new(seen, &call, &outcome) {
                                 outcome.ok = false;
                                 outcome.text = SEEN.to_owned();
+                            } else if !self.model.is_small()
+                                && self.tight == 0
+                                && was_read(seen, &call, &outcome)
+                            {
+                                outcome.text = UNCHANGED.to_owned();
                             }
                             outcome
                         }
@@ -432,6 +450,112 @@ impl Work<'_> {
             answer(messages, &call, &outcome, user);
         }
         Ok(None)
+    }
+
+    /// What the model gets for the conversation, and how many tries at an answer failed.
+    fn compose(&self, messages: &[Value], last: bool) -> (Vec<Value>, u64) {
+        let mut asked = Vec::new();
+        if !self.system.trim().is_empty() {
+            asked.push(json!({"role": "system", "content": self.system}));
+        }
+        let small = self.model.is_small();
+        let (mut shown, tries) = without_failures(&fold::fold(messages));
+        if !self.options.plain {
+            let hint = request(messages).and_then(|request| first::hint(request, self.tools));
+            let place = shown.iter_mut().rfind(|message| is_request(message));
+            if let (Some(hint), Some(place)) = (hint, place) {
+                append(&mut place["content"], &format!("\n\n{hint}"));
+            }
+        }
+        if small {
+            shown = files_in_request(&shown);
+        }
+        asked.extend(fit(
+            expand(&shown, self.tools, !small && !self.options.plain),
+            self.tight,
+        ));
+        // The request is far up by now, and small models forget it.
+        if let (true, Some(result), Some(request)) = (small, asked.last_mut(), request(messages)) {
+            let request = text_of(request);
+            if result["role"] == "tool" && request.len() < 600 {
+                let reminder = format!("\n\n[Use this to answer the request: {request}]");
+                append(&mut result["content"], &reminder);
+            }
+        }
+        if let (true, Some(message)) = (last, asked.last_mut()) {
+            append(
+                &mut message["content"],
+                "\n\n[No more tools now. Give the best answer with what you have, and say \
+                 what is missing.]",
+            );
+        }
+        (asked, tries)
+    }
+
+    /// Put a summary in the place of the older messages before the context is full.
+    fn make_room(
+        &mut self,
+        messages: &mut Vec<Value>,
+        last: bool,
+        user: &mut dyn User,
+    ) -> Result<(), ModelError> {
+        let context = self.model.context();
+        if self.options.plain || context < ROOM_FOR_ALL {
+            return Ok(());
+        }
+        let full = context - (context / 5).clamp(1500, 32_000);
+        let (mut asked, _) = self.compose(messages, last);
+        let is_full = |asked: &[Value]| {
+            let letters: usize = asked.iter().map(|message| message.to_string().len()).sum();
+            // Some scripts have a token for every letter, but no text has more.
+            if letters < full {
+                return false;
+            }
+            let ask = Ask {
+                messages: asked,
+                tools: Some(&self.schema),
+                effort: None,
+                temperature: None,
+                seed: None,
+                tokens: 1,
+            };
+            self.model.count(&ask).unwrap_or(letters / 3) > full
+        };
+        if !is_full(&asked) {
+            return Ok(());
+        }
+        // A quarter of the context for what stays.
+        let Some(cut) = fold::cut(messages, context * 3 / 4) else {
+            return Ok(());
+        };
+        let facts = fold::facts(&messages[..cut], context / 2);
+        let mut notes = String::new();
+        if !self.model.is_small() {
+            asked = self.compose(&messages[..cut], false).0;
+            asked.push(json!({"role": "user", "content": fold::ASK}));
+            let ask = Ask {
+                messages: &asked,
+                // The same as always, so that nothing has to be read again.
+                tools: Some(&self.schema)
+                    .filter(|tools| tools.as_array().is_some_and(|tools| !tools.is_empty())),
+                effort: Some("none"),
+                temperature: Some(0.2),
+                seed: self.options.seed,
+                tokens: 1000.min(context / 8),
+            };
+            match self.model.ask(&ask, &mut |_| {}) {
+                Ok(reply) => {
+                    user.on(Event::Reply(&reply));
+                    notes = check::without_doubts(&messages[..cut], &reply.text, self.tools);
+                }
+                Err(ModelError::Stopped) => return Err(ModelError::Stopped),
+                // The facts alone have to do.
+                Err(_) => {}
+            }
+        }
+        push(messages, fold::summary(cut, &facts, &notes), user);
+        self.tight = 0;
+        Ok(())
     }
 
     /// One reply of the model that says or does something, if it can.
@@ -449,49 +573,11 @@ impl Work<'_> {
         let temperature = self.options.temperature.or(careful.then_some(0.3));
         let mut attempt = 0;
         loop {
-            let mut asked = Vec::new();
-            if !self.system.trim().is_empty() {
-                asked.push(json!({"role": "system", "content": self.system}));
-            }
-            let small = self.model.is_small();
-            let (mut shown, tries) = without_failures(messages);
-            if !self.options.plain {
-                let hint = request(messages).and_then(|request| first::hint(request, self.tools));
-                let place = shown
-                    .iter_mut()
-                    .rfind(|message| message["role"] == "user" && message.get("note").is_none());
-                if let (Some(hint), Some(place)) = (hint, place) {
-                    append(&mut place["content"], &format!("\n\n{hint}"));
-                }
-            }
+            let (asked, tries) = self.compose(messages, last);
             // A model that repeats itself needs more variety.
             let again = messages
                 .last()
                 .is_some_and(|message| text_of(message).starts_with(AGAIN));
-            if small {
-                shown = files_in_request(&shown);
-            }
-            asked.extend(fit(
-                expand(&shown, self.tools, !small && !self.options.plain),
-                self.tight,
-            ));
-            // The request is far up by now, and small models forget it.
-            if let (true, Some(result), Some(request)) =
-                (small, asked.last_mut(), request(messages))
-            {
-                let request = text_of(request);
-                if result["role"] == "tool" && request.len() < 600 {
-                    let reminder = format!("\n\n[Use this to answer the request: {request}]");
-                    append(&mut result["content"], &reminder);
-                }
-            }
-            if let (true, Some(message)) = (last, asked.last_mut()) {
-                append(
-                    &mut message["content"],
-                    "\n\n[No more tools now. Give the best answer with what you have, and say \
-                     what is missing.]",
-                );
-            }
             let ask = Ask {
                 messages: &asked,
                 // Without the tools the prompt would have to be read again, so only a model
@@ -568,10 +654,14 @@ fn correction(doubts: &[String], mistakes: &[String]) -> String {
     )
 }
 
+/// Is this message from the user, and not from the harness?
+pub(crate) fn is_request(message: &Value) -> bool {
+    message["role"] == "user" && message.get("note").is_none()
+}
+
 /// The last request of the user.
 fn request(messages: &[Value]) -> Option<&Value> {
-    let mut requests = messages.iter().rev();
-    requests.find(|message| message["role"] == "user" && message.get("note").is_none())
+    messages.iter().rfind(|message| is_request(message))
 }
 
 /// The messages at the beginning of a turn that show its files.
@@ -794,6 +884,34 @@ fn note_files(tools: &Toolbox, messages: &mut [Value]) {
     }
 }
 
+/// Tell the model at the beginning of a conversation what is known about the project.
+fn brief(model: &dyn Model, tools: &Toolbox, messages: &mut [Value], user: &mut dyn User) {
+    let Some(project) = &tools.project else {
+        return;
+    };
+    let first = messages
+        .iter()
+        .filter(|message| is_request(message))
+        .count()
+        == 1;
+    if !first || model.is_small() || model.context() < 2 * ROOM_FOR_ALL {
+        return;
+    }
+    let Some(request) = messages.last_mut().filter(|message| is_request(message)) else {
+        return;
+    };
+    if request.get("project").is_some() {
+        return;
+    }
+    // About a tenth of the context, in characters.
+    let most = (model.context() * 3 / 10).min(6000);
+    let known = project.briefing(&text_of(request), most);
+    if !known.trim().is_empty() {
+        user.on(Event::Project(&known));
+        request["project"] = known.into();
+    }
+}
+
 fn pick_skill(tools: &Toolbox, messages: &mut [Value], user: &mut dyn User) {
     let Some(message) = messages.last_mut() else {
         return;
@@ -897,7 +1015,7 @@ fn understand(tools: &Toolbox, mut call: Call) -> (Call, Option<String>) {
 }
 
 /// The calls of an assistant message.
-fn calls_of(message: &Value) -> impl Iterator<Item = Call> + '_ {
+pub(crate) fn calls_of(message: &Value) -> impl Iterator<Item = Call> + '_ {
     let calls = message["tool_calls"].as_array().into_iter().flatten();
     calls.map(|call| {
         let arguments = &call["function"]["arguments"];
@@ -972,6 +1090,15 @@ fn repeated(messages: &[Value], call: &Call) -> Option<String> {
         .iter()
         .find(|message| message["tool_call_id"] == id.as_str());
     Some(result.map(text_of).unwrap_or_default())
+}
+
+/// The same part of a file was read before, and it is long enough to be worth a hint.
+fn was_read(messages: &[Value], call: &Call, outcome: &Outcome) -> bool {
+    let mut results = messages.iter().filter(|message| message["role"] == "tool");
+    call.name == "read_file"
+        && outcome.ok
+        && outcome.text.len() > 400
+        && results.any(|message| message["content"] == outcome.text.as_str())
 }
 
 /// A program only shows again what the harness has shown of a file, or another search finds

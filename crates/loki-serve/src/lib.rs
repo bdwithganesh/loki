@@ -17,6 +17,7 @@ pub mod responses;
 pub mod state;
 pub mod stream;
 mod tools;
+pub mod work;
 
 use std::future::IntoFuture;
 use std::path::PathBuf;
@@ -65,6 +66,7 @@ pub fn router(state: AppState) -> Router {
             get(agent::routes::about).post(agent::routes::agent),
         )
         .route("/v1/agent/events", get(agent::routes::listen))
+        .route("/v1/guest", get(compat::guest))
         .route("/v1/agent/stop", post(agent::routes::stop))
         .route(
             "/v1/agent/files/{chat}",
@@ -181,6 +183,44 @@ async fn gpu_lost() {
 ///
 /// Without a model it waits until one is chosen on the page.
 pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
+    let server = Server::bind(config).await?;
+    let stop = shutdown_signal(server.state.clone());
+    server.run(stop).await
+}
+
+/// A server that has its address and loads its model.
+pub struct Server {
+    listener: tokio::net::TcpListener,
+    address: std::net::SocketAddr,
+    state: AppState,
+    config: ServerConfig,
+    failed: Option<tokio::sync::oneshot::Receiver<String>>,
+}
+
+impl Server {
+    pub fn address(&self) -> std::net::SocketAddr {
+        self.address
+    }
+
+    /// Where its model is; empty if there is none yet.
+    pub fn model(&self) -> &std::path::Path {
+        &self.config.model_path
+    }
+
+    pub async fn bind(config: ServerConfig) -> anyhow::Result<Self> {
+        bind(config).await
+    }
+
+    /// Answer requests until `stop` resolves, and what is in progress then.
+    pub async fn run(
+        self,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        run(self, stop).await
+    }
+}
+
+async fn bind(config: ServerConfig) -> anyhow::Result<Server> {
     let started_with = config.clone();
     let config = control::with_kept(config);
     if config.agent.workspace.is_some()
@@ -298,19 +338,40 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
     }
     let page = page::url(local_addr);
     tracing::info!("chat page: {page}");
+    Ok(Server {
+        listener,
+        address: local_addr,
+        state,
+        config,
+        failed: fail_rx,
+    })
+}
+
+async fn run(
+    server: Server,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let Server {
+        listener,
+        address,
+        state,
+        config,
+        failed,
+    } = server;
     if config.open_browser {
+        let page = page::url(address);
         if let Err(err) = page::open_in_browser(&page) {
             tracing::warn!("could not open the browser: {err}");
         }
     }
     let app = router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(state))
+        .with_graceful_shutdown(stop)
         .into_future();
     tokio::pin!(server);
 
     let load_failure = async move {
-        match fail_rx {
+        match failed {
             Some(failed) => match failed.await {
                 Ok(err) => Some(err),
                 // Dropping the sender means the model loaded successfully.
@@ -333,6 +394,9 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         () = gpu_lost() => {
             anyhow::bail!("the GPU driver dropped the device; start the server again");
         }
+    }
+    if let Some(engine) = state.engine() {
+        let _ = tokio::task::spawn_blocking(move || engine.keep_now()).await;
     }
     Ok(())
 }
@@ -420,6 +484,7 @@ pub fn load_engine(
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -469,6 +534,7 @@ mod tests {
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             slot_save_path: None,
             kv_page_dir: None,
             kv_pool_mib: None,
@@ -814,6 +880,7 @@ mod tests {
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             slot_save_path: None,
             kv_page_dir: None,
             kv_pool_mib: None,
@@ -1159,6 +1226,7 @@ mod tests {
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -1242,6 +1310,7 @@ mod tests {
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: Some(pages.clone()),
             kv_pool_mib: Some(1),
             kv_page_kib: Some(4),
@@ -1519,6 +1588,7 @@ mod tests {
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -1573,6 +1643,7 @@ mod tests {
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -1883,6 +1954,7 @@ mod tests {
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -2163,6 +2235,7 @@ mod tests {
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -2609,6 +2682,7 @@ mod tests {
             ..loki_engine::SamplingParams::default()
         };
         let gen_req = loki_engine::GenerateRequest {
+            beginnings: Vec::new(),
             prompt: "t0".to_string(),
             prompt_tokens: Some(vec![2, 3]),
             params,
@@ -2619,7 +2693,7 @@ mod tests {
             logprobs: None,
         };
         let (rx, guard) =
-            crate::stream::spawn_generation(state.clone(), engine, gen_req, Vec::new(), None);
+            crate::stream::spawn_generation(state.clone(), engine, gen_req, Vec::new(), None, None);
         drop(rx);
         drop(guard);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

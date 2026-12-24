@@ -22,6 +22,7 @@ use crate::openai::apply_common_sampling;
 use crate::state::{anthropic_error, AppState, RequestId};
 use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
 use crate::tools::{self, ParsedToolCalls, StreamAction, ToolSchemas, ToolStreamParser};
+use crate::work::Work;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AnthropicMessage {
@@ -82,6 +83,24 @@ fn engine_anthropic_error(err: &EngineError, rid: &RequestId) -> Response {
         _ => "api_error",
     };
     anthropic_error(status, kind, msg, rid)
+}
+
+/// The instructions, without the note on who pays that Claude Code puts before them. It says
+/// nothing to the model, and as it is a different one for every conversation, all that comes
+/// after it would have to be read anew each time.
+fn system_text(system: &Value) -> Result<String, String> {
+    const NOTE: &str = "x-anthropic-billing-header:";
+    let Value::Array(blocks) = system else {
+        return extract_text_blocks(system, "system");
+    };
+    let is_note = |block: &&Value| {
+        let text = block.get("text").and_then(Value::as_str);
+        text.is_some_and(|text| text.starts_with(NOTE) && !text.trim_end().contains('\n'))
+    };
+    let blocks = blocks.iter().filter(|block| !is_note(block));
+    let texts = blocks.map(|block| extract_text_blocks(&json!([block]), "system"));
+    let texts: Result<Vec<String>, String> = texts.collect();
+    Ok(texts?.join("\n\n"))
 }
 
 fn extract_text_blocks(value: &Value, what: &str) -> Result<String, String> {
@@ -184,7 +203,7 @@ fn convert_anthropic_messages_inner(
     let mut out: Vec<ChatMessage> = Vec::new();
     let mut images: Vec<Vec<u8>> = Vec::new();
     if let Some(system) = &req.system {
-        let text = extract_text_blocks(system, "system")?;
+        let text = system_text(system)?;
         if !text.is_empty() {
             out.push(ChatMessage::new("system", text));
         }
@@ -461,7 +480,9 @@ fn build_anthropic_options(req: &MessagesRequest) -> Result<ChatOptions, String>
 }
 
 struct AnthropicPrompt {
+    messages: Vec<ChatMessage>,
     prompt: String,
+    beginnings: Vec<usize>,
     prompt_ids: Vec<u32>,
     starts_in_reasoning: bool,
     images: Vec<Vec<u8>>,
@@ -498,7 +519,9 @@ fn prepare_prompt(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPro
         return Err("The rendered prompt is empty.".to_string());
     }
     Ok(AnthropicPrompt {
+        messages,
         prompt,
+        beginnings: rendered.beginnings,
         prompt_ids,
         starts_in_reasoning,
         images,
@@ -950,7 +973,14 @@ pub async fn messages(
     let schemas = parse_tools.then(|| ToolSchemas::new(req.tools.as_ref()));
     let arch = state.model_info().map(|i| i.architecture);
     let muse = crate::output::is_muse_architecture(arch.as_deref());
+    let form = crate::openai::OutputForm {
+        arch: arch.clone(),
+        schemas: schemas.clone(),
+    };
+    let tools_given = req.tools.as_ref().map_or(0, Vec::len);
+    let work = Work::of(&state, &prepared.messages, tools_given, &form);
     let gen_req = GenerateRequest {
+        beginnings: prepared.beginnings,
         prompt: prepared.prompt,
         prompt_tokens: if prepared.images.is_empty() {
             Some(prepared.prompt_ids.clone())
@@ -974,6 +1004,7 @@ pub async fn messages(
         gen_req,
         prepared.images,
         Some(permit),
+        work,
     );
     if streaming {
         anthropic_sse_stream(
@@ -1105,6 +1136,21 @@ mod tests {
             build_anthropic_options(&req2).unwrap().enable_thinking,
             Some(true)
         );
+    }
+
+    #[test]
+    fn the_note_on_who_pays_is_no_instruction() {
+        let text = |text: &str| json!({"type": "text", "text": text});
+        let note = "x-anthropic-billing-header: cc_version=2.1.358.a53; cc_entrypoint=cli;";
+        let system = json!([text(note), text("You are an agent."), text("Be brief.")]);
+        assert_eq!(
+            system_text(&system).unwrap(),
+            "You are an agent.\n\nBe brief."
+        );
+        let more = format!("{note}\nBe brief.");
+        assert_eq!(system_text(&json!([text(&more)])).unwrap(), more);
+        assert_eq!(system_text(&json!("Be brief.")).unwrap(), "Be brief.");
+        assert!(system_text(&json!([{"type": "image"}])).is_err());
     }
 
     #[test]

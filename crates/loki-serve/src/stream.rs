@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::common::classify_engine_error;
 use crate::state::AppState;
+use crate::work::Work;
 
 /// Messages produced by a background generation task.
 pub enum GenMessage {
@@ -41,13 +42,17 @@ impl CancelGuard {
 
 /// Run [`Engine::generate`] on the blocking pool, publish counters and forward
 /// streaming events. `state.begin_request` must have been called by the handler.
-pub fn spawn_generation(
+pub(crate) fn spawn_generation(
     state: AppState,
     engine: Engine,
     request: GenerateRequest,
     images: Vec<Vec<u8>>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    work: Option<Work>,
 ) -> (mpsc::Receiver<GenMessage>, CancelGuard) {
+    if let Some(work) = &work {
+        work.begin();
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_task = Arc::clone(&cancel);
     let (tx, rx) = mpsc::channel::<GenMessage>(64);
@@ -79,7 +84,12 @@ pub fn spawn_generation(
             Ok(_) => true,
             Err(err) => !classify_engine_error(err).0.is_server_error(),
         });
+        let answer = result.as_ref().ok().filter(|_| work.is_some());
+        let answer = answer.map(|answer| answer.content.clone());
         let _ = tx.blocking_send(GenMessage::Finished(result));
+        if let (Some(work), Some(answer)) = (work, answer) {
+            work.end(&answer);
+        }
     });
 
     (

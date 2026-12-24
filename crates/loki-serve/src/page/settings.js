@@ -237,6 +237,8 @@ function loadForm(model, loaded) {
       choice("kv_type", { "": "Automatic", f16: "16 bits", int8: "8 bits" })),
     line("Main memory for waiting chats, in GB", "Chats that wait for their turn are kept there, and go on without being read again.",
       number("parking_mib", { least: 0, most: 1024, step: 0.1, scale: 1024, hint: "Automatic" })),
+    line("Disk for what was read, in GB", "Files, instructions and chats are not read again, also after a restart. 0 keeps nothing on the disk.",
+      number("disk_mib", { least: 0, most: 4096, step: 0.1, scale: 1024, hint: "Automatic" })),
   ];
   if (model.vision) {
     lines.push(line("See images", "Takes some more graphics memory.", toggle("load-vision", draft.vision !== false, (is) => set("vision", is ? undefined : false))));
@@ -461,6 +463,7 @@ function serverPane() {
     ["Agents at work", about.agents],
     ["Requests that wait", about.waiting],
     ["Chats kept in main memory", parked ? `${parked.conversations}, ${gb(parked.bytes)} of ${gb(parked.limit_bytes)}; ${parked.returned} went on from there` : ""],
+    ["Kept on the disk", parked?.disk_limit_bytes ? `${gb(parked.disk_bytes)} of ${gb(parked.disk_limit_bytes)}` : ""],
     ["Main memory", `${gb(memory.free)} free of ${gb(memory.total)}`],
     ["Graphics processors", about.gpus.join(", ")],
   ].filter(([, fact]) => fact !== undefined && fact !== "" && fact !== null);

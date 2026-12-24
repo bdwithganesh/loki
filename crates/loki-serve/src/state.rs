@@ -59,6 +59,8 @@ pub struct ServerConfig {
     pub prompt_cache_dir: Option<PathBuf>,
     /// Main memory for conversations that wait for a slot (`--parking-mib`).
     pub parking_mib: Option<u64>,
+    /// Folder for what was read of conversations, and MiB for it (`--disk-cache-mib`).
+    pub disk_cache: Option<loki_engine::DiskCache>,
     /// Directory for manual `POST /slots/{id}?action=save|restore` snapshots
     /// (`--slot-save-path`). Required for manual slot save/restore endpoints.
     pub slot_save_path: Option<PathBuf>,
@@ -154,6 +156,7 @@ impl ServerConfig {
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             parking_mib: None,
+            disk_cache: None,
             slot_save_path: None,
             kv_page_dir: None,
             kv_pool_mib: None,
@@ -302,6 +305,8 @@ struct InnerState {
     waiting: AtomicUsize,
     /// Runs of agents, and who gets their events.
     listeners: crate::agent::Listeners,
+    /// Programs that said that they use this server.
+    guests: AtomicUsize,
     /// Conversations that `/v1/responses` can go on with.
     kept: crate::responses::Kept,
     /// Internal errors since the last request that succeeded.
@@ -351,10 +356,15 @@ impl AppState {
                 slot_semaphore: RwLock::new(slots(config_slots)),
                 waiting: AtomicUsize::new(0),
                 listeners: crate::agent::Listeners::default(),
+                guests: AtomicUsize::new(0),
                 kept: crate::responses::Kept::default(),
                 failures_in_a_row: AtomicU64::new(0),
             }),
         }
+    }
+
+    pub(crate) fn guests(&self) -> &AtomicUsize {
+        &self.inner.guests
     }
 
     pub(crate) fn listeners(&self) -> &crate::agent::Listeners {
@@ -531,26 +541,9 @@ impl AppState {
         let Some(expected) = self.api_key() else {
             return true;
         };
-        let headers = req.headers();
-        if let Some(v) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(token) = v
-                .strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-            {
-                if guard::same_key(token.trim(), expected) {
-                    return true;
-                }
-            }
-        }
-        if let Some(v) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-            if guard::same_key(v.trim(), expected) {
-                return true;
-            }
-        }
-        false
+        guard::keys(req.headers()).any(|key| {
+            guard::same_key(key, expected) || guard::same_key(crate::work::split(key).0, expected)
+        })
     }
 
     pub fn tokenize_prompt(&self, prompt: &str) -> Option<Vec<u32>> {
@@ -784,6 +777,7 @@ pub(crate) fn load_engine(
         draft_max: config.draft_max,
         prompt_cache_dir: config.prompt_cache_dir.clone(),
         parking_mib: config.parking_mib,
+        disk_cache: config.disk_cache.clone(),
         kv_page_dir: config.kv_page_dir.clone(),
         kv_pool_mib: config.kv_pool_mib,
         kv_page_kib: config.kv_page_kib,

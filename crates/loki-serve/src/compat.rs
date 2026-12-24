@@ -94,14 +94,36 @@ pub async fn health(State(state): State<AppState>) -> Response {
         "version": SERVER_VERSION,
         "model": state.model_alias(),
         "architecture": info.as_ref().map(|i| i.architecture.clone()),
+        "vision": info.as_ref().is_some_and(|i| i.vision.is_some()),
         "context_capacity": context_capacity(&state),
         "max_slots": max_slots,
         "slots_busy": active.min(max_slots),
         "slots_total": max_slots,
         "requests_waiting": state.waiting_requests(),
         "uptime_seconds": state.uptime_seconds(),
+        "guests": state.guests().load(std::sync::atomic::Ordering::Relaxed),
     });
     (status, Json(body)).into_response()
+}
+
+/// `GET /v1/guest`: a program that uses this server says so for as long as the connection is
+/// open. `loki launch` waits for them before it ends the server that it started.
+pub async fn guest(State(state): State<AppState>) -> Response {
+    use std::sync::atomic::Ordering::Relaxed;
+    struct Guest(AppState);
+    impl Drop for Guest {
+        fn drop(&mut self) {
+            self.0.guests().fetch_sub(1, Relaxed);
+        }
+    }
+    state.guests().fetch_add(1, Relaxed);
+    let guest = Guest(state);
+    let nothing = stream::pending::<Result<Event, Infallible>>().map(move |event| {
+        let _here = &guest;
+        event
+    });
+    let alive = KeepAlive::new().interval(std::time::Duration::from_secs(5));
+    Sse::new(nothing).keep_alive(alive).into_response()
 }
 
 pub async fn props(State(state): State<AppState>) -> Response {
@@ -1347,6 +1369,7 @@ pub async fn completion(
     }
 
     let gen_req = loki_engine::GenerateRequest {
+        beginnings: Vec::new(),
         prompt: String::new(),
         prompt_tokens: Some(prompt_ids.clone()),
         params: params.clone(),
@@ -1360,7 +1383,14 @@ pub async fn completion(
         return crate::state::busy_response(false, &rid);
     };
     state.begin_request(&rid.0, prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Vec::new(), Some(permit));
+    let (rx, guard) = spawn_generation(
+        state.clone(),
+        engine,
+        gen_req,
+        Vec::new(),
+        Some(permit),
+        None,
+    );
     if streaming {
         let meta = LlamaStreamMeta {
             prompt_text,

@@ -8,8 +8,11 @@ mod page;
 pub(crate) mod table;
 pub mod web;
 
+use std::sync::Arc;
+
 use serde_json::{json, Map, Value};
 
+use crate::project::Project;
 use crate::skills::Skills;
 use code::Sandbox;
 use files::Folder;
@@ -22,6 +25,12 @@ pub struct Toolbox {
     pub sandbox: Sandbox,
     /// The files of the conversation, or a folder of the user.
     pub folder: Option<Folder>,
+    /// What is known about the folder, if it is a project.
+    pub project: Option<Arc<Project>>,
+    /// Keeps notes for later conversations; the project does that for its own.
+    pub notes: Option<Arc<Project>>,
+    /// The conversation is with the user, not with another agent, so its requests are kept.
+    pub is_first: bool,
     /// The folder was made for this conversation, so the model may change it freely.
     pub own_folder: bool,
     pub web: Option<Web>,
@@ -127,6 +136,24 @@ const SEARCH_FILES: Spec = Spec {
     about: "Find the passages in all files that fit a question or some words best. \
             Better than reading long documents from start to end.",
     parameters: &[("query", "string", true, "Words that the passage contains")],
+};
+const FIND_CODE: Spec = Spec {
+    name: "find_code",
+    about: "Where a function, type, constant or file of the project is defined, with its text and \
+            the lines that use it. Finds similar names if there is none like this.",
+    parameters: &[("name", "string", true, "Like parse_header or Engine::run")],
+};
+const REMEMBER: Spec = Spec {
+    name: "remember",
+    about: "Keep a fact for all later conversations: a wish of the user, a decision and its \
+            reason, a command that works, a trap. No secrets, and nothing that only this \
+            conversation needs.",
+    parameters: &[(
+        "text",
+        "string",
+        true,
+        "One or two sentences that can be understood alone",
+    )],
 };
 const WRITE_FILE: Spec = Spec {
     name: "write_file",
@@ -273,6 +300,9 @@ impl Toolbox {
         Self {
             sandbox,
             folder: None,
+            project: None,
+            notes: None,
+            is_first: true,
             own_folder: true,
             web: None,
             commands: false,
@@ -291,7 +321,11 @@ impl Toolbox {
     fn specs(&self) -> Vec<Spec> {
         let mut specs = vec![RUN_CODE];
         if self.folder.is_some() {
-            specs.extend([LIST_FILES, READ_FILE, SEARCH_FILES, WRITE_FILE, EDIT_FILE]);
+            specs.extend([LIST_FILES, READ_FILE, SEARCH_FILES]);
+            if self.project.is_some() {
+                specs.push(FIND_CODE);
+            }
+            specs.extend([WRITE_FILE, EDIT_FILE]);
             if self.commands {
                 specs.push(RUN_COMMAND);
             }
@@ -308,11 +342,19 @@ impl Toolbox {
         if self.helpers {
             specs.push(DELEGATE);
         }
+        if self.memory().is_some() {
+            specs.push(REMEMBER);
+        }
         specs.retain(|spec| !self.without.iter().any(|name| name == spec.name));
         if let Some(only) = &self.only {
             specs.retain(|spec| only.iter().any(|name| name == spec.name));
         }
         specs
+    }
+
+    /// Where facts are kept for later conversations.
+    fn memory(&self) -> Option<&Arc<Project>> {
+        self.project.as_ref().or(self.notes.as_ref())
     }
 
     /// The tools in the form of the OpenAI interface.
@@ -353,6 +395,9 @@ impl Toolbox {
             "cat" | "open_file" | "view" | "view_file" | "read" => "read_file",
             "ls" | "dir" | "list" | "list_directory" | "list_dir" => "list_files",
             "grep" | "search_file" | "find_in_files" => "search_files",
+            "find_definition" | "goto_definition" | "find_symbol" | "find_function"
+            | "find_name" | "find_references" => "find_code",
+            "save_memory" | "memory" | "note" | "add_memory" => "remember",
             "create_file" | "save_file" | "write" => "write_file",
             "str_replace" | "replace" | "edit" | "update_file" | "replace_in_file" => "edit_file",
             "preview" | "open_preview" | "render" | "show_html" => "show_page",
@@ -489,6 +534,13 @@ impl Toolbox {
                 None => Outcome::bad(format!("There are the skills {}.", self.skills.names())),
             };
         }
+        if let (Some(memory), "remember") = (self.memory(), name) {
+            return match memory.remember(text("text")) {
+                Ok(true) => Outcome::good("Kept for later conversations."),
+                Ok(false) => Outcome::good("This is known already."),
+                Err(error) => Outcome::bad(format!("It could not be kept: {error}")),
+            };
+        }
         if let (Some(web), "web_search" | "read_page") = (&self.web, name) {
             let result = if name == "web_search" {
                 search_web(web, text("query"), text("language"))
@@ -500,6 +552,19 @@ impl Toolbox {
         let Some(folder) = &self.folder else {
             return Outcome::bad("There are no files in this conversation.");
         };
+        let changed = |path: &str| {
+            if let Some(project) = &self.project {
+                project.wrote(path, &self.request);
+            }
+        };
+        if let Some(project) = &self.project {
+            match name {
+                "list_files" => return Outcome::good(project.overview(text("folder"), most)),
+                "search_files" => return Outcome::good(project.search(text("query"), most)),
+                "find_code" => return Outcome::good(project.find(text("name"), most)),
+                _ => {}
+            }
+        }
         let result = match name {
             "list_files" => Ok(list(folder, text("folder"))),
             "read_file" => {
@@ -516,7 +581,20 @@ impl Toolbox {
                         .flatten();
                     match table {
                         Some(table) => about_table(&table, path, &text, most),
-                        None => part(&text, from.unwrap_or(1).max(1) as usize, most),
+                        None => {
+                            let from = from.unwrap_or(1).max(1) as usize;
+                            let part = part(&text, from, most);
+                            let whole = part.len() >= text.trim_end().len();
+                            let project = self.project.as_ref().filter(|_| from == 1 && !whole);
+                            match project {
+                                // Where to read on.
+                                Some(project) => {
+                                    let outline = project.overview(path, most / 5);
+                                    format!("{part}\n\nDefinitions in {outline}")
+                                }
+                                None => part,
+                            }
+                        }
                     }
                 })
             }
@@ -529,6 +607,7 @@ impl Toolbox {
                 };
                 let content = before + content;
                 folder.write(path, &content).map(|()| {
+                    changed(path);
                     format!(
                         "Saved {path}, {}.{}",
                         size(path, &content),
@@ -540,6 +619,7 @@ impl Toolbox {
                 let path = text("path");
                 let done = folder.edit(path, text("old"), text("new"));
                 done.and_then(|()| folder.read(path)).map(|content| {
+                    changed(path);
                     format!(
                         "Changed {path}, now {}.{}",
                         size(path, &content),
@@ -547,7 +627,13 @@ impl Toolbox {
                     )
                 })
             }
-            "run_command" => return command::run(folder.root(), text("command")),
+            "run_command" => {
+                let outcome = command::run(folder.root(), text("command"));
+                if let Some(project) = &self.project {
+                    project.refresh(&self.request);
+                }
+                return outcome;
+            }
             _ => return Outcome::bad(format!("There is no tool '{name}'.")),
         };
         match result {
@@ -646,6 +732,7 @@ fn find<'a>(given: &'a Map<String, Value>, parameter: &str) -> Option<&'a Value>
             "input",
         ],
         "url" => &["link", "address", "uri", "page"],
+        "name" if given.contains_key("symbol") => &["symbol"],
         "from_line" => &["line", "start_line", "offset", "start"],
         "name" => &["skill", "skill_name"],
         "folder" => &["path", "directory", "dir"],

@@ -28,6 +28,7 @@ use crate::stream::{
     collect_generation, guarded_stream, spawn_generation, CancelGuard, GenMessage,
 };
 use crate::tools::{self, ParsedToolCalls, StreamAction, ToolSchemas, ToolStreamParser};
+use crate::work::Work;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct StreamOptions {
@@ -1101,9 +1102,9 @@ fn chat_zero_stream(
 /// How the text of a model is taken apart into text, thoughts and calls of tools.
 #[derive(Clone)]
 pub(crate) struct OutputForm {
-    arch: Option<String>,
+    pub(crate) arch: Option<String>,
     /// The tools of the request, if calls of them are looked for.
-    schemas: Option<ToolSchemas>,
+    pub(crate) schemas: Option<ToolSchemas>,
 }
 
 impl OutputForm {
@@ -1135,6 +1136,7 @@ pub(crate) struct PreparedChat {
     /// Nothing is to be generated.
     zero: bool,
     pub(crate) output: OutputForm,
+    work: Option<Work>,
 }
 
 pub(crate) fn prepare_chat(
@@ -1178,7 +1180,10 @@ pub(crate) fn prepare_chat(
             .then(|| ToolSchemas::new(req.tools.as_ref().and_then(Value::as_array))),
     };
     let muse = output.is_muse();
+    let tools = req.tools.as_ref().and_then(Value::as_array);
+    let tools = tools.map_or(0, Vec::len);
     let request = GenerateRequest {
+        beginnings: rendered.beginnings,
         prompt,
         prompt_tokens: images.is_empty().then_some(prompt_ids),
         params,
@@ -1194,6 +1199,7 @@ pub(crate) fn prepare_chat(
         zero: zero && images.is_empty(),
         images,
         prompt_tokens: needed,
+        work: Work::of(state, &messages, tools, &output),
         output,
     })
 }
@@ -1213,6 +1219,7 @@ pub(crate) async fn begin_chat(
         chat.request,
         chat.images,
         Some(permit),
+        chat.work,
     ))
 }
 
@@ -1663,6 +1670,7 @@ pub async fn completions(
     }
 
     let gen_req = GenerateRequest {
+        beginnings: Vec::new(),
         prompt: String::new(),
         prompt_tokens: Some(prompt_ids.clone()),
         params,
@@ -1676,7 +1684,14 @@ pub async fn completions(
         return crate::state::busy_response(false, &rid);
     };
     state.begin_request(&rid.0, prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Vec::new(), Some(permit));
+    let (rx, guard) = spawn_generation(
+        state.clone(),
+        engine,
+        gen_req,
+        Vec::new(),
+        Some(permit),
+        None,
+    );
     if streaming {
         completion_sse_stream(rx, guard, id, created, model, include_usage, prompt_text)
     } else {

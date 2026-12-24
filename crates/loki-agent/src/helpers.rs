@@ -108,6 +108,7 @@ pub(crate) fn run(
     }
     let tools = Toolbox {
         helpers: false,
+        is_first: false,
         // These need the program of the user, which waits for this call.
         page: false,
         only: None,

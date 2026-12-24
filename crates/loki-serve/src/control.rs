@@ -89,6 +89,9 @@ pub struct Choices {
     pub kv_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parking_mib: Option<u64>,
+    /// Disk for what was read of conversations; 0 keeps nothing there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_mib: Option<u64>,
     /// Load the file for pictures, if the model has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision: Option<bool>,
@@ -152,6 +155,9 @@ impl Choices {
         }
         config.vram_budget_mib = self.vram_mib.or(config.vram_budget_mib);
         config.parking_mib = self.parking_mib.or(config.parking_mib);
+        if let (Some(disk), Some(mib)) = (&mut config.disk_cache, self.disk_mib) {
+            disk.mib = mib;
+        }
         crate::memory::preflight_server_config(&config)?;
         Ok(config)
     }

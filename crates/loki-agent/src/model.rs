@@ -64,6 +64,11 @@ pub trait Model: Sync {
     /// Tokens of the longest conversation.
     fn context(&self) -> usize;
 
+    /// Tokens of a question, if that can be told without asking it.
+    fn count(&self, _ask: &Ask) -> Option<usize> {
+        None
+    }
+
     /// The model was trained to call tools, and its template has a place for them.
     /// Others are taught it with words.
     fn knows_tools(&self) -> bool {

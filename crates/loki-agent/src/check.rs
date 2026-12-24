@@ -262,6 +262,17 @@ fn evidence(messages: &[Value]) -> Evidence {
     }
 }
 
+/// The lines of `text` that say nothing without support in `messages`.
+pub(crate) fn without_doubts(messages: &[Value], text: &str, tools: &Toolbox) -> String {
+    if doubts(messages, text, tools).is_empty() {
+        return text.to_owned();
+    }
+    let lines = text
+        .lines()
+        .filter(|line| doubts(messages, line, tools).is_empty());
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// What `answer` says without support in the conversation before it: a sentence for the
 /// model or the user each.
 pub fn doubts(messages: &[Value], answer: &str, tools: &Toolbox) -> Vec<String> {

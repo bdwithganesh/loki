@@ -250,23 +250,37 @@ fn repeats(line: &str) -> bool {
     (1..=200).any(|step| end[step..] == end[..end.len() - step])
 }
 
+impl EngineModel {
+    /// The question in the form of the OpenAI interface.
+    fn request(&self, ask: &Ask) -> Result<ChatCompletionRequest, ModelError> {
+        let request = json!({
+            "messages": ask.messages,
+            "tools": ask.tools,
+            "reasoning_effort": ask.effort,
+            "temperature": ask.temperature,
+            "seed": ask.seed,
+            "top_p": self.sampling.top_p,
+            "top_k": self.sampling.top_k,
+            "min_p": self.sampling.min_p,
+        });
+        serde_json::from_value(request).map_err(|error| ModelError::Other(error.to_string()))
+    }
+}
+
 impl Model for EngineModel {
+    fn count(&self, ask: &Ask) -> Option<usize> {
+        let chat = self.request(ask).ok()?;
+        let (messages, images) = build_chat_messages_with_images(&chat).ok()?;
+        let options = build_chat_options(&chat);
+        let rendered = render_chat_compat_for_generation(&self.engine, &messages, &options).ok()?;
+        let read = self.engine.tokenizer().encode_raw(&rendered.prompt).len();
+        // About as many as models take for one.
+        Some(read + images.len() * 1000)
+    }
+
     fn ask(&self, ask: &Ask, on: &mut dyn FnMut(Piece)) -> Result<Reply, ModelError> {
         let other = |text: String| ModelError::Other(text);
-        let request = |messages: &[Value]| -> Result<ChatCompletionRequest, ModelError> {
-            let request = json!({
-                "messages": messages,
-                "tools": ask.tools,
-                "reasoning_effort": ask.effort,
-                "temperature": ask.temperature,
-                "seed": ask.seed,
-                "top_p": self.sampling.top_p,
-                "top_k": self.sampling.top_k,
-                "min_p": self.sampling.min_p,
-            });
-            serde_json::from_value(request).map_err(|error| other(error.to_string()))
-        };
-        let mut chat = request(ask.messages)?;
+        let mut chat = self.request(ask)?;
         let (messages, images) = build_chat_messages_with_images(&chat).map_err(other)?;
         if !images.is_empty() && !self.engine.has_vision() {
             return Err(other("This model cannot see pictures.".to_owned()));
@@ -291,6 +305,7 @@ impl Model for EngineModel {
             ToolStreamParser::new_with_tool_parsing(Some(&architecture), "call_", schemas)
         });
         let generate = GenerateRequest {
+            beginnings: rendered.beginnings,
             prompt: rendered.prompt,
             prompt_tokens: images.is_empty().then_some(ids),
             params,

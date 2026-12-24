@@ -13,8 +13,8 @@ use axum::response::sse::Event as SseEvent;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use loki_agent::{
-    Call, Decision, Doing, End, Event, Folder, ModelError, Options, Outcome, Place, Sandbox,
-    Search, Skills, Toolbox, User, Web,
+    Call, Decision, Doing, End, Event, Folder, ModelError, Options, Outcome, Place, Project,
+    Sandbox, Search, Skills, Toolbox, User, Web,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -35,6 +35,8 @@ pub struct AgentConfig {
     /// All chats work on this folder of the user instead: changes and commands need
     /// their agreement.
     pub workspace: Option<PathBuf>,
+    /// Where it is kept what must not be forgotten: notes, and what is known of the workspace.
+    pub data: Option<PathBuf>,
     /// Folders with skills of the user.
     pub skills: Vec<PathBuf>,
     /// Who answers searches, if a request allows the web.
@@ -47,6 +49,7 @@ impl Default for AgentConfig {
             sandbox: Sandbox::Here,
             chats: None,
             workspace: None,
+            data: None,
             skills: Vec::new(),
             search: Search::default(),
         }
@@ -114,6 +117,9 @@ pub struct AgentRequest {
     /// The model alone: no tools, skills and checks.
     #[serde(default)]
     plain: bool,
+    /// Use the map and the memory of the project, or notes from other chats.
+    #[serde(default = "yes")]
+    memory: bool,
     /// Compare answers with what was read and computed.
     #[serde(default = "yes")]
     check: bool,
@@ -171,10 +177,16 @@ fn toolbox(state: &AppState, body: &AgentRequest) -> Result<Toolbox, String> {
         None => None,
     };
     let own_folder = config.workspace.is_none();
+    let project = folder.as_ref().filter(|_| !own_folder);
+    let project = project.map(|folder| Project::of(folder.root(), config.data.as_deref()));
+    let project = project.filter(|project| project.is_one());
+    let notes = config.data.as_deref().map(Project::notes);
     let mut tools = Toolbox {
         commands: !own_folder,
         own_folder,
         folder,
+        project: project.filter(|_| body.memory),
+        notes: notes.filter(|_| body.memory),
         web: body.web.then(|| Web {
             search: config.search.clone(),
         }),
@@ -222,6 +234,7 @@ impl User for Client {
             Event::Thought(text) => json!({"type": "thought", "text": text}),
             Event::Text(text) => json!({"type": "text", "text": text}),
             Event::Skill(name) => json!({"type": "skill", "name": name}),
+            Event::Project(text) => json!({"type": "project", "text": text}),
             Event::Checking => json!({"type": "checking"}),
             Event::Call(call) => json!({"type": "call", "call": call_json(call)}),
             Event::Result(call, Outcome { ok, text, images }) => json!({

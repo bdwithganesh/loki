@@ -2,15 +2,17 @@
 //! tools that it shares with `loki serve`.
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Args;
 use loki::agent::{
-    self, Call, Decision, Doing, End, Event, ModelError, News, Options, Outcome, User,
+    self, Call, Decision, Doing, End, Event, ModelError, News, Options, Outcome, Project, User,
 };
 use loki::agent::{Folder, Sandbox, Search, Skills, Toolbox, Web};
+use loki::engine::DiskCache;
+use loki::registry::hub::free_space;
 use loki::serve::agent::{AgentConfig, EngineModel, Stop};
 use serde_json::{json, Value};
 
@@ -21,6 +23,11 @@ pub struct ToolArgs {
     /// data folder of the system.
     #[arg(long, env = "LOKI_DATA_DIR", value_name = "DIR")]
     pub data_dir: Option<PathBuf>,
+    /// Disk in MiB for what the model has read, in cache/ of that folder: instructions, files
+    /// and chats are not read again, also after a restart. 0 keeps nothing there. Default: a
+    /// tenth of what is free, at most 32 GiB.
+    #[arg(long, env = "LOKI_DISK_CACHE_MIB", value_name = "MIB")]
+    pub disk_cache_mib: Option<u64>,
     /// Search the web with this SearXNG server, e.g. http://localhost:8888. It must allow
     /// the JSON format. Without it Wikipedia is searched.
     #[arg(long, env = "LOKI_SEARXNG_URL", value_name = "URL")]
@@ -55,6 +62,17 @@ impl ToolArgs {
             .collect()
     }
 
+    /// Where to keep what the model has read.
+    pub fn disk_cache(&self) -> Option<DiskCache> {
+        let folder = self.data()?.join("cache");
+        let mib = self.disk_cache_mib.unwrap_or_else(|| {
+            let there = folder.ancestors().find(|folder| folder.is_dir());
+            let free = there.and_then(free_space).unwrap_or(0);
+            ((free + size_of_files(&folder)) / 10 / (1 << 20)).min(32 << 10)
+        });
+        Some(DiskCache::new(folder, mib))
+    }
+
     /// Keeps what is set on the page of the server.
     pub fn settings_file(&self) -> Option<PathBuf> {
         self.data().map(|data| data.join("server.json"))
@@ -74,19 +92,40 @@ impl ToolArgs {
             sandbox: Sandbox::Process(std::env::current_exe()?),
             chats: self.data().map(|data| data.join("chats")),
             workspace,
+            data: self.data(),
             skills: self.skills(),
             search: self.search(),
         })
     }
 }
 
-/// The folder for data of programs on this system.
-fn data_dir() -> Option<PathBuf> {
+/// A new file for what the program tells about its work.
+pub fn log_file(name: &str) -> Option<std::sync::Mutex<std::fs::File>> {
+    let folder = data_dir()?;
+    std::fs::create_dir_all(&folder).ok()?;
+    let file = std::fs::File::create(folder.join(name)).ok()?;
+    Some(std::sync::Mutex::new(file))
+}
+
+/// Bytes in the folders of `folder`.
+fn size_of_files(folder: &Path) -> u64 {
+    let entries = |folder: &Path| std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries(folder)
+        .flat_map(|model| entries(&model.path()).collect::<Vec<_>>())
+        .filter_map(|file| file.metadata().ok())
+        .map(|about| about.len())
+        .sum()
+}
+
+/// The folder for the data of Loki, unless an argument names another one.
+pub fn data_dir() -> Option<PathBuf> {
     let folder = |name: &str| {
         let value = std::env::var_os(name).filter(|value| !value.is_empty());
         value.map(PathBuf::from)
     };
-    if cfg!(windows) {
+    if let Some(chosen) = folder("LOKI_DATA_DIR") {
+        Some(chosen)
+    } else if cfg!(windows) {
         folder("LOCALAPPDATA").map(|base| base.join("Loki"))
     } else if cfg!(target_os = "macos") {
         folder("HOME").map(|home| home.join("Library/Application Support/Loki"))
@@ -145,6 +184,8 @@ pub fn run(args: &AgentArgs, engine: loki::Engine) -> Result<()> {
         trust_commands: args.allow_commands,
         helpers: true,
         folder: Some(folder.clone()),
+        project: Some(Project::of(folder.root(), args.tools.data().as_deref()))
+            .filter(|project| project.is_one()),
         ..Toolbox::new(Sandbox::Process(std::env::current_exe()?))
     };
     tools.skills = Skills::own(|name| tools.has(name));
@@ -327,6 +368,7 @@ impl User for Terminal {
                 self.written |= !text.is_empty();
             }
             Event::Skill(name) => self.note(&format!("Skill: {name}")),
+            Event::Project(_) => {}
             Event::Call(call) => self.note(&format!("• {}", line(call))),
             Event::Result(_, Outcome { ok, text, .. }) => {
                 let first = printable(text.trim().lines().next().unwrap_or_default());
@@ -340,7 +382,9 @@ impl User for Terminal {
                 self.note(&format!("  {}{short}{more}", if *ok { "" } else { "✗ " }));
             }
             Event::Message(message) => {
-                if message["note"] == true && message["content"].is_string() {
+                if message["covers"].is_u64() {
+                    self.note("(the conversation was long: it goes on with a summary)");
+                } else if message["note"] == true && message["content"].is_string() {
                     self.note("(checked: the answer is corrected)");
                 }
             }

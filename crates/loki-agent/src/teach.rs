@@ -52,6 +52,15 @@ impl Model for Taught<'_> {
         self.0.context()
     }
 
+    fn count(&self, ask: &Ask) -> Option<usize> {
+        let messages = translate(ask.messages, ask.tools);
+        self.0.count(&Ask {
+            messages: &messages,
+            tools: None,
+            ..*ask
+        })
+    }
+
     fn is_small(&self) -> bool {
         self.0.is_small()
     }
