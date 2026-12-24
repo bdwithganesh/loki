@@ -1,6 +1,6 @@
 //! Per-slot KV cache state for the `muse-glimmer` CPU runner.
 
-use crate::muse_glimmer::config::{MuseGlimmerConfig, RING_MARGIN};
+use crate::muse_glimmer::config::MuseGlimmerConfig;
 use crate::EngineError;
 
 /// KV storage for one decoder layer.
@@ -12,7 +12,7 @@ pub struct LayerKv {
     pub v: Vec<f32>,
     /// Sliding-window layer (`true`) or full-attention NoPE layer (`false`).
     pub sliding: bool,
-    /// Number of position rows allocated: `min(capacity, window + 64)` for
+    /// Number of position rows allocated: [`MuseGlimmerConfig::ring_rows`] for
     /// sliding layers, `capacity` for full-attention layers.
     pub ring_len: usize,
     /// Sliding window size for sliding layers; 0 for full-attention layers.
@@ -22,7 +22,7 @@ pub struct LayerKv {
 impl LayerKv {
     fn ring_len(cfg: &MuseGlimmerConfig, layer: usize, capacity: usize) -> usize {
         if cfg.sliding[layer] {
-            capacity.min(cfg.sliding_window.saturating_add(RING_MARGIN))
+            cfg.ring_rows(capacity)
         } else {
             capacity
         }
@@ -204,7 +204,7 @@ impl SlotState {
         let end = end_layer.min(cfg.n_layer).max(start);
         (start..end).fold(0usize, |acc, layer| {
             let ring_len = if cfg.sliding[layer] {
-                capacity.min(cfg.sliding_window.saturating_add(RING_MARGIN))
+                cfg.ring_rows(capacity)
             } else {
                 capacity
             };
@@ -295,7 +295,7 @@ mod tests {
             .sum::<usize>();
         assert_eq!(SlotState::byte_size(&cfg, 2048), want);
 
-        // Real geometry estimates: 39 sliding rings of 2112 rows, 13 full layers.
+        // Real geometry estimates: 39 sliding rings of 2304 rows, 13 full layers.
         let real = MuseGlimmerConfig {
             name: "real-geometry".into(),
             n_vocab: 202_048,
@@ -323,15 +323,15 @@ mod tests {
         assert_eq!(real.kv_dim(), 256);
         assert_eq!(
             SlotState::byte_size(&real, 8192),
-            13 * 8192 * 2048 + 39 * 2112 * 2048
+            13 * 8192 * 2048 + 39 * 2304 * 2048
         );
         assert_eq!(
             SlotState::byte_size(&real, 131_072),
-            13 * 131_072 * 2048 + 39 * 2112 * 2048
+            13 * 131_072 * 2048 + 39 * 2304 * 2048
         );
         assert_eq!(
             SlotState::byte_size(&real, 1_048_576),
-            13 * 1_048_576 * 2048 + 39 * 2112 * 2048
+            13 * 1_048_576 * 2048 + 39 * 2304 * 2048
         );
 
         // Store wraps by ring length on sliding layers and indexes directly on full layers.

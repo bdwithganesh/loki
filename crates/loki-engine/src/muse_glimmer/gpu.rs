@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytemuck::{Pod, Zeroable};
 use loki_gguf::{GgmlType, GgufFile, Value};
@@ -28,8 +28,9 @@ use crate::gpu_attention::{self, AttendParams};
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_memory::WeightBuffer;
+use crate::gpu_stream::OnDemand;
 use crate::muse_glimmer::config::{
-    source_rotary_split_half, MuseGlimmerConfig, MuseGlimmerGpuSummary, RING_MARGIN,
+    source_rotary_split_half, MuseGlimmerConfig, MuseGlimmerGpuSummary,
 };
 use crate::muse_glimmer::ops::{rms_norm_none, rope_inv_freq, window_start};
 use crate::muse_glimmer::runner::MuseGlimmerRunner;
@@ -37,6 +38,8 @@ use crate::muse_glimmer::state::SlotState;
 use crate::planner::{budget_bytes_from_mib, MIB};
 use crate::prompt_images::PromptImages;
 use crate::EngineError;
+
+mod prompt;
 
 fn gpu_err(msg: impl Into<String>) -> EngineError {
     EngineError::Inference(format!("muse-glimmer gpu: {}", msg.into()))
@@ -227,14 +230,14 @@ pub(crate) fn reduced_prefix_layers(layers: usize) -> Option<usize> {
 }
 
 /// Number of KV rows for one Muse-Glimmer layer at `capacity` positions
-/// (sliding layers keep `min(capacity, window + 64)` ring rows).
+/// (sliding layers keep [`MuseGlimmerConfig::ring_rows`]).
 pub(crate) fn muse_glimmer_gpu_kv_rows(
     cfg: &MuseGlimmerConfig,
     layer: usize,
     capacity: usize,
 ) -> usize {
     if cfg.sliding.get(layer).copied().unwrap_or(false) {
-        capacity.min(cfg.sliding_window.saturating_add(RING_MARGIN))
+        cfg.ring_rows(capacity)
     } else {
         capacity
     }
@@ -655,7 +658,12 @@ pub(crate) fn estimate_fixed_bytes(
     let scratch_slot = align_up_u64(act.bytes, 256)
         .saturating_add(align_up_u64(readback_elems(cfg, full) * 4, 256))
         .saturating_add(MUSE_UNIFORM_ARENA_RESERVE_BYTES);
-    let scratch_total = scratch_slot.saturating_mul(slots);
+    let prompts = if full {
+        prompt::estimated_bytes(cfg)
+    } else {
+        0
+    };
+    let scratch_total = scratch_slot.saturating_mul(slots).saturating_add(prompts);
     let _total = weights
         .saturating_add(aux)
         .saturating_add(kv_total)
@@ -1361,6 +1369,8 @@ pub struct MuseGlimmerGpuShared {
     weight_bytes: u64,
     kv_bytes_gpu_per_slot: usize,
     full_gpu: bool,
+    /// For the prompts of all slots, one chunk at a time.
+    prompt: Mutex<OnDemand<prompt::PromptPass>>,
 }
 
 impl MuseGlimmerGpuShared {
@@ -1619,6 +1629,7 @@ impl MuseGlimmerGpuShared {
                 weight_bytes,
                 kv_bytes_gpu_per_slot,
                 full_gpu,
+                prompt: Mutex::default(),
             })
         };
         let result = build();
@@ -1822,6 +1833,7 @@ impl MuseGlimmerGpuShared {
                 logits: vec![0.0f32; self.cfg.n_vocab],
                 images: PromptImages::default(),
                 groups,
+                prompt_caches: None,
             })
         })();
         let scope_result = scopes.finish();
@@ -2113,6 +2125,8 @@ pub struct MuseGlimmerGpuRunner {
     readback: wgpu::Buffer,
     logits: Vec<f32>,
     groups: BindGroups,
+    /// `kv_layers` for the kernels of [`prompt`].
+    prompt_caches: Option<Vec<wgpu::BindGroup>>,
     /// Image rows of the current prompt.
     images: PromptImages,
 }
@@ -2261,6 +2275,7 @@ impl MuseGlimmerGpuRunner {
         // While shrinking, some layers may already be small.
         self.capacity = old.min(capacity);
         let row_bytes = (cfg.kv_dim() * 4) as u64;
+        self.prompt_caches = None;
         let mut result = Ok(());
         for (layer, kv) in self.kv_layers.iter_mut().enumerate() {
             let rows = muse_glimmer_gpu_kv_rows(cfg, layer, capacity);
@@ -2398,15 +2413,170 @@ impl MuseGlimmerGpuRunner {
                 return Err(EngineError::InvalidToken(token));
             }
         }
-        for (i, &token) in tokens.iter().enumerate() {
-            let want = need_last_logits && i + 1 == tokens.len();
-            self.run_forward(token, start_pos + i, want)?;
+        let mut done = 0;
+        while done < tokens.len() {
+            let (rest, pos) = (&tokens[done..], start_pos + done);
+            if let Some(count) = self.prefill_chunk(rest, pos, need_last_logits)? {
+                done += count;
+                continue;
+            }
+            self.run_forward(rest[0], pos, need_last_logits && rest.len() == 1)?;
+            done += 1;
         }
         Ok(if need_last_logits {
             Some(self.logits.clone())
         } else {
             None
         })
+    }
+
+    /// Prompt tokens that go through the layers together: 1 if the kernels for that do
+    /// not fit the model or its memory.
+    pub fn prompt_chunk(&self) -> usize {
+        let pass = &self.shared.prompt;
+        match &*pass.lock().unwrap_or_else(PoisonError::into_inner) {
+            OnDemand::Unused => prompt::TOKENS,
+            OnDemand::Ready(pass) => pass.tokens,
+            OnDemand::Failed => 1,
+        }
+    }
+
+    /// Run the first of `tokens` through the layers together and return how many:
+    /// `None` if there are too few, or the kernels for that cannot be used.
+    fn prefill_chunk(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        need_last_logits: bool,
+    ) -> Result<Option<usize>, EngineError> {
+        if tokens.len() < prompt::WORTH_TOKENS {
+            return Ok(None);
+        }
+        let shared = Arc::clone(&self.shared);
+        let mut pass = shared.prompt.lock().unwrap_or_else(PoisonError::into_inner);
+        let new = |tokens| prompt::PromptPass::new(&shared, tokens);
+        let Some(pass) = pass.get(prompt::FEWEST_TOKENS, prompt::TOKENS, new) else {
+            return Ok(None);
+        };
+        let count = tokens.len().min(pass.tokens);
+        let want_logits = need_last_logits && count == tokens.len();
+        let n_embd = shared.cfg.n_embd;
+        let mut x = vec![0.0f32; count * n_embd];
+        for (i, row) in x.chunks_exact_mut(n_embd).enumerate() {
+            self.input_row(tokens[i], pos + i, row)?;
+        }
+        if self.prompt_caches.is_none() {
+            self.prompt_caches = Some(pass.cache_bindings(&shared, &self.kv_layers));
+        }
+        let caches = self.prompt_caches.as_deref().unwrap_or_default();
+        let finish = |encoder: &mut wgpu::CommandEncoder, scratch: &wgpu::Buffer, last: u64| {
+            if !want_logits {
+                return Ok(());
+            }
+            let to = u64::from(self.act_layout.x) * 4;
+            encoder.copy_buffer_to_buffer(scratch, last, &self.act, to, (n_embd * 4) as u64);
+            let mut writer = ParamWriter::new(Vec::new(), self.uniform_stride, self.uniform_slots);
+            self.encode_logits(encoder, &shared, &mut writer)?;
+            shared.queue.write_buffer(&self.uniform, 0, &writer.data);
+            Ok(())
+        };
+        let scopes = DeviceErrorScopes::new(&shared.device);
+        let result = pass.run(&shared, caches, self.capacity, &x, pos, finish);
+        let scopes = scopes.finish();
+        // Some layers may already have overwritten old positions.
+        self.high_water = self.high_water.max(pos + count);
+        scopes.map_err(|errors| {
+            let message = |what: &str, err: &wgpu::Error| {
+                format!("{what} during a Muse-Glimmer prompt at position {pos}: {err}")
+            };
+            scope_failure(
+                errors,
+                |err| message("out of memory", err),
+                |err| message("wgpu validation error", err),
+            )
+        })?;
+        result?;
+        if want_logits {
+            self.read_logits()?;
+        }
+        self.pos = pos + count;
+        Ok(Some(count))
+    }
+
+    /// Normalised embedding of the token at `pos`, or the row of its image.
+    fn input_row(&self, token: u32, pos: usize, out: &mut [f32]) -> Result<(), EngineError> {
+        let (cfg, gguf) = (&self.shared.cfg, &self.shared.gguf);
+        let embed = gguf.tensor_row_f32("token_embd.weight", token as usize)?;
+        if embed.len() != cfg.n_embd {
+            return Err(gpu_err(format!(
+                "embedding row has {} values, expected {}",
+                embed.len(),
+                cfg.n_embd
+            )));
+        }
+        rms_norm_none(self.images.row(pos).unwrap_or(&embed), cfg.rms_eps, out);
+        Ok(())
+    }
+
+    /// The final norm, the output matrix and the scaling of the logits for the hidden
+    /// state in `act.x`, and their way to the host.
+    fn encode_logits(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        shared: &MuseGlimmerGpuShared,
+        writer: &mut ParamWriter,
+    ) -> Result<(), EngineError> {
+        let (cfg, act, groups) = (&shared.cfg, &self.act_layout, &self.groups);
+        let missing = |what: &str| gpu_err(format!("missing {what}"));
+        let out_norm = shared.aux_layout.output_norm;
+        let out_norm = out_norm.ok_or_else(|| missing("output_norm aux offset"))?;
+        let head = shared.head.as_ref();
+        let head = head.ok_or_else(|| missing("output head matrix"))?;
+        let head_bg = groups.head.as_ref();
+        let head_bg = head_bg.ok_or_else(|| missing("output head bind group"))?;
+        let logits = act.logits.ok_or_else(|| missing("logits scratch offset"))?;
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("muse-logits-pass"),
+            timestamp_writes: None,
+        });
+        encode_rmsnorm(
+            &mut pass,
+            shared,
+            writer,
+            &groups.plain,
+            cfg.n_embd,
+            act.x,
+            act.h,
+            out_norm,
+            true,
+            cfg.rms_eps,
+        )?;
+        encode_gemv(&mut pass, shared, writer, head_bg, head, act.h, logits)?;
+        encode_elem(
+            &mut pass,
+            shared,
+            writer,
+            &groups.plain,
+            cfg.n_vocab,
+            logits,
+            logits,
+            logits,
+            3,
+            cfg.logit_scale.unwrap_or(1.0),
+            cfg.final_logit_softcap.unwrap_or(0.0),
+        )?;
+        drop(pass);
+        let from = u64::from(logits) * 4;
+        let bytes = (cfg.n_vocab * 4) as u64;
+        encoder.copy_buffer_to_buffer(&self.act, from, &self.readback, 0, bytes);
+        Ok(())
+    }
+
+    fn read_logits(&mut self) -> Result<(), EngineError> {
+        let n_vocab = self.shared.cfg.n_vocab;
+        let values = map_readback_f32(&self.shared.device, &self.readback, n_vocab)?;
+        self.logits.copy_from_slice(&values);
+        Ok(())
     }
 
     pub(crate) fn forward_hidden(
@@ -2452,19 +2622,8 @@ impl MuseGlimmerGpuRunner {
                 capacity: self.capacity,
             });
         }
-        let embed = shared
-            .gguf
-            .tensor_row_f32("token_embd.weight", token as usize)?;
-        if embed.len() != cfg.n_embd {
-            return Err(gpu_err(format!(
-                "embedding row has {} values, expected {}",
-                embed.len(),
-                cfg.n_embd
-            )));
-        }
         let mut x0 = vec![0.0f32; cfg.n_embd];
-        let embed = self.images.row(pos).unwrap_or(&embed);
-        rms_norm_none(embed, cfg.rms_eps, &mut x0);
+        self.input_row(token, pos, &mut x0)?;
         let data = std::mem::take(&mut self.uniform_data);
         let mut writer = ParamWriter::new(data, self.uniform_stride, self.uniform_slots);
         let hidden = cfg.n_embd;
@@ -2782,71 +2941,9 @@ impl MuseGlimmerGpuRunner {
                             0.0,
                         )?;
                     }
-                    if last && full && want_logits {
-                        let out_norm = shared
-                            .aux_layout
-                            .output_norm
-                            .ok_or_else(|| gpu_err("missing output_norm aux offset"))?;
-                        encode_rmsnorm(
-                            &mut pass,
-                            &shared,
-                            &mut writer,
-                            &groups.plain,
-                            hidden,
-                            act.x,
-                            act.h,
-                            out_norm,
-                            true,
-                            cfg.rms_eps,
-                        )?;
-                        let head = shared
-                            .head
-                            .as_ref()
-                            .ok_or_else(|| gpu_err("missing output head matrix"))?;
-                        let head_bg = groups
-                            .head
-                            .as_ref()
-                            .ok_or_else(|| gpu_err("missing output head bind group"))?;
-                        let logits_off = act
-                            .logits
-                            .ok_or_else(|| gpu_err("missing logits scratch offset"))?;
-                        encode_gemv(
-                            &mut pass,
-                            &shared,
-                            &mut writer,
-                            head_bg,
-                            head,
-                            act.h,
-                            logits_off,
-                        )?;
-                        encode_elem(
-                            &mut pass,
-                            &shared,
-                            &mut writer,
-                            &groups.plain,
-                            cfg.n_vocab,
-                            logits_off,
-                            logits_off,
-                            logits_off,
-                            3,
-                            cfg.logit_scale.unwrap_or(1.0),
-                            cfg.final_logit_softcap.unwrap_or(0.0),
-                        )?;
-                    }
                 }
-                // Copy the readback slice (logits for full-GPU logits steps, hidden
-                // state for hybrid prefix steps) after the compute pass.
                 if last && full && want_logits {
-                    let logits_off = act
-                        .logits
-                        .ok_or_else(|| gpu_err("missing logits scratch offset"))?;
-                    encoder.copy_buffer_to_buffer(
-                        &self.act,
-                        logits_off as u64 * 4,
-                        &self.readback,
-                        0,
-                        (cfg.n_vocab * 4) as u64,
-                    );
+                    self.encode_logits(&mut encoder, &shared, &mut writer)?;
                 } else if last && need_hidden_readback {
                     encoder.copy_buffer_to_buffer(
                         &self.act,
@@ -2901,8 +2998,7 @@ impl MuseGlimmerGpuRunner {
         }
         encode_result?;
         let result = if full && want_logits {
-            let vals = map_readback_f32(&shared.device, &self.readback, cfg.n_vocab)?;
-            self.logits.copy_from_slice(&vals);
+            self.read_logits()?;
             None
         } else if need_hidden_readback {
             Some(map_readback_f32(&shared.device, &self.readback, hidden)?)

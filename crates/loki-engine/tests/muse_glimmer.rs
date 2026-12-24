@@ -1768,6 +1768,79 @@ fn gpu_checkpoints_continue_like_a_fresh_runner() {
     }
 }
 
+/// The tokens of a prompt that go through the layers together give the logits of single
+/// ones, also when the sliding layers wrap around, in the middle of a sequence and after
+/// their buffers have grown.
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_prompt_chunks_match_single_tokens() {
+    let wide = TinySpec {
+        n_head: 4,
+        n_head_kv: 2,
+        head_dim: 64,
+        context_length: 2048,
+        sliding_window: 300,
+        ..quant_spec()
+    };
+    let formats: [fn(&str, usize) -> GgmlType; 2] = [default_quant_type, |name, _| {
+        // As in the released model: the values are apart from the other inputs.
+        if name.ends_with("attn_v.weight") {
+            GgmlType::Q5_K
+        } else {
+            GgmlType::IQ4_XS
+        }
+    }];
+    for (spec, chunk) in [(quant_spec(), 64), (wide, 256)] {
+        for format in formats {
+            let bytes = quant_gguf_bytes_with(&spec, GgmlType::IQ4_XS, GgmlType::Q6_K, format);
+            let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+            let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+            let runner = |capacity| {
+                let gguf = Arc::clone(&gguf);
+                MuseGlimmerGpuRunner::new(gguf, cfg.clone(), capacity, spec.n_layer, None)
+            };
+            let mut single = match runner(1000) {
+                Err(e) if is_gpu_unavailable(&e) => {
+                    eprintln!("skipping gpu_prompt_chunks_match_single_tokens: {e}");
+                    return;
+                }
+                runner => runner.unwrap(),
+            };
+            let text: Vec<u32> = (0..1000).map(|i| (i * i / 7 + i * 5) % 64).collect();
+            let rows: Vec<Vec<f32>> = (0..text.len())
+                .map(|pos| single.forward_token(text[pos], pos).unwrap().to_vec())
+                .collect();
+            let mut long = runner(400).unwrap();
+            let check = |got: &[f32], pos: usize| {
+                let size = rows[pos].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let difference = max_abs_diff(got, &rows[pos]);
+                assert!(difference <= 2e-3 * size, "position {pos}: {difference}");
+            };
+            for (start, end) in [(0, 390), (390, 393), (393, 397), (397, 860), (860, 990)] {
+                if end > 400 {
+                    long.resize(1000).unwrap();
+                }
+                let logits = long.prefill_batch(&text[start..end], start, true).unwrap();
+                assert_eq!(long.prompt_chunk(), chunk);
+                check(&logits.unwrap(), end - 1);
+                assert_eq!(long.position(), end);
+            }
+            for pos in 990..1000 {
+                check(long.forward_token(text[pos], pos).unwrap(), pos);
+            }
+            // Without the logits, and back by a few tokens.
+            long.reset();
+            assert!(long
+                .prefill_batch(&text[..700], 0, false)
+                .unwrap()
+                .is_none());
+            long.rewind(690).unwrap();
+            let logits = long.prefill_batch(&text[690..720], 690, true).unwrap();
+            check(&logits.unwrap(), 719);
+        }
+    }
+}
+
 /// A context that grows with the sequence gives the logits of a roomy one, on
 /// the GPU, the CPU and both, and gives its memory back.
 #[test]
@@ -1994,10 +2067,11 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
     assert!(max_diff < 2e-3, "quantized GPU vs CPU max diff {max_diff}");
     gpu.reset();
     let batch = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
-    assert_eq!(
-        batch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        last_gpu.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        "quantized GPU prefill_batch must equal sequential"
+    // Tokens that go through the layers together add up in another order.
+    let batch_diff = max_abs_diff(&batch, &last_gpu);
+    assert!(
+        batch_diff < 1e-3,
+        "prefill_batch vs sequential: {batch_diff}"
     );
     gpu.reset();
     let again = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();

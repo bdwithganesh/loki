@@ -820,7 +820,11 @@ impl SamplingArgs {
 struct RunArgs {
     /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
-    /// Raw text prompt (or user message when --system/--messages are used).
+    /// What to ask the model. It gets the question as a chat message.
+    #[arg(conflicts_with_all = ["prompt", "messages"])]
+    question: Option<String>,
+    /// Text that the model continues as it is, without its chat template (or the
+    /// user message when --system or --chat-template is used).
     #[arg(long)]
     prompt: Option<String>,
     /// JSON array of chat messages: [{"role":"user","content":"..."}].
@@ -1314,6 +1318,9 @@ fn generate_streaming(
 }
 
 fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
+    if args.question.is_none() && args.prompt.is_none() && args.messages.is_none() {
+        bail!("what should the model answer? For example: loki run MODEL \"Why is the sky blue?\"");
+    }
     let path = resolve_model(&args.model, models_dir)?;
     let engine = load_model(&path, args.ctx_size, rt, true)?;
     let params = args.sampling.to_params()?;
@@ -1365,8 +1372,9 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         }
         let rendered = engine.render_chat_for_generation(&msgs, &chat_opts)?;
         (rendered.prompt, rendered.starts_in_reasoning)
-    } else if let Some(prompt) = &args.prompt {
-        if args.system.is_some() || args.chat_template.is_some() {
+    } else if let Some(prompt) = args.question.as_ref().or(args.prompt.as_ref()) {
+        let chat = args.question.is_some() || args.system.is_some();
+        if chat || args.chat_template.is_some() {
             let mut msgs = Vec::new();
             if let Some(system) = &args.system {
                 if !system.is_empty() {
@@ -1396,7 +1404,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
             (prompt, false)
         }
     } else {
-        bail!("provide --prompt or --messages");
+        unreachable!("checked above");
     };
 
     let req = GenerateRequest {
@@ -2415,6 +2423,22 @@ mod tests {
         assert!(Cli::try_parse_from(["loki", "--vram-budget-mib", "lots", "run", "m"]).is_err());
         assert!(Cli::try_parse_from(["loki", "--gpu-layers", "bogus", "run", "m"]).is_err());
         assert!(Cli::try_parse_from(["loki", "--kv-type", "int4", "run", "m"]).is_err());
+    }
+
+    #[test]
+    fn run_takes_a_question_or_a_prompt() {
+        let run = |args: &[&str]| {
+            let args = ["loki", "run", "m"].iter().chain(args);
+            match Cli::try_parse_from(args).map(|cli| cli.command) {
+                Ok(Commands::Run(run)) => Some((run.question, run.prompt)),
+                _ => None,
+            }
+        };
+        let text = |text: &str| Some(text.to_string());
+        assert_eq!(run(&["Why?"]), Some((text("Why?"), None)));
+        assert_eq!(run(&["--prompt", "Once"]), Some((None, text("Once"))));
+        assert_eq!(run(&["Why?", "--prompt", "Once"]), None);
+        assert_eq!(run(&["Why?", "--messages", "[]"]), None);
     }
 
     #[test]

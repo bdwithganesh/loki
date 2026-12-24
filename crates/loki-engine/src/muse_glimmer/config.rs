@@ -14,8 +14,9 @@ pub const ARCH: &str = "muse-glimmer";
 pub const POST_NORM_EPS: f32 = 1e-8;
 /// Default chat turn-end token id (`<|eot|>`) added to the stop ids.
 pub const DEFAULT_EOT_TOKEN_ID: u32 = 200_008;
-/// Sliding layers keep `min(capacity, sliding_window + RING_MARGIN)` KV rows.
-pub const RING_MARGIN: usize = 64;
+/// Positions that sliding layers keep beyond their window, at least and at most: they can
+/// go back by that many tokens, or store as many of a prompt at once.
+const RING_MARGIN: [usize; 2] = [64, 256];
 
 /// Conservative geometry ceilings applied before any tensor inventory or
 /// state allocation is built from checkpoint metadata.
@@ -745,6 +746,17 @@ impl MuseGlimmerConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Positions that a sliding layer keeps beyond its window.
+    pub fn ring_margin(&self) -> usize {
+        let [least, most] = RING_MARGIN;
+        self.sliding_window.clamp(least, most)
+    }
+
+    /// Rows of the cache of a sliding layer.
+    pub fn ring_rows(&self, capacity: usize) -> usize {
+        capacity.min(self.sliding_window.saturating_add(self.ring_margin()))
     }
 
     pub fn q_dim(&self) -> usize {

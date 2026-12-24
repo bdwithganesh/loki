@@ -4,9 +4,8 @@
 //!
 //! `runner`/`state` implement the CPU decoder (also the CPU tail of hybrid
 //! runs); `gpu` (feature `gpu`) implements the prefix-hybrid wgpu/WGSL runner.
-//! Only the text decoder is executed. Vision (`mmproj`), the DFlash2 drafter,
-//! batched prompt prefill, paged KV, slot snapshots and persistent prompt
-//! caches are deferred and rejected by the engine loader.
+//! The DFlash2 drafter, paged KV, slot snapshots and persistent prompt caches are
+//! deferred and rejected by the engine loader.
 
 pub mod config;
 #[cfg(feature = "gpu")]
