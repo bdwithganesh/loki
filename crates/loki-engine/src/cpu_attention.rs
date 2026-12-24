@@ -68,7 +68,7 @@ const NOTHING: [f32; 2] = [f32::NEG_INFINITY, 0.0];
 
 impl Cached<'_> {
     /// Convert `rows` positions of `head` from `first` on into rows of `stride` values,
-    /// and ask for the ones after them.
+    /// zeros at their ends, and ask for the ones after them.
     fn load(
         self,
         first: usize,
@@ -83,6 +83,7 @@ impl Cached<'_> {
             let index = (first + row) * heads + head;
             let at = index * len;
             let ahead = (index + 8 * heads) * len;
+            out[len..].fill(0.0);
             match self {
                 Self::F16(all) => {
                     prefetch(all, ahead, len);
@@ -152,9 +153,11 @@ impl Attention<'_> {
         let scale = 1.0 / (self.key_len as f32).sqrt();
         let padded = flat_mut(&mut scratch.queries).chunks_exact_mut(query_stride);
         for (padded, query) in padded.zip(queries.chunks_exact(self.key_len)) {
-            for (padded, query) in padded.iter_mut().zip(query) {
-                *padded = query * scale;
+            let (values, rest) = padded.split_at_mut(query.len());
+            for (value, query) in values.iter_mut().zip(query) {
+                *value = query * scale;
             }
+            rest.fill(0.0);
         }
         let queries = flat(&scratch.queries);
         let group = self.heads.div_ceil(self.kv_heads);
@@ -395,6 +398,12 @@ unsafe fn merge_body<S: Simd>(
         if new[0] == f32::NEG_INFINITY {
             continue;
         }
+        if total[0] == f32::NEG_INFINITY {
+            // Nothing was added yet: `all` still has the sums of an earlier call.
+            all[query * stride..][..stride].copy_from_slice(&part[query * stride..][..stride]);
+            *total = *new;
+            continue;
+        }
         let largest = total[0].max(new[0]);
         let mut factors = [0.0; WIDEST];
         exp(S::splat(total[0] - largest)).store(factors.as_mut_ptr());
@@ -455,6 +464,44 @@ mod tests {
     fn noise(n: usize, seed: usize) -> Vec<f32> {
         let value = |i: usize| (i * 7919 + seed * 104_729) % 1009;
         (0..n).map(|i| value(i) as f32 / 504.5 - 1.0).collect()
+    }
+
+    /// Buffers are reused, and what an earlier call left in them must not show up in a
+    /// result, not even as a tiny number instead of zero.
+    #[test]
+    fn a_batch_does_not_depend_on_earlier_ones() {
+        // Rows of 20 values have padding.
+        for len in [32, 20] {
+            zeros_stay_zeros(len);
+        }
+    }
+
+    fn zeros_stay_zeros(len: usize) {
+        let (heads, tokens) = (2, 24);
+        let all = tokens * heads;
+        let (keys, scales) = (vec![1i8; all * len], vec![0.5f32; all]);
+        let queries = noise(all * len, 3);
+        let run = |value: i8, scale: f32| {
+            let (values, value_scales) = (vec![value; all * len], vec![scale; all]);
+            let attention = Attention {
+                keys: Cached::I8(&keys, &scales),
+                values: Cached::I8(&values, &value_scales),
+                heads,
+                kv_heads: heads,
+                key_len: len,
+                value_len: len,
+            };
+            let mut out = vec![0.0; all * len];
+            attention.run(&queries, 0, &mut out, &mut Scratch::default());
+            out
+        };
+        for earlier in [1.0, f32::NAN] {
+            for _ in 0..8 {
+                run(100, earlier);
+            }
+            let out = run(0, 1.0);
+            assert!(out.iter().all(|x| x.to_bits() == 0), "after {earlier}");
+        }
     }
 
     /// Softmax over all scores, as in the textbook.

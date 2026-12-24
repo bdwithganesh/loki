@@ -575,10 +575,11 @@ where
     let main_result = catch_unwind(AssertUnwindSafe(|| run_job(shared, job)));
     // All chunks have now been claimed (and main's chunks completed). Close
     // the job so late workers skip it, then wait only for workers that
-    // actually entered before the close.
+    // actually entered before the close. Both sides write one flag and read the
+    // other, so all four accesses need the same total order.
     shared.closing.0.store(true, Ordering::SeqCst);
     let mut spins = 0u32;
-    while shared.active.0.load(Ordering::Acquire) > 0 {
+    while shared.active.0.load(Ordering::SeqCst) > 0 {
         spins = spins.wrapping_add(1);
         if spins < 20_000 {
             std::hint::spin_loop();
