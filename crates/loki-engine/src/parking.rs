@@ -3,13 +3,19 @@
 //! tokens again would take many times as long.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// Conversations with fewer tokens are read again just as fast.
 pub(crate) const FEWEST_TOKENS: usize = 128;
 
+/// A beginning that is so much longer than what is there is worth waiting for.
+const WORTH_WAITING: usize = 256;
+
 struct Parked {
     tokens: Vec<u32>,
+    /// The beginning of several prompts. It stays when one of them has used it.
+    shared: bool,
     /// The cache of a slot as [`crate::slot_cache`] writes it to files.
     cache: Arc<Vec<u8>>,
 }
@@ -27,6 +33,38 @@ pub(crate) struct Parking {
     /// Bytes that all conversations together may take. 0 parks nothing.
     limit: usize,
     rows: Mutex<Rows>,
+    /// Prompts that are being read.
+    reading: Mutex<Vec<Prompt>>,
+    read: Condvar,
+}
+
+struct Prompt {
+    id: u64,
+    tokens: Vec<u32>,
+    /// So many of its first tokens are also the beginning of prompts that wait.
+    wanted: usize,
+}
+
+/// A prompt that is being read, until this is dropped.
+pub(crate) struct Reading<'a> {
+    parking: &'a Parking,
+    id: u64,
+}
+
+impl Reading<'_> {
+    /// The first tokens that others wait for, if any do.
+    pub(crate) fn wanted(&self) -> Option<usize> {
+        let reading = self.parking.reading();
+        let prompt = reading.iter().find(|prompt| prompt.id == self.id)?;
+        Some(prompt.wanted).filter(|&wanted| wanted > 0)
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.parking.reading().retain(|prompt| prompt.id != self.id);
+        self.parking.read.notify_all();
+    }
 }
 
 /// What is parked, see [`crate::Engine::parked`].
@@ -44,7 +82,54 @@ impl Parking {
         Self {
             limit,
             rows: Mutex::default(),
+            reading: Mutex::default(),
+            read: Condvar::new(),
         }
+    }
+
+    fn reading(&self) -> MutexGuard<'_, Vec<Prompt>> {
+        self.reading.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Say that `prompt` is going to be read, of which `have` tokens are there already.
+    /// Agents mostly begin with the same instructions: while another one reads them, this
+    /// waits, as the copy takes a fraction of the time. Who reads never waits.
+    pub(crate) fn read(
+        &self,
+        prompt: &[u32],
+        have: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Reading<'_> {
+        let mut reading = self.reading();
+        while !cancelled() {
+            let least = have.max(self.most_shared(prompt)) + WORTH_WAITING;
+            let shared = |other: &Prompt| crate::generate::common_prefix_len(&other.tokens, prompt);
+            let other = reading.iter_mut().map(|other| (shared(other), other));
+            let Some((shared, other)) = other.max_by_key(|(shared, _)| *shared) else {
+                break;
+            };
+            if shared < least {
+                break;
+            }
+            other.wanted = other.wanted.max(shared);
+            let wait = self.read.wait_timeout(reading, Duration::from_millis(50));
+            reading = wait.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        let id = reading.iter().map(|prompt| prompt.id + 1).max();
+        let id = id.unwrap_or_default();
+        reading.push(Prompt {
+            id,
+            tokens: prompt.to_vec(),
+            wanted: 0,
+        });
+        Reading { parking: self, id }
+    }
+
+    /// Tokens at the beginning of `prompt` that some parked conversation has as well.
+    fn most_shared(&self, prompt: &[u32]) -> usize {
+        let rows = self.rows();
+        let shared = |old: &Parked| crate::generate::common_prefix_len(&old.tokens, prompt);
+        rows.parked.iter().map(shared).max().unwrap_or(0)
     }
 
     fn rows(&self) -> MutexGuard<'_, Rows> {
@@ -58,6 +143,15 @@ impl Parking {
 
     /// Keep a conversation. Older ones make room for it.
     pub(crate) fn put(&self, tokens: Vec<u32>, cache: Vec<u8>) {
+        self.keep(tokens, cache, false);
+    }
+
+    /// Keep the beginning of several prompts.
+    pub(crate) fn share(&self, tokens: Vec<u32>, cache: Vec<u8>) {
+        self.keep(tokens, cache, true);
+    }
+
+    fn keep(&self, tokens: Vec<u32>, cache: Vec<u8>, shared: bool) {
         if !self.takes(tokens.len(), cache.len()) {
             return;
         }
@@ -70,7 +164,8 @@ impl Parking {
         {
             return;
         }
-        rows.parked.retain(|old| !tokens.starts_with(&old.tokens));
+        rows.parked
+            .retain(|old| old.shared || !tokens.starts_with(&old.tokens));
         rows.bytes = rows.parked.iter().map(|old| old.cache.len()).sum();
         while rows.bytes + cache.len() > self.limit {
             let Some(oldest) = rows.parked.pop_front() else {
@@ -81,6 +176,7 @@ impl Parking {
         rows.bytes += cache.len();
         rows.parked.push_back(Parked {
             tokens,
+            shared,
             cache: Arc::new(cache),
         });
     }
@@ -101,7 +197,7 @@ impl Parking {
         let found = rows.parked.remove(at)?;
         let result = (found.tokens.clone(), Arc::clone(&found.cache));
         rows.returned += 1;
-        if best < found.tokens.len() {
+        if found.shared || best < found.tokens.len() {
             rows.parked.push_back(found);
         } else {
             rows.bytes -= found.cache.len();
@@ -165,5 +261,62 @@ mod tests {
         parking.put(vec![5; 20], vec![4; 20]);
         parking.put((500..900).collect(), vec![5; 1001]);
         assert_eq!(parking.stats().conversations, 1);
+    }
+
+    #[test]
+    fn the_beginning_of_many_prompts_is_read_once() {
+        let parking = Parking::new(1 << 20);
+        let prompt = |own: u32| [(0..600).collect(), vec![own; 40]].concat();
+        let first = parking.read(&prompt(1000), 0, || false);
+        assert_eq!(first.wanted(), None);
+        // Something else does not wait.
+        drop(parking.read(&[7; 900], 0, || false));
+        // Nor does who has most of it already.
+        drop(parking.read(&prompt(1001), 500, || false));
+        // Nor does who is stopped.
+        drop(parking.read(&prompt(1002), 0, || true));
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for own in 1003..1008 {
+                let (parking, done) = (&parking, &done);
+                scope.spawn(move || {
+                    let prompt = prompt(own);
+                    let reading = parking.read(&prompt, 0, || false);
+                    let (tokens, _) = parking.find(&prompt, 128).unwrap();
+                    assert_eq!(tokens.len(), 600);
+                    assert_eq!(reading.wanted(), None);
+                    done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            while first.wanted().is_none() {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(first.wanted(), Some(600));
+            parking.share((0..600).collect(), vec![1; 100]);
+            drop(first);
+        });
+        assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 5);
+        // It is still there, also after a conversation that goes on from it was parked.
+        parking.put(prompt(1003), vec![2; 100]);
+        parking.find(&prompt(1003), 128).unwrap();
+        assert_eq!(parking.stats().conversations, 1);
+    }
+
+    #[test]
+    fn a_reader_that_fails_does_not_stop_the_others() {
+        let parking = Parking::new(1 << 20);
+        let prompt: Vec<u32> = (0..600).collect();
+        let first = parking.read(&prompt, 0, || false);
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| parking.read(&prompt, 0, || false).wanted());
+            while first.wanted().is_none() {
+                std::thread::yield_now();
+            }
+            drop(first);
+            assert_eq!(next.join().unwrap(), None);
+        });
+        assert!(parking.reading().is_empty());
     }
 }

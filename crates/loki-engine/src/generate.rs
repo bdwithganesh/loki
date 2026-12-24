@@ -8655,11 +8655,15 @@ impl Engine {
             && is_plain_greedy(&req.params);
 
         let mut slot = acquire_slot(inner, &prompt_ids);
+        let mut reading = None;
         if vision.is_some() {
             // Image-conditioned KV state depends on the embeddings, not just
             // the token ids: never reuse or advertise it for prefix caching.
             slot.uncacheable = true;
         } else if inner.prompt_cache && inner.parking.stats().limit_bytes > 0 {
+            let have = common_prefix_len(&slot.cached, &prompt_ids);
+            let cancelled = || cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed));
+            reading = Some(inner.parking.read(&prompt_ids, have, cancelled));
             change_conversation(&mut slot, &prompt_ids);
         }
         let mut look = (inner.speculative != SpeculativeMode::Off
@@ -8752,6 +8756,14 @@ impl Engine {
                     "prefill did not produce logits".to_string(),
                 ));
             }
+            // Others wait for the beginning of this prompt.
+            let wanted = reading.as_ref().and_then(crate::parking::Reading::wanted);
+            if let Some(count) = wanted.filter(|&count| count <= done) {
+                if let Ok(cache) = slot.runner_mut().snapshot_kv_prefix(count) {
+                    inner.parking.share(prompt_ids[..count].to_vec(), cache);
+                }
+            }
+            drop(reading.take());
             if !cancelled && limit > 1 && spec_mode == SpeculativeMode::Draft {
                 let draft = inner.draft.as_ref().ok_or_else(|| {
                     EngineError::DraftModel("draft model is not loaded".to_string())
