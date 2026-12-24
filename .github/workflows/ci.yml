@@ -6,7 +6,7 @@ name: CI
 
 on:
   push:
-    branches: [master, "feat/**"]
+    branches: [master]
   pull_request:
   workflow_dispatch:
 

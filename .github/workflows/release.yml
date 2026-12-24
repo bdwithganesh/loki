@@ -95,7 +95,7 @@ jobs:
           done
           "$loki" bench smollm2-135m-instruct --prompt-tokens 500 --max-tokens 50 --runs 2
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: loki-${{ matrix.name }}
           path: dist/*
@@ -109,7 +109,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

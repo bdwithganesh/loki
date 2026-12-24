@@ -2273,6 +2273,9 @@ pub struct ThinkParser {
     buf: String,
     /// MiniMax-only stray `</mm:think>` prefix dropping.
     minimax: bool,
+    /// The reasoning has just begun or ended: the line breaks that follow belong to
+    /// neither side.
+    between: bool,
 }
 
 impl ThinkParser {
@@ -2301,6 +2304,7 @@ impl ThinkParser {
             in_think: enabled && in_think,
             buf: String::new(),
             minimax,
+            between: false,
         }
     }
 
@@ -2313,6 +2317,7 @@ impl ThinkParser {
             in_think: enabled,
             buf: String::new(),
             minimax: false,
+            between: false,
         }
     }
 
@@ -2320,15 +2325,19 @@ impl ThinkParser {
         self.in_think
     }
 
-    fn emit(&self, out: &mut Vec<(ThinkChannel, String)>, text: String) {
-        if text.is_empty() {
-            return;
+    fn emit(&mut self, out: &mut Vec<(ThinkChannel, String)>, mut text: String) {
+        if self.between {
+            text = text.trim_start_matches(['\r', '\n']).to_string();
+            self.between = text.is_empty();
         }
         let channel = if self.in_think {
             ThinkChannel::Reasoning
         } else {
             ThinkChannel::Content
         };
+        if text.is_empty() {
+            return;
+        }
         out.push((channel, text));
     }
 
@@ -2385,6 +2394,7 @@ impl ThinkParser {
                     let consume = lit.len();
                     self.buf.drain(..consume);
                     self.in_think = matches!(kind, ThinkMarker::ExactOpen);
+                    self.between = true;
                 }
                 ThinkMarker::FlexOpen | ThinkMarker::FlexClose => {
                     // `buf` now starts with the tag; inspect the follower byte.
@@ -2403,6 +2413,7 @@ impl ThinkParser {
                             }
                             self.buf.drain(..consume);
                             self.in_think = matches!(kind, ThinkMarker::FlexOpen);
+                            self.between = true;
                         }
                         Some(_) => {
                             // Not actually a tag (e.g. "<thinking"); emit literally.
@@ -3374,5 +3385,25 @@ mod tests {
         let bytes = b.build().unwrap();
         let gguf = loki_gguf::GgufFile::from_bytes(bytes).unwrap();
         Tokenizer::from_gguf(&gguf).unwrap()
+    }
+
+    #[test]
+    fn the_answer_starts_without_the_line_breaks_after_the_thinking() {
+        for size in [1, 3, 100] {
+            let mut parser = ThinkParser::new(true);
+            let mut text = [String::new(), String::new()];
+            let whole = "<think>\na\n\n</think>\n\n  x\n\ny";
+            let pieces: Vec<char> = whole.chars().collect();
+            let mut all = Vec::new();
+            for piece in pieces.chunks(size) {
+                all.extend(parser.feed(&piece.iter().collect::<String>()));
+            }
+            all.extend(parser.finish());
+            for (channel, piece) in all {
+                assert!(!piece.is_empty());
+                text[usize::from(channel == ThinkChannel::Content)].push_str(&piece);
+            }
+            assert_eq!(text, ["a\n\n", "  x\n\ny"], "pieces of {size}");
+        }
     }
 }
