@@ -1203,7 +1203,7 @@ impl crate::Device for super::Device {
         {
             Some(&(_, ref cmd_buf)) => cmd_buf,
             None => {
-                log::error!("No active command buffers for fence value {}", wait_value);
+                eprintln!("loki: no work of the GPU has the number {wait_value}");
                 return Err(crate::DeviceError::Lost);
             }
         };

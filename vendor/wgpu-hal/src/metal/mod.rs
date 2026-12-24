@@ -384,7 +384,7 @@ fn note_failure(cmd_buf: &metal::CommandBufferRef, failed: &atomic::AtomicBool) 
                 std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned()
             }
         };
-        log::error!("a command buffer ended with an error: {reason}");
+        eprintln!("loki: the GPU ended its work with an error: {reason}");
         failed.store(true, atomic::Ordering::Release);
     }
 }
@@ -405,7 +405,8 @@ impl crate::Queue for Queue {
                 let block =
                     block::ConcreteBlock::new(move |cmd_buf: &metal::CommandBufferRef| {
                         note_failure(cmd_buf, &failed);
-                        completed_value.store(signal_value, atomic::Ordering::Release);
+                        // LOKI: `maintain` may know of a later one already.
+                        completed_value.fetch_max(signal_value, atomic::Ordering::AcqRel);
                     })
                     .copy();
 
@@ -808,6 +809,10 @@ impl Fence {
 
     fn maintain(&mut self) {
         let latest = self.get_latest();
+        // LOKI: a command buffer is completed shortly before its handler has run. Once it
+        // is no longer in the list, only this value tells that it was there.
+        self.completed_value
+            .fetch_max(latest, atomic::Ordering::AcqRel);
         self.pending_command_buffers
             .retain(|&(value, _)| value > latest);
     }
