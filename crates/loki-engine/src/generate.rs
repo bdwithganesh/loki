@@ -104,10 +104,12 @@ const MAX_RESERVED_CONTEXT: usize = 65_536;
 const DEFAULT_DENSE_VRAM_BUDGET_MIB: u64 = 15_360;
 /// Most slots without an explicit number.
 const MOST_AUTOMATIC_SLOTS: usize = 6;
+/// Most memory for parked conversations unless the user gives another size.
+const MOST_PARKED_BYTES: u64 = 16 << 30;
 /// What the Qwen4 runners reserve; their half-float cache takes little memory.
 const QWEN4EXP_RESERVED_CONTEXT: usize = 2 * DEFAULT_CONTEXT_CAP;
-/// Largest cache of all slots together that a standard model gets by default.
-const MAX_SHARED_CACHE_BYTES: u64 = 2 << 30;
+/// Shortest context that many slots get so that the weights stay on the GPU.
+const SHORTEST_CONTEXT: usize = 2048;
 /// Positions the decode loop keeps free ahead of the sequence.
 const DECODE_ROOM: usize = 64;
 
@@ -209,6 +211,9 @@ pub struct EngineOptions {
     /// removed by cache erase/clear). Call [`Engine::flush_persistence`] to
     /// wait until queued autosaves have finished writing.
     pub prompt_cache_dir: Option<PathBuf>,
+    /// MiB of main memory for conversations that had to leave their slot, so that many
+    /// can take turns. `None` takes a part of the memory that is free, 0 none.
+    pub parking_mib: Option<u64>,
     /// Optional directory enabling paged / streamed GPU KV cache with a disk
     /// tier (requires the GPU backend; CPU KV paging is not implemented).
     pub kv_page_dir: Option<PathBuf>,
@@ -291,6 +296,7 @@ impl Default for EngineOptions {
             image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -1067,6 +1073,18 @@ impl RunnerBackend {
             RunnerBackend::Gpu(_) => 0,
             #[cfg(feature = "gpu")]
             RunnerBackend::Hybrid(h) => h.cpu.kv_layers(),
+        }
+    }
+
+    /// Whether the cache can be copied to the main memory and back.
+    fn can_park(&self) -> bool {
+        match self {
+            RunnerBackend::Cpu(_) => true,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => !g.is_paged(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => !h.gpu.is_paged(),
+            _ => false,
         }
     }
 
@@ -2745,6 +2763,7 @@ struct Inner {
     reserved: usize,
     fingerprint: u64,
     prompt_cache_dir: Option<PathBuf>,
+    parking: crate::parking::Parking,
     warnings: Arc<Mutex<Vec<String>>>,
     tokenizer: Tokenizer,
     config: ModelConfig,
@@ -2790,6 +2809,9 @@ struct Inner {
     _host_budget_guard: Option<crate::ram_budget::HostBudgetGuard>,
     /// Optional explicit dense host-RAM LRU weight tier.
     dense_tier: Option<Arc<crate::dense_tier::DenseHostTier>>,
+    /// The last field, as fields are dropped in this order.
+    #[cfg(feature = "gpu")]
+    _release: crate::gpu::DeviceRelease,
 }
 
 /// Thread-safe handle to a loaded model. Generation requests are serialized.
@@ -5382,7 +5404,7 @@ fn collect_weight_stats(gguf: &GgufFile) -> WeightStats {
     }
 }
 
-fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+pub(crate) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0;
     while i < n && a[i] == b[i] {
@@ -6212,7 +6234,12 @@ fn reserve_from_env() -> Option<usize> {
 
 /// Whether a model is not one of the standard ones.
 fn has_own_runner(gguf: &GgufFile) -> bool {
-    let arch = gguf.architecture().unwrap_or_default();
+    is_own_architecture(gguf.architecture().unwrap_or_default())
+}
+
+/// Whether the models of this architecture have a runner of their own. The GPU makes their
+/// answers one after the other, while standard models without experts share every step.
+pub fn is_own_architecture(arch: &str) -> bool {
     [
         QWEN4EXP_ARCH,
         MINIMAXM3_ARCH,
@@ -6294,7 +6321,7 @@ fn affordable_slots(
 
 /// The default context of a standard model, whose cache cannot grow: as many of
 /// the positions it was trained for as fit into spare memory. The weights stay
-/// where a short context would put them.
+/// where a short context of a single slot would put them, for which many slots get less.
 fn affordable_context(
     gguf: &GgufFile,
     config: &ModelConfig,
@@ -6307,45 +6334,54 @@ fn affordable_context(
     let Some(position) = config.kv_cache_bytes(1, config.n_layer, options.kv_type) else {
         return shortest;
     };
-    let mut spare = memory.available_bytes().unwrap_or(0) / 8;
-    if options.device != Device::Cpu && options.gpu_layers != GpuLayers::Fixed(0) {
-        if config.is_moe() {
-            // Its expert cache makes better use of the memory.
-            return shortest;
-        }
-        let budget = options
-            .vram_budget_mib
-            .unwrap_or_else(|| standard_budget_mib(config, memory, low_memory));
-        let plan = crate::planner::plan_gpu_layers(
-            gguf,
-            config,
-            shortest,
-            slots,
-            options.gpu_weights,
-            options.kv_type,
-            budget,
-        );
-        match plan {
-            Ok(plan) if plan.gpu_layers == config.n_layer => {
-                spare = spare.min(plan.budget_bytes.saturating_sub(plan.total_bytes) / 2);
-            }
-            _ => return shortest,
-        }
+    // What fits into so many bytes, in steps that look like a size somebody chose.
+    let positions = |bytes: u64| {
+        let positions = bytes / (position.max(1) * slots) as u64;
+        usize::try_from(positions).unwrap_or(usize::MAX) / 1024 * 1024
+    };
+    if options.device == Device::Cpu || options.gpu_layers == GpuLayers::Fixed(0) {
+        let spare = memory.available_bytes().unwrap_or(0) / 8;
+        return positions(spare).clamp(shortest, config.context_length);
     }
-    // The slots share one buffer, and GPUs limit the size of those.
-    let positions = spare.min(MAX_SHARED_CACHE_BYTES) / (position.max(1) * slots) as u64;
-    let positions = usize::try_from(positions).unwrap_or(usize::MAX) / 1024 * 1024;
-    positions.clamp(shortest, config.context_length)
+    if config.is_moe() {
+        // Its expert cache makes better use of the memory.
+        return shortest;
+    }
+    let budget = options
+        .vram_budget_mib
+        .unwrap_or_else(|| standard_budget_mib(config, memory, low_memory));
+    let plan = |context: usize, slots: usize| {
+        let (weights, kv_type) = (options.gpu_weights, options.kv_type);
+        crate::planner::plan_gpu_layers(gguf, config, context, slots, weights, kv_type, budget).ok()
+    };
+    let Some(planned) = plan(shortest, slots) else {
+        return shortest;
+    };
+    if planned.gpu_layers == config.n_layer {
+        let spare = planned.budget_bytes.saturating_sub(planned.total_bytes) / 2;
+        return shortest
+            .saturating_add(positions(spare))
+            .min(config.context_length);
+    }
+    let alone = plan(shortest, 1).map_or(0, |plan| plan.gpu_layers);
+    let fits = |&context: &usize| plan(context, slots).is_some_and(|p| p.gpu_layers == alone);
+    (SHORTEST_CONTEXT..shortest)
+        .step_by(1024)
+        .rev()
+        .find(fits)
+        .unwrap_or(shortest)
 }
 
 /// The slot for a prompt among the free ones, given longest idle first with the
 /// tokens in their cache and how many of those the prompt repeats. A few shared
-/// tokens, such as a system prompt, are not worth another conversation.
-fn choose_slot(cached: impl ExactSizeIterator<Item = (usize, usize)>) -> usize {
+/// tokens, such as a system prompt, are not worth another conversation, unless
+/// that one is `parked` and comes back at little cost.
+fn choose_slot(cached: impl ExactSizeIterator<Item = (usize, usize)>, parked: bool) -> usize {
     let slots = cached.len();
+    let worth = if parked { 64 } else { 4 };
     let gain = |(at, (tokens, shared)): (usize, (usize, usize))| {
         // The recently used conversations are more likely to go on.
-        let lost = (tokens - shared) * (at + 1) / (4 * slots);
+        let lost = (tokens - shared) * (at + 1) / (worth * slots);
         (shared as i64 - lost as i64, std::cmp::Reverse(at))
     };
     let best = cached.enumerate().map(gain).max();
@@ -6375,7 +6411,7 @@ fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
                 (cached.len(), common_prefix_len(cached, prompt_ids))
             });
             let best_pos = if inner.prompt_cache {
-                choose_slot(cached)
+                choose_slot(cached, inner.parking.stats().limit_bytes > 0)
             } else {
                 0
             };
@@ -6412,6 +6448,49 @@ fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
             inner.waiter_cv.notify_all();
         }
     }
+}
+
+/// Bring the conversation of a prompt back into the slot it got, if it is parked, and
+/// park the one that has to leave.
+fn change_conversation(slot: &mut SlotGuard<'_>, prompt: &[u32]) {
+    let inner = slot.inner;
+    let shared = common_prefix_len(&slot.cached, prompt);
+    let current = slot.runner_ref().position() == slot.cached.len();
+    let tokens = slot.cached.len();
+    let bytes = slot_cache::expected_payload_bytes(&inner.config, tokens, inner.kv_type);
+    // A regenerated answer is not missed.
+    let missed = tokens - shared >= crate::parking::FEWEST_TOKENS;
+    if missed && current && inner.parking.takes(tokens, bytes.unwrap_or(0)) {
+        // Without a copy its tokens are read again some time.
+        if let Ok(cache) = slot.runner_mut().snapshot_kv_prefix(tokens) {
+            let tokens = slot.cached.clone();
+            inner.parking.put(tokens, cache);
+        }
+    }
+    let least = shared + crate::parking::FEWEST_TOKENS;
+    let Some((tokens, cache)) = inner.parking.find(prompt, least) else {
+        return;
+    };
+    match slot
+        .runner_mut()
+        .restore_kv_prefix_checked(tokens.len(), &cache)
+    {
+        Ok(()) => slot.cached = tokens,
+        Err(failure) if failure.slot_invalidated => slot.cached.clear(),
+        Err(_) => {}
+    }
+}
+
+/// Bytes for parked conversations: at most a quarter of the memory that is free.
+fn parking_bytes(options: &EngineOptions, runner: &RunnerBackend, memory: &HostMemory) -> usize {
+    if !options.prompt_cache || !runner.can_park() {
+        return 0;
+    }
+    let bytes = match options.parking_mib {
+        Some(mib) => mib.saturating_mul(1 << 20),
+        None => (memory.available_bytes().unwrap_or(0) / 4).min(MOST_PARKED_BYTES),
+    };
+    usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
 fn validate_paging_options(
@@ -7625,6 +7704,7 @@ impl Engine {
             vision: vision_summary,
             memory: Some(memory_plan),
         };
+        let parking = parking_bytes(&options, &runners[0], &HostMemory::query());
         let slots: Vec<Arc<Mutex<RunnerBackend>>> = runners
             .into_iter()
             .map(|runner| Arc::new(Mutex::new(runner)))
@@ -7710,6 +7790,7 @@ impl Engine {
             reserved,
             fingerprint,
             prompt_cache_dir: options.prompt_cache_dir.clone(),
+            parking: crate::parking::Parking::new(parking),
             warnings,
             tokenizer,
             config,
@@ -7746,7 +7827,11 @@ impl Engine {
                 None
             },
             dense_tier,
+            #[cfg(feature = "gpu")]
+            _release: crate::gpu::DeviceRelease,
         };
+        #[cfg(feature = "gpu")]
+        crate::gpu::submit_uploads();
         let engine = Self {
             inner: Arc::new(inner),
         };
@@ -7963,6 +8048,16 @@ impl Engine {
             .collect()
     }
 
+    /// Handles to this model: the memory is free again when the last one is dropped.
+    pub fn handles(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
+    /// Conversations that wait in the main memory for a slot.
+    pub fn parked(&self) -> crate::parking::ParkedStats {
+        self.inner.parking.stats()
+    }
+
     /// Number of concurrent sequence slots.
     pub fn max_slots(&self) -> usize {
         self.inner.slots.len()
@@ -7984,6 +8079,7 @@ impl Engine {
     /// prevents slot operations from requeueing old-epoch autosaves after a clear starts or
     /// finishes. The epoch is also released by an RAII guard if the clear panics.
     pub fn clear_prompt_cache(&self) {
+        self.inner.parking.clear();
         if self.inner.persistence.is_none() && self.inner.prompt_cache_dir.is_none() {
             let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
             for tokens in pool.cache_tokens.iter_mut() {
@@ -8563,6 +8659,8 @@ impl Engine {
             // Image-conditioned KV state depends on the embeddings, not just
             // the token ids: never reuse or advertise it for prefix caching.
             slot.uncacheable = true;
+        } else if inner.prompt_cache && inner.parking.stats().limit_bytes > 0 {
+            change_conversation(&mut slot, &prompt_ids);
         }
         let mut look = (inner.speculative != SpeculativeMode::Off
             && slot.runner_mut().supports_lookahead())
@@ -9730,6 +9828,7 @@ mod tests {
                 image_max_pixels: None,
                 draft_max: DEFAULT_DRAFT_MAX,
                 prompt_cache_dir,
+                parking_mib: None,
                 kv_page_dir: None,
                 kv_pool_mib: None,
                 kv_page_kib: None,
@@ -9786,6 +9885,45 @@ mod tests {
                 }
             }
             assert_eq!(last, MOST_AUTOMATIC_SLOTS);
+
+            // Many slots get a shorter context rather than fewer layers on the GPU, and
+            // spare memory makes it longer.
+            let context = |slots, budget| {
+                let options = EngineOptions {
+                    max_slots: slots,
+                    vram_budget_mib: Some(budget),
+                    ..EngineOptions::default()
+                };
+                affordable_context(&gguf, &config, &options, &memory, false)
+            };
+            let layers = |context, slots, budget| {
+                let (weights, kv_type) = (GpuWeightFormat::Auto, KvCacheType::F16);
+                let plan = crate::planner::plan_gpu_layers(
+                    &gguf, &config, context, slots, weights, kv_type, budget,
+                );
+                plan.unwrap().gpu_layers
+            };
+            assert_eq!(context(1, 4096), config.context_length);
+            let mut last = 0;
+            let mut seen = Vec::new();
+            for budget in 2..64 {
+                if layers(SHORTEST_CONTEXT, 20, budget) < config.n_layer {
+                    continue;
+                }
+                let context = context(20, budget);
+                assert_eq!(layers(context, 20, budget), config.n_layer, "{budget} MiB");
+                assert!(context >= last, "{budget} MiB: {context} after {last}");
+                last = context;
+                seen.push(context);
+            }
+            assert!(
+                seen.iter().any(|&context| context < DEFAULT_CONTEXT_CAP),
+                "{seen:?}"
+            );
+            assert!(
+                seen.iter().any(|&context| context > DEFAULT_CONTEXT_CAP),
+                "{seen:?}"
+            );
         }
         let _ = std::fs::remove_file(&model);
     }
@@ -10263,7 +10401,7 @@ mod tests {
     #[test]
     fn a_new_chat_leaves_long_conversations_alone() {
         // Longest idle first: tokens in the cache, tokens that the prompt repeats.
-        let choose = |cached: &[(usize, usize)]| choose_slot(cached.iter().copied());
+        let choose = |cached: &[(usize, usize)]| choose_slot(cached.iter().copied(), false);
         assert_eq!(choose(&[(0, 0), (0, 0)]), 0);
         // The same conversation goes on, even without its last answer.
         assert_eq!(choose(&[(0, 0), (90_000, 88_000)]), 1);
@@ -10318,6 +10456,54 @@ mod tests {
         let expected = slot.runner_mut().prefill_tokens(&prompt, 0, true).unwrap();
         assert_eq!(pieces.unwrap(), expected.unwrap());
         drop(slot);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn many_conversations_take_turns_on_one_slot() {
+        let model = temp_test_path("tiny-turns.gguf");
+        write_tiny_llama_model(&model);
+        let load = |parking_mib| {
+            Engine::load(
+                &model,
+                EngineOptions {
+                    context_size: Some(512),
+                    device: Device::Cpu,
+                    max_slots: 1,
+                    gpu_layers: GpuLayers::Fixed(0),
+                    parking_mib: Some(parking_mib),
+                    ..EngineOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let talk = |who: u32| -> Vec<u32> { (0..200).map(|i| 3 + (i * who + who) % 7).collect() };
+        let run = |engine: &Engine| -> Vec<(Vec<u32>, usize)> {
+            let mut prompts: Vec<_> = (1..=5).map(talk).collect();
+            let mut results = Vec::new();
+            for _ in 0..3 {
+                for prompt in &mut prompts {
+                    let done = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+                    prompt.extend_from_slice(&done.tokens);
+                    prompt.extend_from_slice(&[4, 5, 6]);
+                    results.push((done.tokens, done.stats.cached_prompt_tokens));
+                }
+            }
+            results
+        };
+        let (none, all) = (load(0), load(64));
+        let (alone, parked) = (run(&none), run(&all));
+        assert_eq!(none.parked().returned, 0);
+        assert_eq!(all.parked().returned, 10);
+        for (at, (expected, found)) in alone.iter().zip(&parked).enumerate() {
+            assert_eq!(expected.0, found.0, "answer {at}");
+            assert!(
+                at < 5 || (found.1 > 190 && expected.1 < 20),
+                "answer {at}: {found:?}"
+            );
+        }
+        all.clear_prompt_cache();
+        assert_eq!(all.parked().conversations, 0);
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 
@@ -12308,6 +12494,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: Some(cache_dir.clone()),
+            parking_mib: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -13390,6 +13577,7 @@ mod tests {
                 image_max_pixels: None,
                 draft_max: DEFAULT_DRAFT_MAX,
                 prompt_cache_dir: None,
+                parking_mib: None,
                 kv_page_dir: Some(page_dir.clone()),
                 kv_pool_mib: Some(1),
                 kv_page_kib: None,
@@ -13446,6 +13634,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: Some(auto_dir.clone()),
+            parking_mib: None,
             kv_page_dir: Some(page_dir),
             kv_pool_mib: Some(1),
             kv_page_kib: Some(4),
@@ -13574,6 +13763,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: Some(page_dir.clone()),
             kv_pool_mib: Some(1),
             kv_page_kib: None,
@@ -13620,6 +13810,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: Some(page_dir),
             kv_pool_mib: Some(1),
             kv_page_kib: None,
@@ -13670,6 +13861,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,

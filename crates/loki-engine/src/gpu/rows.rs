@@ -145,6 +145,14 @@ mod tests {
     use super::super::{GpuShared, PendingReq};
     use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig, MoeFastPath};
 
+    #[test]
+    fn a_lost_gpu_is_not_replaced_by_another() {
+        use super::super::is_same_gpu;
+        assert!(is_same_gpu(None, "Radeon").is_ok());
+        assert!(is_same_gpu(Some("GeForce"), "GeForce").is_ok());
+        assert!(is_same_gpu(Some("GeForce"), "Radeon").is_err());
+    }
+
     /// A step for many sequences gives what each of them gets alone, whatever their
     /// number, their lengths, and the formats of weights and cache.
     #[test]

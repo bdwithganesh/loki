@@ -131,6 +131,10 @@ pub(crate) fn create_gpu_device(
     let _init_guard = GPU_DEVICE_INIT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if device_lost() {
+        return Err("the GPU driver was reset; start Loki again to use the GPU".to_owned());
+    }
+    release_unused_devices();
     let (adapter, adapter_info) = pick_adapter()?;
     let limits = adapter.limits();
     let (device, queue) = pollster::block_on(adapter.request_device(
@@ -150,7 +154,69 @@ pub(crate) fn create_gpu_device(
             eprintln!("loki: the GPU driver dropped the device: {message}");
         }
     });
-    Ok((adapter_info, Arc::new(device), Arc::new(queue)))
+    let (device, queue) = (Arc::new(device), Arc::new(queue));
+    let _ = GPU_IN_USE.set(adapter_info.name.clone());
+    let mut devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    devices.push((Arc::clone(&device), Arc::clone(&queue)));
+    Ok((adapter_info, device, queue))
+}
+
+/// The GPU that this process computes on.
+static GPU_IN_USE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// A GPU that a driver reset took away is not replaced by the next best one: that is mostly
+/// the one that draws the screen.
+fn is_same_gpu(in_use: Option<&str>, best: &str) -> Result<(), String> {
+    match in_use {
+        Some(name) if name != best => Err(format!(
+            "{name} is not available any more; start Loki again to use another GPU"
+        )),
+        _ => Ok(()),
+    }
+}
+
+type Devices = Vec<(Arc<wgpu::Device>, Arc<wgpu::Queue>)>;
+/// All devices that were made and not given back yet.
+static DEVICES: Mutex<Devices> = Mutex::new(Vec::new());
+
+/// Give back the devices that nothing else uses any more. wgpu frees a buffer only when its
+/// device is polled after the buffer was dropped, and the device lives as long as such
+/// buffers do: a model would stay in the memory of the GPU for as long as the process runs.
+pub(crate) fn release_unused_devices() {
+    let mut devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    let unused = |(device, _): &mut (Arc<wgpu::Device>, _)| Arc::strong_count(device) == 1;
+    for (device, queue) in devices.extract_if(.., unused) {
+        // Nothing is submitted here: the GPU would work with buffers that are gone.
+        let freed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::Maintain::Wait);
+        }));
+        drop(queue);
+        if freed.is_err() {
+            DEVICE_LOST.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Send the weights to the GPU that wait for the next submission, while all of their buffers
+/// are there. Without this a model that never got a prompt would be freed with them waiting.
+pub(crate) fn submit_uploads() {
+    let devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, queue) in devices
+        .iter()
+        .filter(|(device, _)| Arc::strong_count(device) > 1)
+    {
+        queue.submit(None);
+    }
+}
+
+/// Dropped after everything that uses a device.
+pub(crate) struct DeviceRelease;
+
+impl Drop for DeviceRelease {
+    fn drop(&mut self) {
+        release_unused_devices();
+    }
 }
 
 static DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1760,6 +1826,7 @@ pub(crate) fn pick_adapter() -> Result<(wgpu::Adapter, GpuAdapterInfo), String> 
     let (adapter, info) = best.ok_or_else(|| {
         "no suitable GPU adapter found (set LOKI_GPU_ADAPTER to choose one)".to_string()
     })?;
+    is_same_gpu(GPU_IN_USE.get().map(String::as_str), &info.name)?;
     Ok((adapter, info.into()))
 }
 
@@ -5523,6 +5590,11 @@ impl GpuRunner {
                 "this sequence has no attention cache of its own on the GPU".to_string(),
             )),
         }
+    }
+
+    /// The cache is in pages that may be on the disk.
+    pub(crate) fn is_paged(&self) -> bool {
+        self.shared.paged.is_some()
     }
 
     /// Export cached KV rows `0..rows` for the GPU-resident layers in the

@@ -513,6 +513,7 @@ fn run() -> Result<(), String> {
                 image_max_pixels: None,
                 draft_max: loki_engine::DEFAULT_DRAFT_MAX,
                 prompt_cache_dir: None,
+                parking_mib: None,
                 kv_page_dir: None,
                 kv_pool_mib: None,
                 kv_page_kib: None,

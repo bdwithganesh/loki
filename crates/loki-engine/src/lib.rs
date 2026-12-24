@@ -62,6 +62,7 @@ pub mod offload;
 #[cfg(feature = "gpu")]
 pub mod page_cache;
 mod par;
+mod parking;
 pub mod planner;
 mod prompt_images;
 pub mod qwen4exp;
@@ -110,12 +111,13 @@ pub use expert_tier::{
 };
 pub use forward::{KvCache, Runner};
 pub use generate::{
-    validate_deepseek_v41_options, validate_glm5_next_options, validate_mimo2_options,
-    validate_minimaxm3_options, validate_muse_options, validate_qwen4exp_options,
-    DeepSeekLoadExtras, Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput,
-    GenerationStats, LogprobsConfig, ModelInfo, SlotStatus, StreamEvent, TokenLogprobEntry,
-    TokenLogprobTop, DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB, DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB,
-    DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS, DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK,
+    is_own_architecture, validate_deepseek_v41_options, validate_glm5_next_options,
+    validate_mimo2_options, validate_minimaxm3_options, validate_muse_options,
+    validate_qwen4exp_options, DeepSeekLoadExtras, Engine, EngineOptions, FinishReason,
+    GenerateRequest, GenerationOutput, GenerationStats, LogprobsConfig, ModelInfo, SlotStatus,
+    StreamEvent, TokenLogprobEntry, TokenLogprobTop, DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB,
+    DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB, DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS,
+    DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK,
 };
 #[cfg(feature = "gpu")]
 pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, LruView};
@@ -139,6 +141,7 @@ pub use page_cache::{
     OverlappedPageFetcher, PageCacheError, PageFetcher, PagePipeline, PageTransform,
     PipelineConfig, PipelineOutcome, StagingRing,
 };
+pub use parking::ParkedStats;
 pub use planner::{
     plan_gpu_layers, plan_moe_cache_bytes, plan_moe_cache_bytes_with_format,
     plan_moe_from_components, plan_moe_gpu_layers, plan_moe_gpu_layers_with_format, GpuPlan,
