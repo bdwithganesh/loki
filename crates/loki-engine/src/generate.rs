@@ -310,6 +310,25 @@ impl Default for EngineOptions {
     }
 }
 
+impl EngineOptions {
+    /// Whether nothing among the options says that a GPU is wanted.
+    #[cfg(feature = "gpu")]
+    fn leaves_the_device_open(&self) -> bool {
+        let defaults = Self::default();
+        self.device == Device::Auto
+            && self.gpu_layers == defaults.gpu_layers
+            && self.gpu_weights == defaults.gpu_weights
+            && self.offload_mode == defaults.offload_mode
+            && self.moe_expert_format == defaults.moe_expert_format
+            && self.moe_fast_path == defaults.moe_fast_path
+            && self.kv_page_dir.is_none()
+            && self.vram_budget_mib.is_none()
+            && self.moe_expert_cache_mib.is_none()
+            && self.host_expert_cache_mib.is_none()
+            && self.mimo2_prefill_chunk.is_none()
+    }
+}
+
 /// Per-slot status exposed by [`Engine::slot_statuses`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SlotStatus {
@@ -6563,6 +6582,13 @@ impl Engine {
         })?;
         let format_label = opened.format_label().to_string();
         let mut warnings = opened.warnings.clone();
+        #[cfg(feature = "gpu")]
+        if !cfg!(test) && options.leaves_the_device_open() {
+            if let Some(reason) = crate::gpu_choice::slower_than_the_processor() {
+                options.device = Device::Cpu;
+                warnings.push(format!("running on the CPU: {reason}"));
+            }
+        }
         let file_size = opened.source_bytes;
         // The Engram companion was resolved and fully validated (including the
         // hot-profile row-id scan) while opening the main container; reuse that

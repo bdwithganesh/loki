@@ -28,6 +28,8 @@ mod gpu_awake;
 #[cfg(feature = "gpu")]
 mod gpu_checkpoint;
 #[cfg(feature = "gpu")]
+pub mod gpu_choice;
+#[cfg(feature = "gpu")]
 mod gpu_context;
 #[cfg(feature = "gpu")]
 mod gpu_gemm;
