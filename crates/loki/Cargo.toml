@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Loki crate loki"
 
 [dependencies]
+ loki-agent = { workspace = true }
  loki-gguf = { workspace = true }
  loki-formats = { workspace = true }
  loki-tokenizer = { workspace = true }

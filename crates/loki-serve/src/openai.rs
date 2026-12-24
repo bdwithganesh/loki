@@ -579,7 +579,7 @@ pub(crate) fn apply_common_sampling(
     params.validate()
 }
 
-fn chat_sampling_params(
+pub(crate) fn chat_sampling_params(
     req: &ChatCompletionRequest,
 ) -> Result<(SamplingParams, bool), EngineError> {
     let requested = req.max_completion_tokens.or(req.max_tokens).unwrap_or(512);
@@ -714,7 +714,7 @@ fn usage_json(stats: &GenerationStats) -> Value {
     })
 }
 
-fn sse_response(
+pub(crate) fn sse_response(
     stream: impl futures_util::Stream<Item = Result<Event, Infallible>> + Send + 'static,
 ) -> Response {
     let sse = Sse::new(stream).keep_alive(

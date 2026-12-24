@@ -2,8 +2,10 @@
 
 #![recursion_limit = "512"]
 
+pub mod agent;
 pub mod common;
 pub mod compat;
+mod control;
 mod guard;
 mod memory;
 pub mod messages;
@@ -20,7 +22,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{middleware, Router};
 use loki_engine::{GpuLayers, KvCacheType, DEFAULT_VRAM_BUDGET_MIB};
 
@@ -56,6 +58,30 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/completions", post(openai::completions))
         .route("/v1/messages", post(messages::messages))
+        .route(
+            "/v1/agent",
+            get(agent::routes::about).post(agent::routes::agent),
+        )
+        .route("/v1/agent/events", get(agent::routes::listen))
+        .route("/v1/agent/stop", post(agent::routes::stop))
+        .route(
+            "/v1/agent/files/{chat}",
+            get(agent::routes::list_files).delete(agent::routes::delete_files),
+        )
+        .route(
+            "/v1/agent/files/{chat}/{*path}",
+            get(agent::routes::get_file).put(agent::routes::put_file),
+        )
+        .route("/v1/server", get(control::about).post(control::change))
+        .route(
+            "/v1/server/download",
+            post(control::download).delete(control::end_download),
+        )
+        .route("/v1/skills", get(control::skills))
+        .route(
+            "/v1/skills/{name}",
+            put(control::put_skill).delete(control::delete_skill),
+        )
         .route("/v1/messages/count_tokens", post(messages::count_tokens))
         // Doubled `/v1/v1/...` aliases for clients that append `/v1` to an
         // OpenAI-style base URL.
@@ -149,7 +175,21 @@ async fn gpu_lost() {
 /// receives HTTP 503 (`model_loading`) with `Retry-After: 2`. The function ends
 /// the process itself in the cases named in `shutdown_signal`, and returns an
 /// error when the GPU is lost, so that a service manager can start it again.
+///
+/// Without a model it waits until one is chosen on the page.
 pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
+    let started_with = config.clone();
+    let config = control::with_kept(config);
+    if config.agent.workspace.is_some()
+        && config.api_key.as_deref().unwrap_or("").is_empty()
+        && !guard::is_loopback_bind(&config.host)
+    {
+        anyhow::bail!(
+            "--workspace together with --host {} needs an --api-key: without it anyone on the \
+             network could read and change the files of the folder.",
+            config.host
+        );
+    }
     let addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
@@ -165,13 +205,16 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
     for warning in &preflight_warnings {
         tracing::warn!("{warning}");
     }
-    let state = AppState::new(config.clone());
-    let fail_rx = spawn_model_load(
-        state.clone(),
-        config.model_path.clone(),
-        config.context_size,
-        config.device,
-    );
+    let state = AppState::started(config.clone(), started_with);
+    let no_model = config.model_path.as_os_str().is_empty();
+    let fail_rx = (!no_model).then(|| {
+        spawn_model_load(
+            state.clone(),
+            config.model_path.clone(),
+            config.context_size,
+            config.device,
+        )
+    });
     let gpu_layers = match config.gpu_layers {
         GpuLayers::Fixed(n) => format!(", gpu layers {n}"),
         GpuLayers::Auto => format!(
@@ -224,8 +267,12 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         (None, None) => String::new(),
     };
     tracing::info!(
-        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{}{}{}, speculative {}{}{})",
-        config.model_path.display(),
+        "loki serve listening on http://{local_addr} ({}, device {}, slots {}{}{}{}{}, speculative {}{}{})",
+        if no_model {
+            "no model yet: choose one on the page".to_owned()
+        } else {
+            format!("loading {}", config.model_path.display())
+        },
         config.device,
         match config.max_concurrency {
             0 => "auto".to_string(),
@@ -260,10 +307,13 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
     tokio::pin!(server);
 
     let load_failure = async move {
-        match fail_rx.await {
-            Ok(err) => Some(err),
-            // Dropping the sender means the model loaded successfully.
-            Err(_) => std::future::pending::<Option<String>>().await,
+        match fail_rx {
+            Some(failed) => match failed.await {
+                Ok(err) => Some(err),
+                // Dropping the sender means the model loaded successfully.
+                Err(_) => std::future::pending::<Option<String>>().await,
+            },
+            None => std::future::pending::<Option<String>>().await,
         }
     };
     tokio::pin!(load_failure);
@@ -366,6 +416,7 @@ pub fn load_engine(
             image_max_pixels: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -414,6 +465,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             slot_save_path: None,
             kv_page_dir: None,
             kv_pool_mib: None,
@@ -758,6 +810,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             slot_save_path: None,
             kv_page_dir: None,
             kv_pool_mib: None,
@@ -887,6 +940,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agents_answer_with_events_and_keep_files() {
+        use loki_engine::{Device, Engine, EngineOptions, GpuLayers};
+        let root = std::env::temp_dir().join(format!("loki-serve-agent-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny.gguf");
+        write_tiny_serve_model(&model);
+        let options = EngineOptions {
+            context_size: Some(16_384),
+            device: Device::Cpu,
+            gpu_layers: GpuLayers::Fixed(0),
+            ..EngineOptions::default()
+        };
+        let state = AppState::new(ServerConfig {
+            agent: agent::AgentConfig {
+                chats: Some(root.join("chats")),
+                ..agent::AgentConfig::default()
+            },
+            ..config_for_test(&model, Device::Cpu)
+        });
+        state.set_engine(Engine::load(&model, options).unwrap());
+        let app = router(state.clone());
+        let request = |method: &str, path: &str, body: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path.to_owned())
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap()
+        };
+        let ask = |method: &str, path: &str, body: &str| {
+            let request = request(method, path, body);
+            let app = &app;
+            async move {
+                let (status, headers, body) = call(app, request).await;
+                let json = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+                (status, headers, body, json)
+            }
+        };
+
+        let (status, .., about) = ask("GET", "/v1/agent", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(about["files"], true);
+        assert!(about["skills"].as_array().unwrap().len() > 5);
+
+        let files = "/v1/agent/files/one";
+        let page = format!("{files}/site/page.html");
+        for name in ["site/page.html", "site/page-2.html"] {
+            let (status, .., saved) = ask("PUT", &page, "<b>").await;
+            assert_eq!(
+                (status, &saved["path"]),
+                (StatusCode::OK, &Value::from(name))
+            );
+        }
+        let (_, .., saved) = ask("PUT", &format!("{page}?replace=true"), "<i>").await;
+        assert_eq!(saved["path"], "site/page.html");
+        let (status, headers, body, _) = ask("GET", &page, "").await;
+        assert_eq!((status, &body[..]), (StatusCode::OK, &b"<i>"[..]));
+        assert!(headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .starts_with("sandbox"));
+        let (.., list) = ask("GET", files, "").await;
+        assert_eq!(list["files"].as_array().unwrap().len(), 2);
+        for path in [
+            "/v1/agent/files/one/..%2F..%2Ftiny.gguf",
+            "/v1/agent/files/%2E%2E/tiny.gguf",
+        ] {
+            let (status, ..) = ask("GET", path, "").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+
+        let body = r#"{"chat": "one", "max_tokens": 4, "check": false,
+            "messages": [{"role": "user", "content": "hello"}]}"#;
+        let (status, _, body, _) = ask("POST", "/v1/agent", body).await;
+        assert_eq!(status, StatusCode::OK);
+        let events: Vec<Value> = String::from_utf8_lossy(&body)
+            .lines()
+            .filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok())
+            .collect();
+        // The tiny model knows no word of the prompt, and that is what the client is told.
+        assert_eq!(events.last().unwrap()["type"], "error", "{events:?}");
+        assert_eq!(state.counters_snapshot().2, 0, "no request is left over");
+        let (status, ..) = ask("POST", "/v1/agent", r#"{"messages": []}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (.., gone) = ask("DELETE", files, "").await;
+        assert_eq!(gone["deleted"], true);
+        assert!(!root.join("chats/one").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn concurrent_begin_request_admission_is_not_serialized() {
         use loki_engine::{Device, GpuLayers};
         let cfg = ServerConfig {
@@ -1010,6 +1155,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -1092,6 +1238,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: Some(pages.clone()),
             kv_pool_mib: Some(1),
             kv_page_kib: Some(4),
@@ -1368,6 +1515,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -1421,6 +1569,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -1730,6 +1879,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
@@ -2009,6 +2159,7 @@ mod tests {
             image_max_pixels: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,

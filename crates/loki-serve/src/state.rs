@@ -57,6 +57,8 @@ pub struct ServerConfig {
     /// Directory for automatic per-slot prompt KV cache persistence across
     /// restarts (`--prompt-cache-dir`). `None` keeps the cache in memory only.
     pub prompt_cache_dir: Option<PathBuf>,
+    /// Main memory for conversations that wait for a slot (`--parking-mib`).
+    pub parking_mib: Option<u64>,
     /// Directory for manual `POST /slots/{id}?action=save|restore` snapshots
     /// (`--slot-save-path`). Required for manual slot save/restore endpoints.
     pub slot_save_path: Option<PathBuf>,
@@ -109,6 +111,8 @@ pub struct ServerConfig {
     /// DeepSeek-V4.1 load extras (Engram companion path, cache budgets,
     /// prefill chunk, degraded mode); defaults auto-discover the sibling table.
     pub deepseek: loki_engine::DeepSeekLoadExtras,
+    /// The same for a DeepSeek model that is chosen on the page.
+    pub deepseek_if_chosen: loki_engine::DeepSeekLoadExtras,
     /// Optional multimodal-projection (`mmproj`) GGUF sidecar.
     pub mmproj: Option<PathBuf>,
     /// Pixels an input image is scaled down to; `None` chooses by model.
@@ -122,6 +126,12 @@ pub struct ServerConfig {
     pub allowed_hosts: Vec<String>,
     /// Open the chat page in the default browser (`--open`).
     pub open_browser: bool,
+    /// Tools, files and skills for `/v1/agent`.
+    pub agent: crate::agent::AgentConfig,
+    /// Where models are looked for and downloaded to, for the settings of the page.
+    pub models_dir: Option<PathBuf>,
+    /// Keeps what was set on the page.
+    pub settings_file: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -143,6 +153,7 @@ impl ServerConfig {
             draft_model: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            parking_mib: None,
             slot_save_path: None,
             kv_page_dir: None,
             kv_pool_mib: None,
@@ -160,12 +171,16 @@ impl ServerConfig {
             prefetch_slots: 0,
             low_memory: false,
             deepseek: loki_engine::DeepSeekLoadExtras::default(),
+            deepseek_if_chosen: loki_engine::DeepSeekLoadExtras::default(),
             mmproj: None,
             image_max_pixels: None,
             max_queue: DEFAULT_MAX_QUEUE,
             max_body_mib: DEFAULT_MAX_BODY_MIB,
             allowed_hosts: Vec::new(),
             open_browser: false,
+            agent: crate::agent::AgentConfig::default(),
+            models_dir: None,
+            settings_file: None,
         }
     }
 }
@@ -262,12 +277,15 @@ pub struct SlotState {
 }
 
 struct InnerState {
-    config: ServerConfig,
+    config: RwLock<Arc<ServerConfig>>,
+    /// The configuration that the server was started with.
+    started_with: Arc<ServerConfig>,
+    pub(crate) control: crate::control::Control,
     engine: RwLock<Option<Engine>>,
     load_error: Mutex<Option<String>>,
     ready: AtomicBool,
     model_alias: RwLock<String>,
-    loading_started: Instant,
+    loading_started: Mutex<Instant>,
     ready_at: Mutex<Option<Instant>>,
     pub counters: Counters,
     pub active: AtomicUsize,
@@ -279,9 +297,11 @@ struct InnerState {
     admission: tokio::sync::Mutex<()>,
     /// Bounds in-flight generations to the configured slot count so waiting
     /// requests do not pile up blocking-pool threads / prompt buffers.
-    slot_semaphore: Arc<tokio::sync::Semaphore>,
+    slot_semaphore: RwLock<Arc<tokio::sync::Semaphore>>,
     /// Requests waiting for a slot.
     waiting: AtomicUsize,
+    /// Runs of agents, and who gets their events.
+    listeners: crate::agent::Listeners,
     /// Internal errors since the last request that succeeded.
     failures_in_a_row: AtomicU64,
 }
@@ -293,19 +313,28 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
+        let started_with = config.clone();
+        Self::started(config, started_with)
+    }
+
+    /// `started_with` is what the command line said, without the settings of the page.
+    pub(crate) fn started(config: ServerConfig, started_with: ServerConfig) -> Self {
         let config_slots = config.max_concurrency;
+        let config = Arc::new(config);
         let alias = config
             .model_alias
             .clone()
             .unwrap_or_else(|| "loki-model".to_string());
         Self {
             inner: Arc::new(InnerState {
-                config,
+                config: RwLock::new(Arc::clone(&config)),
+                started_with: Arc::new(started_with),
+                control: crate::control::Control::default(),
                 engine: RwLock::new(None),
                 load_error: Mutex::new(None),
                 ready: AtomicBool::new(false),
                 model_alias: RwLock::new(alias.clone()),
-                loading_started: Instant::now(),
+                loading_started: Mutex::new(Instant::now()),
                 ready_at: Mutex::new(None),
                 counters: Counters::default(),
                 active: AtomicUsize::new(0),
@@ -317,15 +346,52 @@ impl AppState {
                 }),
                 last_stats: Mutex::new(None),
                 admission: tokio::sync::Mutex::new(()),
-                slot_semaphore: Arc::new(tokio::sync::Semaphore::new(config_slots)),
+                slot_semaphore: RwLock::new(slots(config_slots)),
                 waiting: AtomicUsize::new(0),
+                listeners: crate::agent::Listeners::default(),
                 failures_in_a_row: AtomicU64::new(0),
             }),
         }
     }
 
-    pub fn config(&self) -> &ServerConfig {
-        &self.inner.config
+    pub(crate) fn listeners(&self) -> &crate::agent::Listeners {
+        &self.inner.listeners
+    }
+
+    /// The configuration of now: the page can change it.
+    pub fn config(&self) -> Arc<ServerConfig> {
+        let config = self.inner.config.read();
+        Arc::clone(&config.unwrap_or_else(|error| error.into_inner()))
+    }
+
+    pub(crate) fn started_with(&self) -> Arc<ServerConfig> {
+        Arc::clone(&self.inner.started_with)
+    }
+
+    pub(crate) fn control(&self) -> &crate::control::Control {
+        &self.inner.control
+    }
+
+    pub(crate) fn set_config(&self, config: ServerConfig) {
+        if let Ok(mut current) = self.inner.config.write() {
+            *current = Arc::new(config);
+        }
+    }
+
+    /// Take the engine away, so that another one can be loaded: from now on the server
+    /// answers that the model is loading.
+    pub(crate) fn take_engine(&self) -> Option<Engine> {
+        self.inner.ready.store(false, Ordering::Release);
+        if let Ok(mut error) = self.inner.load_error.lock() {
+            *error = None;
+        }
+        if let Ok(mut started) = self.inner.loading_started.lock() {
+            *started = Instant::now();
+        }
+        if let Ok(mut ready) = self.inner.ready_at.lock() {
+            *ready = None;
+        }
+        self.inner.engine.write().ok()?.take()
     }
 
     pub fn model_alias(&self) -> String {
@@ -337,9 +403,8 @@ impl AppState {
     }
 
     pub fn set_engine(&self, engine: Engine) {
-        let alias = self
-            .inner
-            .config
+        let config = self.config();
+        let alias = config
             .model_alias
             .clone()
             .filter(|a| !a.is_empty())
@@ -359,9 +424,21 @@ impl AppState {
         if let Ok(mut s) = self.inner.slot.lock() {
             s.model_alias = alias;
         }
-        if self.inner.config.max_concurrency == 0 {
-            self.inner.slot_semaphore.add_permits(engine.max_slots());
+        if let Ok(mut semaphore) = self.inner.slot_semaphore.write() {
+            // Requests that wait already are let in by the first one.
+            let count = config.max_concurrency;
+            let count = if count == 0 {
+                engine.max_slots()
+            } else {
+                count
+            };
+            if semaphore.available_permits() == 0 {
+                semaphore.add_permits(count);
+            } else {
+                *semaphore = slots(count);
+            }
         }
+        self.inner.failures_in_a_row.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.inner.engine.write() {
             *g = Some(engine);
         }
@@ -375,6 +452,11 @@ impl AppState {
         if let Ok(mut g) = self.inner.load_error.lock() {
             *g = Some(message);
         }
+    }
+
+    /// No model has been chosen yet.
+    pub fn is_empty(&self) -> bool {
+        !self.inner.control.changing() && self.config().model_path.as_os_str().is_empty()
     }
 
     pub fn is_ready(&self) -> bool {
@@ -412,25 +494,24 @@ impl AppState {
     }
 
     pub fn loading_seconds(&self) -> f64 {
+        let started = self.inner.loading_started.lock();
+        let started = *started.unwrap_or_else(|error| error.into_inner());
         match self.inner.ready_at.lock().ok().and_then(|g| *g) {
-            Some(t) => t.duration_since(self.inner.loading_started).as_secs_f64(),
-            None => self.inner.loading_started.elapsed().as_secs_f64(),
+            Some(t) => t.saturating_duration_since(started).as_secs_f64(),
+            None => started.elapsed().as_secs_f64(),
         }
     }
 
     /// Slots of the engine or, before it is there, the configured ones.
     pub fn max_concurrency(&self) -> usize {
         self.with_engine(Engine::max_slots)
-            .unwrap_or(self.inner.config.max_concurrency)
+            .unwrap_or(self.config().max_concurrency)
             .max(1)
     }
 
     pub fn api_key(&self) -> Option<&str> {
-        self.inner
-            .config
-            .api_key
-            .as_deref()
-            .filter(|k| !k.is_empty())
+        let key = self.inner.started_with.api_key.as_deref();
+        key.filter(|key| !key.is_empty())
     }
 
     pub fn is_authorized(&self, req: &Request) -> bool {
@@ -470,13 +551,14 @@ impl AppState {
     pub async fn acquire_slot_permit(
         &self,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, ServerBusy> {
-        let slots = self.inner.slot_semaphore.clone();
+        let slots = self.inner.slot_semaphore.read();
+        let slots = Arc::clone(&slots.unwrap_or_else(|error| error.into_inner()));
         if let Ok(permit) = slots.clone().try_acquire_owned() {
             return Ok(permit);
         }
         let ahead = self.inner.waiting.fetch_add(1, Ordering::Relaxed);
         let _waiting = Waiting(&self.inner.waiting);
-        if ahead >= self.inner.config.max_queue {
+        if ahead >= self.max_queue() {
             return Err(ServerBusy);
         }
         Ok(slots
@@ -492,7 +574,7 @@ impl AppState {
 
     /// Requests that may wait before further ones are turned away.
     pub fn max_queue(&self) -> usize {
-        self.inner.config.max_queue
+        self.inner.started_with.max_queue
     }
 
     /// Note whether the engine served a request or broke down on it. Requests
@@ -651,42 +733,8 @@ pub fn spawn_model_load(
     device: Device,
 ) -> tokio::sync::oneshot::Receiver<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let max_slots = state.config().max_concurrency;
     tokio::task::spawn_blocking(move || {
-        let options = EngineOptions {
-            context_size,
-            device,
-            max_slots,
-            prompt_cache: true,
-            gpu_weights: state.config().gpu_weights,
-            gpu_layers: state.config().gpu_layers,
-            kv_type: state.config().kv_type,
-            vram_budget_mib: state.config().vram_budget_mib,
-            speculative: state.config().speculative,
-            draft_model: state.config().draft_model.clone(),
-            mmproj: state.config().mmproj.clone(),
-            image_max_pixels: state.config().image_max_pixels,
-            draft_max: state.config().draft_max,
-            prompt_cache_dir: state.config().prompt_cache_dir.clone(),
-            kv_page_dir: state.config().kv_page_dir.clone(),
-            kv_pool_mib: state.config().kv_pool_mib,
-            kv_page_kib: state.config().kv_page_kib,
-            moe_expert_cache_mib: state.config().moe_expert_cache_mib,
-            host_expert_cache_mib: state.config().host_expert_cache_mib,
-            mimo2_prefill_chunk: state.config().mimo2_prefill_chunk,
-            moe_expert_format: state.config().moe_expert_format,
-            moe_fast_path: state.config().moe_fast_path,
-            max_materialize_bytes: state.config().max_materialize_bytes,
-            offload_mode: state.config().offload_mode,
-            ram_budget_mib: state.config().ram_budget_mib,
-            moe_host_cache_mib: state.config().moe_host_cache_mib,
-            moe_expert_dir: state.config().moe_expert_dir.clone(),
-            prefetch_slots: state.config().prefetch_slots,
-            low_memory: state.config().low_memory,
-        };
-        let extras = state.config().deepseek.clone();
-        let load = || Engine::load_with_engram(&model_path, options, &extras);
-        match without_panic(load) {
+        match without_panic(|| load_engine(&state.config(), model_path, context_size, device)) {
             Ok(engine) => {
                 state.set_engine(engine);
                 // Dropping `tx` without sending signals success to the server loop.
@@ -700,9 +748,55 @@ pub fn spawn_model_load(
     rx
 }
 
+/// Load the model of a configuration.
+pub(crate) fn load_engine(
+    config: &ServerConfig,
+    model_path: PathBuf,
+    context_size: Option<usize>,
+    device: Device,
+) -> Result<Engine, loki_engine::EngineError> {
+    let options = EngineOptions {
+        context_size,
+        device,
+        max_slots: config.max_concurrency,
+        prompt_cache: true,
+        gpu_weights: config.gpu_weights,
+        gpu_layers: config.gpu_layers,
+        kv_type: config.kv_type,
+        vram_budget_mib: config.vram_budget_mib,
+        speculative: config.speculative,
+        draft_model: config.draft_model.clone(),
+        mmproj: config.mmproj.clone(),
+        image_max_pixels: config.image_max_pixels,
+        draft_max: config.draft_max,
+        prompt_cache_dir: config.prompt_cache_dir.clone(),
+        parking_mib: config.parking_mib,
+        kv_page_dir: config.kv_page_dir.clone(),
+        kv_pool_mib: config.kv_pool_mib,
+        kv_page_kib: config.kv_page_kib,
+        moe_expert_cache_mib: config.moe_expert_cache_mib,
+        host_expert_cache_mib: config.host_expert_cache_mib,
+        mimo2_prefill_chunk: config.mimo2_prefill_chunk,
+        moe_expert_format: config.moe_expert_format,
+        moe_fast_path: config.moe_fast_path,
+        max_materialize_bytes: config.max_materialize_bytes,
+        offload_mode: config.offload_mode,
+        ram_budget_mib: config.ram_budget_mib,
+        moe_host_cache_mib: config.moe_host_cache_mib,
+        moe_expert_dir: config.moe_expert_dir.clone(),
+        prefetch_slots: config.prefetch_slots,
+        low_memory: config.low_memory,
+    };
+    Engine::load_with_engram(&model_path, options, &config.deepseek)
+}
+
+fn slots(count: usize) -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(count))
+}
+
 /// The result of `load`, whose panics are errors like all others: without one the
 /// server would answer for ever that the model is still loading.
-fn without_panic<T, E: std::fmt::Display>(
+pub(crate) fn without_panic<T, E: std::fmt::Display>(
     load: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)) {
@@ -831,6 +925,8 @@ pub async fn guard_middleware(
     let config = state.config();
     let scope = RequestScope::of(&req, config.max_body_mib);
     let page = crate::page::file(&req);
+    // Another model can be chosen while there is none.
+    let settings = path == "/v1/skills" || path.starts_with("/v1/server");
     let foreign = match state.api_key() {
         None if path != "/health" => {
             guard::check_browser_origin(req.headers(), &config.host, &config.allowed_hosts).err()
@@ -852,8 +948,21 @@ pub async fn guard_middleware(
         }
     } else if let Some(page) = page {
         page
-    } else if !state.is_ready() {
-        if let Some(err) = state.load_error() {
+    } else if !state.is_ready() && !(settings && state.is_authorized(&req)) {
+        if state.is_empty() {
+            let msg = "No model is loaded. Choose one on the page of this server.";
+            if anthropic {
+                anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", msg, &rid)
+            } else {
+                openai_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "service_unavailable",
+                    "no_model",
+                    msg,
+                    &rid,
+                )
+            }
+        } else if let Some(err) = state.load_error() {
             let msg = format!("The model failed to load: {err}");
             if anthropic {
                 anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", msg, &rid)

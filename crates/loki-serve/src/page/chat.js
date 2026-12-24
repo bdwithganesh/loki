@@ -1,255 +1,19 @@
 "use strict";
 
-const $ = (id) => document.getElementById(id);
+/* The page around the chat: the list of chats, the box for messages, and the start. */
+
 const LONGEST_IMAGE_SIDE = 2048;
 const MAX_IMAGES = 8;
 
-/** Build an element: el("p", {className: "quiet"}, "text", childNode). */
-function el(tag, props, ...children) {
-  const node = Object.assign(document.createElement(tag), props);
-  node.append(...children.filter((child) => child !== null && child !== undefined));
-  return node;
-}
-
-function button(label, onclick, className = "") {
-  return el("button", { type: "button", className, onclick }, label);
-}
-
-/* ---------- What this browser remembers ---------- */
-
-function load(name, fallback) {
-  try {
-    return JSON.parse(localStorage.getItem(name)) ?? fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-const settings = load("loki.settings", {});
-let chats = load("loki.chats", []);
-let current = null;
-
-/** Images stay in memory: a few photos would fill the browser's storage. */
-function saveChats() {
-  chats = chats.filter((chat) => chat.messages.length || chat === current);
-  const kept = chats.filter((chat) => chat.messages.length);
-  const slim = (key, value) => (key === "images" ? undefined : value);
-  for (let count = kept.length; count >= 0; count = Math.floor(count / 2)) {
-    try {
-      localStorage.setItem("loki.chats", JSON.stringify(kept.slice(0, count), slim));
-      return;
-    } catch {
-      if (count === 0) return;
-    }
-  }
-}
-
-function saveSettings() {
-  try {
-    localStorage.setItem("loki.settings", JSON.stringify(settings));
-  } catch {
-    /* Private windows may refuse storage; the settings still apply. */
-  }
-}
-
-/* ---------- Markdown, built as nodes: text from the model never becomes HTML ---------- */
-
-const FENCE = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*)/;
-const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(\s+|$)/;
-const HEADING = /^#{1,6}\s+/;
-const RULE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
-const DIVIDER = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
-
-const isTableStart = (lines, i) =>
-  lines[i].includes("|") && i + 1 < lines.length && lines[i + 1].includes("-") && DIVIDER.test(lines[i + 1]);
-
-/** Cut text into blocks. Only the last one can still change while text arrives. */
-function splitBlocks(text) {
-  const lines = text.split("\n");
-  const blocks = [];
-  let i = 0;
-  const take = (end) => {
-    blocks.push(lines.slice(i, end).join("\n"));
-    i = end;
-  };
-  while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-    let end = i + 1;
-    const fence = line.match(FENCE);
-    if (fence) {
-      const close = new RegExp(`^\\s*${fence[2][0]}{${fence[2].length},}\\s*$`);
-      while (end < lines.length && !close.test(lines[end])) end++;
-      take(Math.min(end + 1, lines.length));
-    } else if (HEADING.test(line) || RULE.test(line)) {
-      take(end);
-    } else if (/^\s*>/.test(line)) {
-      while (end < lines.length && lines[end].trim()) end++;
-      take(end);
-    } else if (ITEM.test(line)) {
-      const ordered = /\d/.test(line.match(ITEM)[2]);
-      while (end < lines.length) {
-        const item = lines[end].match(ITEM);
-        const more = item && /\d/.test(item[2]) === ordered;
-        const afterGap = !lines[end - 1].trim();
-        if (!lines[end].trim() || /^\s{2,}/.test(lines[end]) || more || (!afterGap && !item && !HEADING.test(lines[end]))) end++;
-        else break;
-      }
-      while (!lines[end - 1].trim()) end--;
-      take(end);
-    } else if (isTableStart(lines, i)) {
-      while (end < lines.length && lines[end].trim()) end++;
-      take(end);
-    } else {
-      while (
-        end < lines.length && lines[end].trim() && !FENCE.test(lines[end]) && !HEADING.test(lines[end]) &&
-        !/^\s*>/.test(lines[end]) && !ITEM.test(lines[end]) && !RULE.test(lines[end]) && !isTableStart(lines, end)
-      ) end++;
-      take(end);
-    }
-  }
-  return blocks;
-}
-
-function renderBlock(source) {
-  const lines = source.split("\n");
-  const fence = lines[0].match(FENCE);
-  if (fence) return codeBlock(lines, fence);
-  if (HEADING.test(lines[0])) {
-    const level = Math.min(lines[0].match(/^#+/)[0].length + 1, 4);
-    return el(`h${level}`, {}, ...inline(lines[0].replace(HEADING, "").replace(/\s+#+\s*$/, "")));
-  }
-  if (RULE.test(lines[0])) return el("hr");
-  if (/^\s*>/.test(lines[0])) {
-    const inner = lines.map((line) => line.replace(/^\s*>\s?/, "")).join("\n");
-    return el("blockquote", {}, ...splitBlocks(inner).map(renderBlock));
-  }
-  if (ITEM.test(lines[0])) return list(lines);
-  if (isTableStart(lines, 0)) return table(lines);
-  return el("p", { dir: "auto" }, ...inline(source));
-}
-
-function codeBlock(lines, fence) {
-  const closed = lines.length > 1 && /^\s*(`{3,}|~{3,})\s*$/.test(lines[lines.length - 1]);
-  const indent = new RegExp(`^\\s{0,${fence[1].length}}`);
-  const code = lines.slice(1, closed ? -1 : undefined).map((line) => line.replace(indent, "")).join("\n");
-  return el("div", { className: "block" },
-    el("div", {}, el("span", {}, fence[3] || "Text"), copyButton(() => code)),
-    el("pre", { tabIndex: 0 }, el("code", {}, code)));
-}
-
-function list(lines) {
-  const first = lines[0].match(ITEM);
-  const node = el(/\d/.test(first[2]) ? "ol" : "ul");
-  if (node.tagName === "OL") node.start = parseInt(first[2], 10);
-  let item = null;
-  const items = [];
-  for (const line of lines) {
-    const mark = line.match(ITEM);
-    if (mark && (item === null || mark[1].length < item.offset)) {
-      item = { offset: mark[1].length + mark[2].length + 1, lines: [line.slice(mark[0].length)] };
-      items.push(item);
-    } else {
-      item.lines.push(line.replace(new RegExp(`^\\s{0,${item.offset}}`), ""));
-    }
-  }
-  for (const { lines: body } of items) {
-    node.append(el("li", { dir: "auto" }, ...splitBlocks(body.join("\n")).map(renderBlock)));
-  }
-  return node;
-}
-
-function table(lines) {
-  const cells = (line) =>
-    line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((cell) => cell.trim().replaceAll("\\|", "|"));
-  const row = (tag, line) => el("tr", {}, ...cells(line).map((cell) => el(tag, { dir: "auto" }, ...inline(cell))));
-  return el("div", { className: "table" },
-    el("table", {},
-      el("thead", {}, row("th", lines[0])),
-      el("tbody", {}, ...lines.slice(2).map((line) => row("td", line)))));
-}
-
-const INLINE = new RegExp([
-  /\\([\\`*_{}[\]()#+\-.!|~>])/, // 1 escaped character
-  /(`+)([^]*?[^`])\2(?!`)/, // 2, 3 code
-  /\*\*(?=\S)([^]*?\S)\*\*/, // 4 bold
-  /(?<![\w])__(?=\S)([^]*?\S)__(?![\w])/, // 5 bold
-  /(?<![\w*])\*(?=[^\s*])([^*]*?[^\s*])\*(?![\w*])/, // 6 italic
-  /(?<![\w])_(?=[^\s_])([^_]*?[^\s_])_(?![\w])/, // 7 italic
-  /~~(?=\S)([^]*?\S)~~/, // 8 struck out
-  /!?\[([^\]]*)\]\(\s*<?((?:[^\s()<>]|\([^\s()]*\))+)>?(?:\s+"[^"]*")?\s*\)/, // 9, 10 link or image
-  /(https?:\/\/[^\s<>"'`)\]]*[^\s<>"'`)\].,;:!?])/, // 11 bare address
-].map((part) => part.source).join("|"), "g");
-
-function inline(text) {
-  const out = [];
-  let last = 0;
-  for (const match of text.matchAll(INLINE)) {
-    out.push(...plain(text.slice(last, match.index)));
-    last = match.index + match[0].length;
-    const [whole, escaped, , code, bold, bold2, italic, italic2, struck, label, target, address] = match;
-    if (escaped !== undefined) out.push(escaped);
-    else if (code !== undefined) out.push(el("code", {}, code.replace(/^ (.*) $/, "$1")));
-    else if (bold ?? bold2) out.push(el("strong", {}, ...inline(bold ?? bold2)));
-    else if (italic ?? italic2) out.push(el("em", {}, ...inline(italic ?? italic2)));
-    else if (struck !== undefined) out.push(el("s", {}, ...inline(struck)));
-    else out.push(link(address ?? target, address ?? (label || target), whole));
-  }
-  out.push(...plain(text.slice(last)));
-  return out;
-}
-
-/** Text in which two spaces or a backslash before a line end break the line. */
-function plain(text) {
-  return text.split(/(?: {2,}|\\)\n/).flatMap((part, i) => (i ? [el("br"), part] : [part]));
-}
-
-/** Only web and mail addresses become links; an image is never fetched, only linked. */
-function link(target, label, whole) {
-  if (!/^(https?:|mailto:)/i.test(target)) return whole;
-  return el("a", { href: target, target: "_blank", rel: "noopener noreferrer" }, label);
-}
-
-/** Show `text` in `node`, reusing the blocks that are already there. */
-function showMarkdown(node, text) {
-  const blocks = splitBlocks(text);
-  const shown = node.blocks ?? [];
-  let same = 0;
-  while (same < shown.length && same < blocks.length && shown[same] === blocks[same]) same++;
-  while (node.childNodes.length > same) node.lastChild.remove();
-  node.append(...blocks.slice(same).map(renderBlock));
-  node.blocks = blocks;
-}
-
-/* ---------- Server ---------- */
-
-const server = { ready: false, vision: false, capacity: 0 };
-
-function request(path, options = {}) {
-  const headers = { ...options.headers };
-  if (settings.key) headers.Authorization = `Bearer ${settings.key}`;
-  return fetch(path, { ...options, headers });
-}
-
-async function errorText(response) {
-  try {
-    const body = await response.json();
-    return body.error?.message ?? `The server answered with status ${response.status}.`;
-  } catch {
-    return `The server answered with status ${response.status}.`;
-  }
-}
+/* ---------- The server ---------- */
 
 function setState(text, loading) {
   if ($("state").textContent !== text) $("state").textContent = text;
   document.body.classList.toggle("loading", loading);
 }
 
-/** Follow the server until the model can answer, and notice when it goes away. */
-async function watchServer() {
+/** Ask whether the model can answer; tells how long to wait before the next time. */
+async function checkServer() {
   let wait = 5000;
   try {
     const response = await fetch("health", { cache: "no-store" });
@@ -257,9 +21,18 @@ async function watchServer() {
     if (response.ok) {
       if (!server.ready) await meetModel();
     } else {
+      const code = body.error?.code;
       server.ready = false;
-      const failed = body.error?.code !== "model_loading";
-      setState(failed ? body.error?.message ?? `The server has a problem: ${body.reason}` : "Loading the model…", !failed);
+      if (code === "no_model") {
+        setState("Choose a model to begin", false);
+        showModel("No model");
+        $("pick-model").hidden = false;
+      } else if (code === "model_loading") {
+        setState("Loading the model…", true);
+      } else {
+        setState(body.error?.message ?? `The server has a problem: ${body.reason}`, false);
+        $("pick-model").hidden = false;
+      }
       wait = 1000;
     }
   } catch {
@@ -268,14 +41,25 @@ async function watchServer() {
     wait = 2000;
   }
   showSend();
-  setTimeout(watchServer, wait);
+  fitForm();
+  return wait;
+}
+
+/** Follow the server until the model can answer, and notice when it goes away. */
+async function watchServer() {
+  setTimeout(watchServer, await checkServer());
+}
+
+function showModel(name) {
+  server.name = name;
+  $("model").firstChild.textContent = name;
 }
 
 async function meetModel() {
   const response = await request("props");
   if (response.status === 401) {
-    setState("This server needs its API key.", false);
-    if (!$("settings").open) openSettings(true);
+    setState("This server needs its API key", false);
+    if (!$("settings").open) openSettings("server", "key");
     return;
   }
   if (!response.ok) {
@@ -286,70 +70,167 @@ async function meetModel() {
   server.ready = true;
   server.vision = props.modalities?.vision === true;
   server.capacity = props.context_capacity ?? 0;
-  const name = props.model_alias || "The model";
-  document.title = `${name} on Loki`;
-  $("model").textContent = name;
-  setState(`${name} is ready`, false);
+  showModel(props.model_alias || "The model");
+  document.title = `${server.name} on Loki`;
+  setState(`${server.name} is ready`, false);
+  $("pick-model").hidden = true;
+  await meetTools();
   const facts = [`It remembers ${server.capacity.toLocaleString()} tokens of a chat`];
-  if (server.vision) facts.push("understands images");
+  if (server.vision) facts.push("sees images");
   $("facts").textContent = `${facts.join(" and ")}.`;
-  $("endpoint").textContent = new URL("v1", location.href).href;
-  $("connect").hidden = false;
-  $("attach").hidden = !server.vision;
+  showComposer();
   showFill();
+  if (current?.turns.length) showTurns();
 }
 
-/* ---------- Chats ---------- */
+/** Ask what the harness offers: files, skills and who answers searches. */
+async function meetTools() {
+  const response = await request("v1/agent");
+  if (!response.ok) return;
+  const about = await response.json();
+  server.files = about.files;
+  server.workspace = about.workspace;
+  server.skills = about.skills;
+  $("web").title = `Let the model search ${about.search} and read web pages`;
+  $("workspace").hidden = !about.workspace;
+  $("workspace").textContent = about.workspace ? `Works in ${about.workspace}` : "";
+  for (const id of ["skill", "board-skill"]) {
+    const was = $(id).value;
+    $(id).replaceChildren(
+      el("option", { value: "" }, "Skill: automatic"),
+      ...about.skills.map(({ name, description }) => el("option", { value: name, title: description }, titleOf(name))),
+      el("option", { value: "none" }, "No skill"));
+    $(id).value = was;
+  }
+}
+
+/* ---------- The list of chats ---------- */
+
+const DAY = 86400000;
+function ageOf(chat) {
+  const today = new Date().setHours(0, 0, 0, 0);
+  const at = chat.changed ?? Date.now();
+  return at >= today ? "Today" : at >= today - DAY ? "Yesterday" : at >= today - 7 * DAY ? "This week" : "Before";
+}
 
 function showChats() {
-  $("chats").replaceChildren(...chats.filter((chat) => chat.messages.length).map((chat) => {
-    const open = button(chat.title, () => openChat(chat), "open");
-    if (chat === current) open.setAttribute("aria-current", "true");
-    const remove = button("Delete", () => removeChat(chat), "remove");
-    remove.setAttribute("aria-label", `Delete ${chat.title}`);
-    return el("li", { className: chat === current ? "current" : "" }, open, remove);
-  }));
+  const shown = new Set();
+  const rows = [];
+  let age = "";
+  for (const chat of chats) {
+    const { group } = chat;
+    if (group && shown.has(group.id)) continue;
+    if (group) shown.add(group.id);
+    if (ageOf(chat) !== age) {
+      age = ageOf(chat);
+      rows.push(el("li", { className: "age" }, age));
+    }
+    const members = group ? chats.filter((each) => each.group?.id === group.id) : [chat];
+    const states = members.map(stateOf);
+    const state = ["asking", "working", "waiting", "news", "failed"].find((each) => states.includes(each)) ?? "idle";
+    const title = group ? group.name : chat.title;
+    const open = button("", () => (group ? openBoard(group.id) : openChat(chat)), "open");
+    open.append(ring(state), el("span", { className: "task", dir: "auto" }, title));
+    if (group) {
+      const at = states.filter((each) => ["asking", "working", "waiting"].includes(each)).length;
+      open.append(el("span", { className: "count" }, at ? `${members.length - at}/${members.length}` : String(members.length)));
+    }
+    const isCurrent = $("board").hidden ? members.includes(current) : Boolean(group) && board.group === group.id;
+    if (isCurrent) open.setAttribute("aria-current", "true");
+    const remove = button("", () => removeChats(members, group ? "Agents deleted." : "Chat deleted."), "remove");
+    remove.append(icon("trash"));
+    remove.setAttribute("aria-label", `Delete ${title}`);
+    rows.push(el("li", {}, open, remove));
+  }
+  $("chats").replaceChildren(...rows);
+  const at = busy();
+  $("at-work").textContent = at ? `${at} at work${queue.length ? `, ${queue.length} wait` : ""}` : "";
+}
+
+function closeRail() {
+  document.body.classList.remove("rail-open");
+  $("open-rail").setAttribute("aria-expanded", "false");
 }
 
 function openChat(chat) {
-  stop();
-  current = chat ?? { title: "", messages: [], used: 0 };
+  closeDesk();
+  board.group = null;
+  $("board").hidden = true;
+  $("talk").hidden = false;
+  current = chat ?? newChat();
+  if (current.news) {
+    current.news = false;
+    saveChat(current);
+  }
   cancelEdit();
-  document.body.classList.remove("rail-open");
-  $("open-rail").setAttribute("aria-expanded", "false");
+  closeRail();
   showChats();
   showTurns();
   showFill();
-  $("scroll").scrollTop = $("scroll").scrollHeight;
+  showSend();
+  $("to-group").hidden = !current.group;
+  $("to-group").textContent = current.group ? `Back to “${current.group.name.slice(0, 40)}”` : "";
+  follow(true);
   $("prompt").focus();
 }
 
-function removeChat(chat) {
-  const place = chats.indexOf(chat);
-  const wasOpen = chat === current;
-  chats.splice(place, 1);
-  if (wasOpen) openChat(null);
-  showChats();
-  saveChats();
-  offerUndo("Chat deleted.", () => {
-    chats.splice(place, 0, chat);
-    if (wasOpen) openChat(chat);
-    showChats();
-    saveChats();
-  });
+/** Remove a chat for good, with its files. */
+function forget(chat) {
+  store.remove(chat);
+  if (server.files && !server.workspace) request(`v1/agent/files/${chat.id}`, { method: "DELETE" }).catch(() => {});
 }
 
-let toastTimer = 0;
-function offerUndo(text, undo) {
-  const toast = $("toast");
-  toast.firstElementChild.textContent = text;
-  toast.lastElementChild.onclick = () => {
-    toast.hidden = true;
-    undo();
+function removeChats(gone, text) {
+  const before = chats;
+  const wasOpen = gone.includes(current) && $("board").hidden;
+  const { group } = board;
+  gone.forEach(stop);
+  chats = chats.filter((chat) => !gone.includes(chat));
+  if (wasOpen) openChat(null);
+  else if (group && gone[0].group?.id === group) openBoard();
+  showChats();
+  let undone = false;
+  offerNote(text, "Undo", () => {
+    undone = true;
+    const added = chats.filter((chat) => !before.includes(chat));
+    chats = [...added, ...before];
+    if (wasOpen) openChat(gone[0]);
+    showChats();
+  });
+  // They are deleted for good once this cannot be undone any more.
+  setTimeout(() => {
+    if (!undone) gone.forEach(forget);
+  }, 7500);
+}
+
+/** A new chat that begins like this one, up to an answer. */
+function branch(chat, index) {
+  const copy = { ...newChat(), title: `${chat.title.slice(0, 70)} (branch)`, used: chat.used };
+  copy.turns = structuredClone(chat.turns.slice(0, index + 1));
+  chats = [copy, ...chats];
+  saveChat(copy);
+  openChat(copy);
+}
+
+let noteTimer = 0;
+/** Tell something in short, with something to do about it. */
+function offerNote(text, label = "", act = null) {
+  const note = $("toast");
+  note.firstElementChild.textContent = text;
+  const does = note.lastElementChild;
+  does.hidden = !act;
+  does.textContent = label;
+  does.onclick = () => {
+    note.hidePopover?.();
+    act();
   };
-  toast.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (toast.hidden = true), 7000);
+  // Above an open window as well.
+  if (note.showPopover) {
+    if (note.matches(":popover-open")) note.hidePopover();
+    note.showPopover();
+  }
+  clearTimeout(noteTimer);
+  noteTimer = setTimeout(() => note.hidePopover?.(), 7000);
 }
 
 /** The O of the wordmark: the part of the model's context this chat takes up. */
@@ -362,248 +243,45 @@ function showFill() {
     : "";
 }
 
-/* ---------- Turns ---------- */
-
-function showTurns() {
-  $("welcome").hidden = current.messages.length > 0;
-  $("turns").replaceChildren();
-  current.messages.forEach((message, i) => {
-    if (message.role === "user") $("turns").append(turn(i).node);
-  });
-}
-
-/** The node for the question at `index` with its answer, and a way to refresh the answer. */
-function turn(index) {
-  const question = current.messages[index];
-  const long = question.content.length > 280;
-  const node = el("article", { className: "turn" },
-    el(long ? "div" : "h2", { className: long ? "question long" : "question", dir: "auto" }, question.content));
-  if (question.images?.length) {
-    node.append(el("div", { className: "images" },
-      ...question.images.map((src, n) => el("img", { src, alt: `Image ${n + 1} of the message` }))));
-  } else if (question.imageCount) {
-    node.append(el("p", { className: "quiet" }, "The images of this message were not kept."));
-  }
-  const thoughts = el("div", { dir: "auto" });
-  const summary = el("summary", {}, "Thinking…");
-  const thinking = el("details", { className: "thinking", hidden: true, open: true }, summary, thoughts);
-  const answer = el("div", { className: "answer" });
-  const problem = el("p", { className: "problem", hidden: true });
-  problem.setAttribute("role", "alert");
-  const side = el("div", { className: "side" });
-  node.append(thinking, answer, problem, side);
-
-  let folded = false;
-  const refresh = () => {
-    const reply = current.messages[index + 1];
-    if (!reply) return;
-    if (reply.reasoning) {
-      thinking.hidden = false;
-      if (thoughts.textContent.length !== reply.reasoning.length) thoughts.textContent = reply.reasoning;
-      if (!folded && (reply.content || reply.done)) {
-        folded = true;
-        thinking.open = false;
-        summary.textContent = reply.thoughtFor ? `Thought for ${seconds(reply.thoughtFor)}` : "Thoughts";
-      }
-    }
-    showMarkdown(answer, reply.content);
-    problem.hidden = !reply.problem;
-    problem.textContent = reply.problem ?? "";
-    showSide(side, index, reply);
-  };
-  refresh();
-  return { node, refresh };
-}
-
-const seconds = (ms) => (ms < 9950 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms / 1000)} s`);
-
-function showSide(side, index, reply) {
-  const facts = el("dl");
-  const fact = (name, value, className = "") =>
-    facts.append(el("dt", { hidden: true }, name), el("dd", { className }, value));
-  if (reply.speed) fact("Speed", `${reply.speed < 20 ? reply.speed.toFixed(1) : Math.round(reply.speed)} tokens/s`, "speed");
-  if (reply.tokens) fact("Length", `${reply.tokens.toLocaleString()} tokens`);
-  if (reply.firstAfter) fact("Wait", `started after ${seconds(reply.firstAfter)}`);
-  if (reply.stopped) fact("End", reply.stopped);
-  if (!reply.done) {
-    side.replaceChildren(facts);
-    return;
-  }
-  const last = index + 2 >= current.messages.length;
-  side.replaceChildren(facts, ...[
-    reply.content ? copyButton(() => reply.content, "Copy answer") : null,
-    last ? button("Try again", () => ask(index)) : null,
-    button("Edit message", () => startEdit(index)),
-  ].filter(Boolean));
-}
-
-function copyButton(text, label = "Copy") {
-  const node = button(label, async () => {
-    const copied = await copy(text());
-    node.textContent = copied ? "Copied" : "Copying failed";
-    setTimeout(() => (node.textContent = label), 1500);
-  });
-  return node;
-}
-
-/** Pages on plain http from another computer have no clipboard API. */
-async function copy(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const area = el("textarea", { value: text });
-    document.body.append(area);
-    area.select();
-    const copied = document.execCommand("copy");
-    area.remove();
-    return copied;
-  }
-}
-
-/* ---------- Asking ---------- */
-
-let running = null;
-
-function stop() {
-  running?.abort();
-}
-
-function conversation(upTo) {
-  const messages = settings.system?.trim() ? [{ role: "system", content: settings.system.trim() }] : [];
-  for (const message of current.messages.slice(0, upTo + 1)) {
-    if (message.role === "assistant") {
-      messages.push({ role: "assistant", content: message.content });
-    } else if (message.images?.length) {
-      const images = message.images.map((url) => ({ type: "image_url", image_url: { url } }));
-      messages.push({ role: "user", content: [...images, { type: "text", text: message.content }] });
-    } else {
-      messages.push({ role: "user", content: message.content });
-    }
-  }
-  return messages;
-}
-
-/** Yield the JSON objects of an event stream. */
-async function* events(body) {
-  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
-  let rest = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) return;
-    const lines = (rest + value).split("\n");
-    rest = lines.pop();
-    for (const line of lines) {
-      const data = line.startsWith("data:") ? line.slice(5).trim() : "";
-      if (data === "[DONE]") return;
-      if (data) yield JSON.parse(data);
-    }
-  }
-}
-
-/** Get an answer to the question at `index`; what came after it is replaced. */
-async function ask(index) {
-  if (running || !server.ready) return;
-  const chat = current;
-  const reply = { role: "assistant", content: "", reasoning: "", done: false };
-  chat.messages.splice(index + 1, Infinity, reply);
-  const control = (running = new AbortController());
-  showSend();
-  showTurns();
-  const shown = turn(index);
-  $("turns").lastElementChild.replaceWith(shown.node);
-  const follow = follower();
-  follow(true);
-
-  const body = { messages: conversation(index), stream: true, stream_options: { include_usage: true } };
-  if (settings.effort) body.reasoning_effort = settings.effort;
-  if (Number.isFinite(settings.temperature)) body.temperature = settings.temperature;
-  body.max_tokens = settings.maxTokens || 4096;
-
-  const began = performance.now();
-  let first = 0;
-  let pieces = 0;
-  let frame = 0;
-  const draw = () => {
-    frame = 0;
-    if (chat !== current) return;
-    shown.refresh();
-    follow();
-  };
-  try {
-    const response = await request("v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: control.signal,
-    });
-    if (response.status === 401) openSettings(true);
-    if (!response.ok) throw new Error(await errorText(response));
-    for await (const event of events(response.body)) {
-      if (event.error) throw new Error(event.error.message);
-      const choice = event.choices?.[0];
-      const { content, reasoning_content: thought } = choice?.delta ?? {};
-      if (content || thought) {
-        const now = performance.now();
-        if (!first) {
-          first = now;
-          reply.firstAfter = first - began;
-        }
-        pieces++;
-        if (thought) reply.reasoning += thought;
-        if (content) {
-          if (!reply.content && reply.reasoning) reply.thoughtFor = now - first;
-          reply.content += content;
-        }
-        if (now - first > 500) reply.speed = (1000 * pieces) / (now - first);
-      }
-      if (choice?.finish_reason === "length") reply.stopped = "stopped at the length limit";
-      if (event.usage) {
-        const { prompt_tokens: read, completion_tokens: written } = event.usage;
-        reply.tokens = written;
-        const took = performance.now() - first;
-        if (first && written > 1 && took > 0) reply.speed = (1000 * (written - 1)) / took;
-        chat.used = read + written;
-      }
-      frame ||= requestAnimationFrame(draw);
-    }
-  } catch (error) {
-    if (control.signal.aborted) reply.stopped = "stopped by you";
-    else reply.problem = error instanceof TypeError ? "The connection to the server was lost." : error.message;
-  }
-  cancelAnimationFrame(frame);
-  reply.done = true;
-  running = null;
-  if (chats.includes(chat)) saveChats();
-  if (chat === current) {
-    draw();
-    showFill();
-  }
-  showSend();
-}
-
 /** Keep the end in view unless the reader has scrolled away from it. */
-function follower() {
-  const box = $("scroll");
+const follow = (() => {
   let last = 0;
-  let on = true;
+  let is = true;
   return (force) => {
-    if (box.scrollTop < last - 4) on = false;
-    if (box.scrollHeight - box.scrollTop - box.clientHeight < 40) on = true;
-    if (on || force) box.scrollTop = box.scrollHeight;
+    const box = $("scroll");
+    if (force) is = true;
+    else if (box.scrollTop < last - 4) is = false;
+    if (box.scrollHeight - box.scrollTop - box.clientHeight < 60) is = true;
+    if (is) box.scrollTop = box.scrollHeight;
     last = box.scrollTop;
   };
-}
+})();
 
-/* ---------- Composer ---------- */
+/* ---------- The box for messages ---------- */
 
+/** What goes with the next message: {name, url} for pictures, {name, files} for files. */
 let attached = [];
 let editing = null;
+const composer = { note: null };
+
+function showComposer() {
+  const tools = !value("plain");
+  $("attach").hidden = !(server.vision || (server.files && tools));
+  $("web").hidden = $("skill").hidden = !tools;
+  $("web").setAttribute("aria-pressed", String(value("web")));
+  $("board-web").setAttribute("aria-pressed", String(value("web")));
+  $("effort").value = value("effort");
+  for (const id of ["skill", "effort"]) $(id).classList.toggle("chosen", Boolean($(id).value));
+}
 
 function showSend() {
-  const send = $("send");
-  send.textContent = running ? "Stop" : "Send";
-  send.disabled = !running && (!server.ready || !($("prompt").value.trim() || attached.length));
+  const node = $("send");
+  const works = jobs.has(current);
+  node.replaceChildren(icon(works ? "stop" : "send"));
+  node.setAttribute("aria-label", works ? "Stop" : "Send");
+  node.title = works ? "Stop (Esc)" : value("enterSends") ? "Send (Enter)" : "Send (Ctrl Enter)";
+  const loading = attached.some((item) => item.loading);
+  node.disabled = !works && (!server.ready || loading || !($("prompt").value.trim() || attached.length));
 }
 
 function fitPrompt() {
@@ -614,138 +292,200 @@ function fitPrompt() {
 }
 
 function showAttached() {
-  $("attached").replaceChildren(...attached.map((src, i) => el("li", {},
-    el("img", { src, alt: `Image ${i + 1}` }),
-    button("Remove", () => {
-      attached.splice(i, 1);
+  const chips = attached.map((item) => {
+    const remove = button("", () => {
+      attached = attached.filter((other) => other !== item);
       showAttached();
-    }))));
+    });
+    remove.append(icon("close"));
+    remove.setAttribute("aria-label", `Remove ${item.name}`);
+    return el("li", {},
+      item.url ? el("img", { src: item.url, alt: item.name, title: item.name }) : el("span", {}, item.name),
+      item.loading ? el("span", { className: "quiet" }, "Reading…") : remove);
+  });
+  if (composer.note) {
+    const remove = button("", () => {
+      composer.note = null;
+      showAttached();
+    });
+    remove.append(icon("close"));
+    remove.setAttribute("aria-label", `Remove: ${composer.note.label}`);
+    chips.push(el("li", {}, el("span", {}, composer.note.label), remove));
+  }
+  $("attached").replaceChildren(...chips);
   showSend();
 }
 
-/** Any image the browser can read becomes a JPEG or PNG of a sensible size. */
+/** Draw a picture or a frame of a video in a sensible size. */
+function shrink(source, width, height, longest, type) {
+  const scale = Math.min(1, longest / Math.max(width, height));
+  const canvas = el("canvas", {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  });
+  canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL(type, 0.92);
+}
+
+/** Any image the browser can read becomes a JPEG or PNG. */
 async function readImage(file) {
   const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, LONGEST_IMAGE_SIDE / Math.max(bitmap.width, bitmap.height));
-  const canvas = el("canvas", {
-    width: Math.max(1, Math.round(bitmap.width * scale)),
-    height: Math.max(1, Math.round(bitmap.height * scale)),
+  const type = file.type === "image/jpeg" ? "image/jpeg" : "image/png";
+  return shrink(bitmap, bitmap.width, bitmap.height, LONGEST_IMAGE_SIDE, type);
+}
+
+const clock = (time) => `${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, "0")}`;
+
+/** Models see pictures, not videos: take some at even distances. */
+async function readVideo(file) {
+  const video = el("video", { src: URL.createObjectURL(file), muted: true, preload: "auto" });
+  const event = (name) => new Promise((done, failed) => {
+    video.addEventListener(name, done, { once: true });
+    video.addEventListener("error", () => failed(new Error("This browser cannot play the video.")), { once: true });
   });
-  canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  return file.type === "image/jpeg" ? canvas.toDataURL("image/jpeg", 0.92) : canvas.toDataURL("image/png");
+  await event("loadeddata");
+  const count = Math.max(2, Math.min(MAX_IMAGES, Math.ceil(video.duration)));
+  const frames = [];
+  for (let i = 0; i < count; i++) {
+    const time = (video.duration * (i + 0.5)) / count;
+    video.currentTime = time;
+    await event("seeked");
+    frames.push({ time, url: shrink(video, video.videoWidth, video.videoHeight, 768, "image/jpeg") });
+  }
+  URL.revokeObjectURL(video.src);
+  return frames;
 }
 
 async function attach(files) {
-  if (!server.vision) return;
   for (const file of files) {
-    if (!file.type.startsWith("image/") || attached.length >= MAX_IMAGES) continue;
+    const picture = file.type.startsWith("image/") && file.type !== "image/svg+xml";
+    const film = file.type.startsWith("video/");
+    const item = { name: file.name, loading: true };
+    const pictures = attached.filter((other) => other.url).length;
     try {
-      attached.push(await readImage(file));
-    } catch {
-      offerNote(`${file.name} is not an image this browser can read.`);
+      if (film) {
+        if (!server.vision) throw new Error("This model cannot see videos.");
+        if (pictures) throw new Error("Send a video in a message of its own.");
+        attached.push(item);
+        showAttached();
+        const frames = await readVideo(file);
+        attached = attached.filter((other) => other !== item);
+        attached.push(...frames.map(({ time, url }) => ({ name: `${file.name} at ${clock(time)}`, url, time, film: file.name })));
+        showAttached();
+        continue;
+      }
+      if (picture && pictures >= MAX_IMAGES) throw new Error(`A message can have ${MAX_IMAGES} images.`);
+      if (!picture && (!server.files || value("plain"))) throw new Error("Only images can be added here.");
+      attached.push(item);
+      showAttached();
+      if (picture) item.url = await readImage(file);
+      if (server.files && !value("plain")) {
+        const name = file.name.replace(/[\\/:*?"<>|]+/g, "_");
+        const saved = await saveFile(current, server.workspace ? `attachments/${name}` : name, file);
+        item.files = saved.texts?.length ? saved.texts : [saved.path];
+      }
+      item.loading = false;
+    } catch (error) {
+      attached = attached.filter((other) => other !== item);
+      offerNote(picture ? `${file.name} is not an image this browser can read.` : `${file.name}: ${error.message}`);
     }
+    showAttached();
   }
-  showAttached();
 }
 
-function offerNote(text) {
-  offerUndo(text, () => {});
-  $("toast").lastElementChild.hidden = true;
-  setTimeout(() => ($("toast").lastElementChild.hidden = false), 7000);
-}
-
-function startEdit(index) {
-  if (running) return;
+function startEdit(chat, index) {
+  if (chat !== current || !$("board").hidden) openChat(chat);
+  if (jobs.has(chat)) return;
   editing = index;
-  const message = current.messages[index];
-  $("prompt").value = message.content;
-  attached = [...(message.images ?? [])];
+  const { text, images = [], files = [], skill } = chat.turns[index].question;
+  $("prompt").value = text;
+  const others = files.filter((file) => !images.some((image) => image.file === file));
+  attached = [
+    ...images.map((image) => ({ ...image, files: image.file ? [image.file] : undefined })),
+    ...others.map((file) => ({ name: file, files: [file] })),
+  ];
+  $("skill").value = skill ?? "";
   $("editing").hidden = false;
   showAttached();
+  showComposer();
   fitPrompt();
   $("prompt").focus();
 }
 
 function cancelEdit() {
-  if (editing !== null) {
-    $("prompt").value = "";
-    attached = [];
-  }
+  if (editing !== null) $("prompt").value = "";
+  attached = [];
+  composer.note = null;
   editing = null;
   $("editing").hidden = true;
   showAttached();
   fitPrompt();
 }
 
-function send() {
-  if (running) {
-    stop();
+function sendMessage() {
+  if (jobs.has(current)) {
+    stop(current);
     return;
   }
-  const content = $("prompt").value.trim();
-  if (!server.ready || !(content || attached.length)) return;
-  const message = { role: "user", content };
-  if (attached.length) Object.assign(message, { images: attached, imageCount: attached.length });
-  if (editing !== null) current.messages.splice(editing);
-  if (!current.messages.length) current.title = content.replace(/\s+/g, " ").slice(0, 80) || "Image";
-  current.messages.push(message);
-  chats = [current, ...chats.filter((chat) => chat !== current)];
-  editing = null;
-  attached = [];
-  $("prompt").value = "";
-  $("editing").hidden = true;
-  showAttached();
-  fitPrompt();
-  showChats();
-  saveChats();
-  ask(current.messages.length - 1);
-}
-
-/* ---------- Settings ---------- */
-
-function applyTheme() {
-  const dark = settings.theme ? settings.theme === "dark" : !matchMedia("(prefers-color-scheme: light)").matches;
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-}
-
-function openSettings(keyNeeded = false) {
-  $("set-system").value = settings.system ?? "";
-  $("set-effort").value = settings.effort ?? "";
-  $("set-temperature").value = settings.temperature ?? "";
-  $("set-max").value = settings.maxTokens ?? "";
-  $("set-theme").value = settings.theme ?? "";
-  $("set-key").value = settings.key ?? "";
-  $("key-needed").hidden = !keyNeeded;
-  if (!$("settings").open) $("settings").showModal();
-  if (keyNeeded) $("set-key").focus();
-}
-
-function readSettings() {
-  const number = (id) => {
-    const value = $(id).valueAsNumber;
-    return Number.isFinite(value) && $(id).checkValidity() ? value : undefined;
+  if ($("send").disabled) return;
+  const text = $("prompt").value.trim();
+  const pictures = attached.filter((item) => item.url);
+  const question = {
+    text,
+    images: pictures.map(({ name, url, files, time, film }) => ({ name, url, file: files?.[0], time, film })),
+    files: attached.flatMap((item) => item.files ?? []),
   };
-  settings.system = $("set-system").value;
-  settings.effort = $("set-effort").value;
-  settings.temperature = number("set-temperature");
-  settings.maxTokens = number("set-max");
-  settings.theme = $("set-theme").value;
-  settings.key = $("set-key").value.trim();
-  saveSettings();
-  applyTheme();
+  const film = pictures.find((item) => item.film)?.film;
+  if (film) {
+    const times = pictures.filter((item) => item.film).map((item) => clock(item.time)).join(", ");
+    question.note = `[The pictures are frames of the video ${film}, at ${times}.]`;
+  }
+  if (composer.note) question.note = composer.note.text;
+  if ($("skill").value) question.skill = $("skill").value;
+  if (editing !== null) current.turns.splice(editing);
+  if (!current.turns.length) current.title = titleFrom(text) || attached[0]?.name || "Image";
+  current.turns.push({ question, messages: [], done: false });
+  chats = [current, ...chats.filter((chat) => chat !== current)];
+  $("prompt").value = $("skill").value = "";
+  editing = null;
+  cancelEdit();
+  showComposer();
+  saveChat(current);
+  ask(current, current.turns.length - 1);
+}
+
+/* ---------- Settings that change the page ---------- */
+
+function applySettings() {
+  const root = document.documentElement;
+  const theme = value("theme");
+  const dark = theme ? theme === "dark" : !matchMedia("(prefers-color-scheme: light)").matches;
+  root.dataset.theme = dark ? "dark" : "light";
+  root.dataset.accent = value("accent");
+  root.style.setProperty("--size", `${value("size")}%`);
+  root.style.setProperty("--wide", `${value("wide")}rem`);
+  root.classList.toggle("calm", value("calm"));
+  showComposer();
+  showSend();
+  letIn();
+  if (current?.turns.length && $("board").hidden) showTurns();
 }
 
 /* ---------- Start ---------- */
 
 $("composer").addEventListener("submit", (event) => {
   event.preventDefault();
-  send();
+  sendMessage();
 });
 $("prompt").addEventListener("input", fitPrompt);
 $("prompt").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+  if (event.isComposing) return;
+  if (event.key === "Enter" && (value("enterSends") ? !event.shiftKey : event.ctrlKey || event.metaKey)) {
     event.preventDefault();
-    if (!running) send();
+    if (!jobs.has(current)) sendMessage();
+  } else if (event.key === "ArrowUp" && !$("prompt").value && current.turns.length && editing === null) {
+    event.preventDefault();
+    startEdit(current, current.turns.length - 1);
   }
 });
 $("prompt").addEventListener("paste", (event) => {
@@ -756,36 +496,77 @@ $("files").addEventListener("change", async () => {
   await attach($("files").files);
   $("files").value = "";
 });
+for (const id of ["web", "board-web"]) $(id).addEventListener("click", () => choose("web", !value("web")));
+$("effort").addEventListener("change", () => choose("effort", $("effort").value));
+$("skill").addEventListener("change", showComposer);
+for (const example of document.querySelectorAll("#examples button")) {
+  example.addEventListener("click", () => {
+    if (example.dataset.tasks) {
+      openBoard();
+      $("each").value = example.dataset.each;
+      $("tasks").value = example.dataset.tasks;
+      fitForm();
+      $("start-agents").focus();
+      return;
+    }
+    $("prompt").value = example.dataset.prompt ?? example.textContent;
+    fitPrompt();
+    $("prompt").focus();
+  });
+}
 addEventListener("dragover", (event) => {
   event.preventDefault();
-  $("composer").classList.toggle("drop", server.vision);
+  $("composer").classList.toggle("drop", !$("attach").hidden);
 });
 addEventListener("dragleave", () => $("composer").classList.remove("drop"));
 addEventListener("drop", (event) => {
   event.preventDefault();
   $("composer").classList.remove("drop");
-  attach(event.dataTransfer.files);
+  if ($("board").hidden) attach(event.dataTransfer.files);
 });
+
+function toggleRail() {
+  const small = matchMedia("(max-width: 46rem)").matches;
+  const open = small ? document.body.classList.toggle("rail-open") : !document.body.classList.toggle("rail-shut");
+  $("open-rail").setAttribute("aria-expanded", String(open));
+}
+
 addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || $("settings").open) return;
-  if (document.body.classList.contains("rail-open")) $("open-rail").click();
-  else if (running) stop();
-  else if (editing !== null) cancelEdit();
+  const dialog = document.querySelector("dialog[open]");
+  const key = event.key.toLowerCase();
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+    const does = { k: () => openPalette(), ",": () => openSettings(), b: toggleRail }[key];
+    if (!does) return;
+    event.preventDefault();
+    if (dialog) dialog.close();
+    does();
+  } else if (event.altKey && !event.ctrlKey && !dialog && ["KeyN", "KeyA"].includes(event.code)) {
+    event.preventDefault();
+    if (event.code === "KeyN") openChat(null);
+    else openBoard();
+  } else if (event.key === "Escape" && !dialog) {
+    if (document.body.classList.contains("rail-open")) closeRail();
+    else if ($("board").hidden && jobs.has(current)) stop(current);
+    else if (editing !== null) cancelEdit();
+    else if (!$("desk").hidden) closeDesk();
+  }
 });
 $("cancel-edit").addEventListener("click", cancelEdit);
 $("new-chat").addEventListener("click", () => openChat(null));
-$("open-rail").addEventListener("click", () => {
-  const open = document.body.classList.toggle("rail-open");
-  $("open-rail").setAttribute("aria-expanded", String(open));
-});
-document.querySelector("main").addEventListener("click", (event) => {
-  if (event.target.id !== "open-rail" && document.body.classList.contains("rail-open")) $("open-rail").click();
+$("open-board").addEventListener("click", () => openBoard());
+$("find").addEventListener("click", () => openPalette());
+$("open-rail").addEventListener("click", toggleRail);
+$("main").addEventListener("click", (event) => {
+  if (!event.target.closest("#open-rail")) closeRail();
 });
 $("open-settings").addEventListener("click", () => openSettings());
-$("settings").addEventListener("close", readSettings);
-$("copy-endpoint").replaceWith(copyButton(() => $("endpoint").textContent));
-matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
+$("model").addEventListener("click", () => openPalette("Model"));
+$("pick-model").addEventListener("click", () => openSettings("model"));
+$("to-group").addEventListener("click", () => openBoard(current.group.id));
+matchMedia("(prefers-color-scheme: light)").addEventListener("change", applySettings);
 
-applyTheme();
+current = newChat();
+applySettings();
 openChat(null);
+loadChats();
 watchServer();

@@ -94,7 +94,7 @@ pub fn spawn_generation(
 /// Convert a panic escaping the generation worker into an `EngineError` so the
 /// request counters are released and streaming clients receive an error instead
 /// of a silently dropped stream.
-fn catch_generation_panic<F>(
+pub(crate) fn catch_generation_panic<F>(
     f: F,
 ) -> Result<loki_engine::GenerationOutput, loki_engine::EngineError>
 where

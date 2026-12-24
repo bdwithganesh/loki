@@ -169,7 +169,7 @@ pub async fn props(State(state): State<AppState>) -> Response {
     });
     if let Some(info) = state.model_info() {
         attach_architecture_sections(&mut body, &info);
-        let estimate = crate::memory::estimate_from_info(&info, state.config());
+        let estimate = crate::memory::estimate_from_info(&info, &state.config());
         if let Some(warnings) = body.get_mut("warnings").and_then(Value::as_array_mut) {
             for warning in &estimate.warnings {
                 warnings.push(Value::String(warning.clone()));
@@ -661,7 +661,7 @@ fn resolve_slot_save_path(
     filename: Option<String>,
     rid: &RequestId,
 ) -> Result<(String, PathBuf), Response> {
-    let Some(dir) = state.config().slot_save_path.as_deref() else {
+    let Some(dir) = state.config().slot_save_path.clone() else {
         return Err(bad_request(
             "slot_save_not_configured",
             "slot save path not configured (--slot-save-path)",

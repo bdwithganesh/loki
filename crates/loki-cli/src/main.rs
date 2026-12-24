@@ -13,8 +13,10 @@ use loki::gguf::{quantize_gguf, GgmlType, QuantRecipe, QuantTarget, QuantizeOpti
 use loki::registry;
 use loki::serve::{self, ServerConfig};
 
+mod agent;
 mod doctor;
 mod download;
+mod quality;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -536,6 +538,10 @@ impl RuntimeFlags {
     /// that explicit misuse with a clear error.
     fn deepseek_extras_for(&self, path: &Path) -> loki::engine::DeepSeekLoadExtras {
         let is_deepseek = loki::formats::architecture_of(path).as_deref() == Some("deepseek_v41");
+        self.deepseek_extras(is_deepseek)
+    }
+
+    fn deepseek_extras(&self, is_deepseek: bool) -> loki::engine::DeepSeekLoadExtras {
         let (engram_table, no_engram) = if is_deepseek {
             let table = self
                 .deepseek_engram_table
@@ -732,8 +738,12 @@ enum Commands {
     Tokenize(TokenizeArgs),
     /// Start an interactive multi-turn chat session.
     Chat(ChatArgs),
+    /// Let the model work in a folder: read, search, change files, calculate, run commands.
+    Agent(agent::AgentArgs),
     /// Benchmark prompt prefill and token decode throughput.
     Bench(BenchArgs),
+    /// Measure what tools, skills and checks change for a model.
+    Quality(quality::QualityArgs),
     /// Re-quantize a GGUF model to another quantization type.
     Quantize(QuantizeArgs),
     /// Convert a SafeTensors or PyTorch .bin checkpoint, split GGUF shard set, canonical Qwen4 legacy v3 .ninfer container (or Hugging Face directory) to a single GGUF file.
@@ -861,7 +871,8 @@ struct RunArgs {
 #[derive(Args, Debug)]
 struct ServeArgs {
     /// Model file (GGUF, SafeTensors, PyTorch .bin), Hugging Face model directory, or file name inside the models directory. A repository on Hugging Face (owner/name:Q4_K_M) or a catalog id (see `loki models`) is downloaded first if it is not there.
-    model: String,
+    /// Without it, the model that was used last; if there is none, choose one on the page.
+    model: Option<String>,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8080)]
@@ -885,6 +896,9 @@ struct ServeArgs {
     /// Directory for automatic persistent per-slot prompt KV caches across server restarts.
     #[arg(long = "prompt-cache-dir", env = "LOKI_PROMPT_CACHE_DIR")]
     prompt_cache_dir: Option<PathBuf>,
+    /// Main memory in MiB for conversations that had to leave their slot, so that many agents can take turns without reading their prompts again. 0 keeps none. Default: a quarter of the memory that is free, at most 16 GiB.
+    #[arg(long, value_name = "MIB", env = "LOKI_PARKING_MIB")]
+    parking_mib: Option<u64>,
     /// Directory for manual slot snapshots saved/restored via POST /slots/{id}?action=save|restore.
     #[arg(long = "slot-save-path", env = "LOKI_SLOT_SAVE_PATH")]
     slot_save_path: Option<PathBuf>,
@@ -900,6 +914,11 @@ struct ServeArgs {
     /// Host names that browsers may use to reach the server without an API key, separated by commas. Addresses and local names always work; `*` allows any.
     #[arg(long, value_name = "NAMES", value_delimiter = ',')]
     allowed_hosts: Vec<String>,
+    /// Let the model work on the files of this folder, from the chat page and /v1/agent. It asks before changes and commands. Without it every chat has files of its own.
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
+    #[command(flatten)]
+    tools: agent::ToolArgs,
 }
 
 #[derive(Args, Debug)]
@@ -1191,6 +1210,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             image_max_pixels: rt.image_max_pixels,
             draft_max: rt.spec.draft_max,
             prompt_cache_dir: None,
+            parking_mib: None,
             kv_page_dir: rt.kv_page_dir.clone(),
             kv_pool_mib: rt.kv_pool_mib,
             kv_page_kib: rt.kv_page_kib,
@@ -1458,9 +1478,19 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 }
 
 async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
-    let path = resolve_model(&args.model, models_dir)?;
+    // Without a model the server takes the last one, or lets the user choose on its page.
+    let path = match &args.model {
+        Some(model) => resolve_model(model, models_dir)?,
+        None => PathBuf::new(),
+    };
     let deepseek = rt.deepseek_extras_for(&path);
+    let settings_file = args.tools.settings_file();
+    let agent = args.tools.config(args.workspace)?;
     let config = ServerConfig {
+        agent,
+        deepseek_if_chosen: rt.deepseek_extras(true),
+        models_dir: Some(models_dir.to_owned()),
+        settings_file,
         host: args.host,
         port: args.port,
         model_path: path,
@@ -1479,6 +1509,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         image_max_pixels: rt.image_max_pixels,
         draft_max: rt.spec.draft_max,
         prompt_cache_dir: args.prompt_cache_dir,
+        parking_mib: args.parking_mib,
         slot_save_path: args.slot_save_path,
         kv_page_dir: rt.kv_page_dir,
         kv_pool_mib: rt.kv_pool_mib,
@@ -2129,8 +2160,18 @@ fn cmd_quantize(args: QuantizeArgs, models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn main() -> Result<()> {
+    // A copy of this program that runs the code of a model, see `loki_agent`.
+    let first = std::env::args_os().nth(1);
+    if first.is_some_and(|argument| argument == loki::agent::SANDBOX_ARGUMENT) {
+        loki::agent::serve_sandbox();
+        return Ok(());
+    }
+    start()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn start() -> Result<()> {
     let cli = Cli::parse();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -2196,7 +2237,9 @@ async fn main() -> Result<()> {
             cmd_run(args, &models_dir, resolve(&rt)?)
         }
         Commands::Serve(args) => {
-            download::ensure(&args.model, &models_dir).await?;
+            if let Some(model) = &args.model {
+                download::ensure(model, &models_dir).await?;
+            }
             cmd_serve(args, &models_dir, resolve(&rt)?).await
         }
         Commands::Download(args) => download::run(args, &models_dir).await,
@@ -2213,6 +2256,18 @@ async fn main() -> Result<()> {
         Commands::Bench(args) => {
             download::ensure(&args.model, &models_dir).await?;
             cmd_bench(args, &models_dir, resolve(&rt)?)
+        }
+        Commands::Agent(args) => {
+            download::ensure(&args.model, &models_dir).await?;
+            let path = resolve_model(&args.model, &models_dir)?;
+            let engine = load_model(&path, args.ctx_size, resolve(&rt)?, true)?;
+            tokio::task::spawn_blocking(move || agent::run(&args, engine)).await?
+        }
+        Commands::Quality(args) => {
+            download::ensure(&args.model, &models_dir).await?;
+            let path = resolve_model(&args.model, &models_dir)?;
+            let engine = load_model(&path, args.ctx_size, resolve(&rt)?, true)?;
+            quality::run(&args, engine)
         }
         Commands::Quantize(args) => cmd_quantize(args, &models_dir),
         Commands::Convert(args) => cmd_convert(args, &models_dir, rt),

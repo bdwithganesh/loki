@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Loki crate loki-serve"
 
 [dependencies]
+ loki-agent = { workspace = true }
  loki-engine = { workspace = true }
  loki-formats = { workspace = true }
  anyhow.workspace = true
@@ -18,6 +19,7 @@ description = "Loki crate loki-serve"
  futures-util.workspace = true
  tracing.workspace = true
  loki-gguf.workspace = true
+ loki-registry = { workspace = true }
 
 [dev-dependencies]
  tower.workspace = true

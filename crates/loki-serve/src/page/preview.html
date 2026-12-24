@@ -1,0 +1,278 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Preview</title>
+<script>
+"use strict";
+/* Runs pages and drawings of the model. This document has no origin and no network: its
+   policy allows only what is inside the page itself. The answer goes through a port. */
+addEventListener("message", async (event) => {
+  const port = event.ports[0];
+  if (event.source !== parent || !port) return;
+  const job = event.data;
+  try {
+    const result = await (job.kind === "page" ? showPage(job) : makeImage(job));
+    port.postMessage(result, result.bytes ? [result.bytes] : []);
+  } catch (error) {
+    port.postMessage({ errors: [describe(error)] });
+  }
+});
+
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+
+function describe(error, code) {
+  if (!(error instanceof Error)) return String(error);
+  const place = /<anonymous>:(\d+):(\d+)/.exec(error.stack ?? "");
+  // Two lines stand before the program in a function made from text.
+  const line = code && place ? ` (line ${place[1] - 2})` : "";
+  return `${error.name}: ${error.message}${line}`;
+}
+
+/* ---------- Pages ---------- */
+
+async function showPage({ html, wantsPicture }) {
+  const errors = [];
+  const add = (text) => {
+    if (errors.length < 12 && !errors.includes(text)) errors.push(text);
+  };
+  document.open();
+  // Opening the document has removed all listeners.
+  addEventListener("error", (event) => {
+    if (event instanceof ErrorEvent) add(`${event.message}${event.lineno ? ` (line ${event.lineno})` : ""}`);
+  });
+  addEventListener("unhandledrejection", (event) => add(`Unhandled rejection: ${describe(event.reason)}`));
+  addEventListener("securitypolicyviolation", (event) => {
+    add(`Not loaded: ${event.blockedURI.slice(0, 120)}. Pages have no network here; put everything into the files.`);
+  });
+  const log = console.error;
+  console.error = (...values) => {
+    add(`console.error: ${values.map(String).join(" ").slice(0, 300)}`);
+    log.apply(console, values);
+  };
+  for (const name of ["localStorage", "sessionStorage"]) provideStorage(name);
+  const loaded = new Promise((done) => addEventListener("load", done));
+  document.write(html);
+  document.close();
+  await Promise.race([loaded, wait(5000)]);
+  await wait(500);
+  const result = { errors, layout: checkLayout() };
+  if (wantsPicture) result.picture = await takePicture().catch(() => null);
+  return result;
+}
+
+/** Pages without an origin have no storage; one in memory lets them run. */
+function provideStorage(name) {
+  const kept = new Map();
+  Object.defineProperty(window, name, { configurable: true, value: {
+    getItem: (key) => kept.get(String(key)) ?? null,
+    setItem: (key, value) => void kept.set(String(key), String(value)),
+    removeItem: (key) => void kept.delete(String(key)),
+    clear: () => kept.clear(),
+    key: (n) => [...kept.keys()][n] ?? null,
+    get length() { return kept.size; },
+  } });
+}
+
+const isShown = (node) => {
+  const box = node.getBoundingClientRect();
+  return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility === "visible";
+};
+
+function nameOf(node) {
+  const label = (node.innerText ?? "").trim().replace(/\s+/g, " ").slice(0, 40);
+  const id = node.id ? `#${node.id}` : node.classList[0] ? `.${node.classList[0]}` : "";
+  return `<${node.localName}${id}>${label ? ` "${label}"` : ""}`;
+}
+
+function checkLayout() {
+  const found = [];
+  const report = (what, nodes) => {
+    if (nodes.length) found.push(`${what}: ${nodes.slice(0, 3).map(nameOf).join(", ")}${nodes.length > 3 ? ` and ${nodes.length - 3} more` : ""}`);
+  };
+  const all = [...document.body.querySelectorAll("*")].filter((node) => !node.closest("svg") || node.localName === "svg").slice(0, 4000);
+  const shown = all.filter(isShown);
+  if (!document.body.innerText.trim() && !shown.some((node) => /^(canvas|svg|img|video)$/.test(node.localName))) {
+    found.push("The page is empty: nothing can be seen on it");
+  }
+  if (document.documentElement.scrollWidth > innerWidth + 1) {
+    const wide = shown.filter((node) => node.getBoundingClientRect().right > innerWidth + 1);
+    const inner = wide.filter((node) => !wide.some((other) => other !== node && node.contains(other)));
+    report(`Wider than the window of ${innerWidth}px, so it scrolls sideways`, inner);
+  }
+  report("Pictures that did not load", shown.filter((node) => node.localName === "img" && node.complete && !node.naturalWidth));
+  const cut = shown.filter((node) => {
+    const style = getComputedStyle(node);
+    return node.childElementCount === 0 && node.textContent.trim() && style.overflowX === "hidden" &&
+      style.textOverflow !== "ellipsis" && node.scrollWidth > node.clientWidth + 2;
+  });
+  report("Text that is cut off", cut);
+  report("Text that is hard to read against its background", shown.filter(isFaint));
+  const nameless = shown.filter((node) => node.localName === "button" && !node.innerText.trim() &&
+    !node.getAttribute("aria-label") && !node.title);
+  report("Buttons without a name for screen readers", nameless);
+  if (innerWidth < 500) {
+    const small = shown.filter((node) => /^(button|select)$/.test(node.localName) && node.getBoundingClientRect().height < 24);
+    report("Too small to touch", small);
+  }
+  return found;
+}
+
+function readColor(text) {
+  const parts = text.match(/^rgba?\(([^)]+)\)$/)?.[1].split(/[\s,/]+/).map(Number);
+  return parts ? { rgb: parts.slice(0, 3), alpha: parts[3] ?? 1 } : null;
+}
+
+function luminance(rgb) {
+  const [r, g, b] = rgb.map((c) => (c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** Contrast below what WCAG AA asks for, where the background is one plain colour. */
+function isFaint(node) {
+  if (![...node.childNodes].some((child) => child.nodeType === Node.TEXT_NODE && child.data.trim())) return false;
+  const style = getComputedStyle(node);
+  const color = readColor(style.color);
+  if (!color || color.alpha < 1 || node.disabled) return false;
+  let back = [255, 255, 255];
+  for (let at = node; at; at = at.parentElement) {
+    const behind = getComputedStyle(at);
+    if (behind.backgroundImage !== "none" || Number(behind.opacity) < 1) return false;
+    const fill = readColor(behind.backgroundColor);
+    if (!fill || (fill.alpha > 0 && fill.alpha < 1)) return false;
+    if (fill.alpha === 1) {
+      back = fill.rgb;
+      break;
+    }
+  }
+  const [a, b] = [luminance(color.rgb), luminance(back)].sort((x, y) => y - x);
+  const size = parseFloat(style.fontSize);
+  const large = size >= 24 || (size >= 18.66 && Number(style.fontWeight) >= 700);
+  return (a + 0.05) / (b + 0.05) < (large ? 3 : 4.5);
+}
+
+/** The page as a picture: its elements inside an SVG image, drawn on a canvas. */
+async function takePicture() {
+  const width = innerWidth;
+  const height = Math.min(Math.max(innerHeight, document.documentElement.scrollHeight), width * 2);
+  const copy = document.documentElement.cloneNode(true);
+  const drawn = document.querySelectorAll("canvas");
+  copy.querySelectorAll("canvas").forEach((node, i) => {
+    const image = document.createElement("img");
+    image.src = drawn[i].toDataURL();
+    image.style.cssText = `${getComputedStyle(drawn[i]).cssText};width:${drawn[i].clientWidth}px;height:${drawn[i].clientHeight}px`;
+    image.className = node.className;
+    node.replaceWith(image);
+  });
+  const fields = document.querySelectorAll("input, textarea");
+  copy.querySelectorAll("input, textarea").forEach((node, i) => {
+    if (node.localName === "textarea") node.textContent = fields[i].value;
+    else node.setAttribute("value", fields[i].value);
+  });
+  copy.querySelectorAll("script, noscript, iframe, video, audio").forEach((node) => node.remove());
+  const page = new XMLSerializer().serializeToString(copy);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">` +
+    `<foreignObject width="100%" height="100%">${page}</foreignObject></svg>`;
+  const image = new Image();
+  image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  await image.decode();
+  const scale = Math.min(1, 1024 / width);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(width * scale);
+  canvas.height = Math.round(height * scale);
+  const ctx = canvas.getContext("2d");
+  const fills = [document.body, document.documentElement].map((node) => getComputedStyle(node).backgroundColor);
+  ctx.fillStyle = fills.find((fill) => readColor(fill)?.alpha !== 0) ?? "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", 0.85);
+}
+
+/* ---------- Drawings, photos and videos ---------- */
+
+async function makeImage({ code, width, height, inputs, seconds, type }) {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  canvas.style.cssText = "display:block;max-width:100%;max-height:100vh;margin:auto";
+  document.body.style.cssText = "margin:0";
+  document.body.replaceChildren(canvas);
+  const images = await Promise.all(inputs.map(async (src) => {
+    const image = new Image();
+    image.src = src;
+    await image.decode();
+    return image;
+  }));
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const Program = Object.getPrototypeOf(async function () {}).constructor;
+  let draw;
+  try {
+    const program = new Program("ctx", "width", "height", "images", "canvas", "seconds",
+      `${code}\n;return typeof draw === "function" ? draw : null;`);
+    draw = await program(ctx, width, height, images, canvas, seconds);
+    if (draw) await draw(0);
+  } catch (error) {
+    return { errors: [describe(error, code)] };
+  }
+  const notes = [];
+  if (seconds) {
+    if (!draw) return { errors: ["For a video define function draw(t), which draws the frame at t seconds."] };
+    return record(canvas, draw, seconds, notes);
+  }
+  if (isPlain(ctx, width, height)) notes.push("The picture has one single colour: nothing was drawn, or it lies outside of the canvas.");
+  const blob = await new Promise((done) => canvas.toBlob(done, type, 0.92));
+  return { bytes: await blob.arrayBuffer(), type: blob.type, notes, picture: smaller(canvas) };
+}
+
+function isPlain(ctx, width, height) {
+  const data = new Uint32Array(ctx.getImageData(0, 0, width, height).data.buffer);
+  const step = Math.max(1, Math.floor(data.length / 50000));
+  for (let i = 0; i < data.length; i += step) if (data[i] !== data[0]) return false;
+  return true;
+}
+
+function smaller(canvas) {
+  const scale = Math.min(1, 1024 / Math.max(canvas.width, canvas.height));
+  const small = document.createElement("canvas");
+  small.width = Math.max(1, Math.round(canvas.width * scale));
+  small.height = Math.max(1, Math.round(canvas.height * scale));
+  const ctx = small.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, small.width, small.height);
+  ctx.drawImage(canvas, 0, 0, small.width, small.height);
+  return small.toDataURL("image/jpeg", 0.85);
+}
+
+/** Record the canvas while the frames are drawn at their times. */
+async function record(canvas, draw, seconds, notes) {
+  const type = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm", "video/mp4"]
+    .find((kind) => window.MediaRecorder?.isTypeSupported(kind));
+  if (!type) return { errors: ["This browser cannot record videos."] };
+  const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: type, videoBitsPerSecond: 8e6 });
+  const parts = [];
+  recorder.ondataavailable = (event) => parts.push(event.data);
+  const ended = new Promise((done) => (recorder.onstop = done));
+  let middle = null;
+  let frames = 0;
+  let slowest = 0;
+  recorder.start(500);
+  const began = performance.now();
+  try {
+    for (;;) {
+      const t = (performance.now() - began) / 1000;
+      if (t >= seconds) break;
+      await draw(t);
+      frames++;
+      slowest = Math.max(slowest, performance.now() - began - t * 1000);
+      if (!middle && t >= seconds / 2) middle = smaller(canvas);
+      await wait(Math.max(0, frames * 1000 / 30 - (performance.now() - began)));
+    }
+  } catch (error) {
+    recorder.stop();
+    return { errors: [describe(error, true)] };
+  }
+  recorder.stop();
+  await ended;
+  if (frames < seconds * 15) notes.push(`Only ${Math.round(frames / seconds)} frames per second: a frame takes up to ${Math.round(slowest)} ms to draw.`);
+  const blob = new Blob(parts, { type });
+  return { bytes: await blob.arrayBuffer(), type: type.split(";")[0], notes, picture: middle };
+}
+</script>

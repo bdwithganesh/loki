@@ -1,4 +1,4 @@
-//! The chat page at `/`: three static files inside the binary. They hold no
+//! The chat page at `/`: static files inside the binary. They hold no
 //! data, so they are served without a key and while the model is loading.
 
 use axum::extract::Request;
@@ -7,10 +7,18 @@ use axum::response::{IntoResponse, Response};
 
 /// The page may load and contact this server only, whatever a model writes.
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-    img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
-    frame-ancestors 'none'";
+    img-src 'self' data: blob:; media-src blob:; connect-src 'self'; frame-src 'self'; \
+    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-const FILES: [(&str, &str, &str); 4] = [
+/// Pages and drawings of the model run in this document. It has no origin, so it can neither
+/// use the server nor the chats, and nothing in it reaches the network.
+const PREVIEW_POLICY: &str = "sandbox allow-scripts allow-forms allow-pointer-lock; \
+    default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob:; \
+    style-src 'unsafe-inline' data:; img-src data: blob:; media-src data: blob:; \
+    font-src data:; worker-src blob:; base-uri 'none'; form-action 'none'; \
+    frame-ancestors 'self'";
+
+const FILES: [(&str, &str, &str); 12] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -20,6 +28,46 @@ const FILES: [(&str, &str, &str); 4] = [
         "/chat.css",
         "text/css; charset=utf-8",
         include_str!("page/chat.css"),
+    ),
+    (
+        "/markdown.js",
+        "text/javascript; charset=utf-8",
+        include_str!("page/markdown.js"),
+    ),
+    (
+        "/store.js",
+        "text/javascript; charset=utf-8",
+        include_str!("page/store.js"),
+    ),
+    (
+        "/work.js",
+        "text/javascript; charset=utf-8",
+        include_str!("page/work.js"),
+    ),
+    (
+        "/turns.js",
+        "text/javascript; charset=utf-8",
+        include_str!("page/turns.js"),
+    ),
+    (
+        "/agents.js",
+        "text/javascript; charset=utf-8",
+        include_str!("page/agents.js"),
+    ),
+    (
+        "/settings.js",
+        "text/javascript; charset=utf-8",
+        include_str!("page/settings.js"),
+    ),
+    (
+        "/desk.js",
+        "text/javascript; charset=utf-8",
+        include_str!("page/desk.js"),
+    ),
+    (
+        "/preview.html",
+        "text/html; charset=utf-8",
+        include_str!("page/preview.html"),
     ),
     (
         "/chat.js",
@@ -41,9 +89,13 @@ pub(crate) fn file(req: &Request) -> Option<Response> {
     let (_, kind, body) = FILES
         .iter()
         .find(|(path, _, _)| *path == req.uri().path())?;
+    let policy = match req.uri().path() {
+        "/preview.html" => PREVIEW_POLICY,
+        _ => POLICY,
+    };
     let headers = [
         (header::CONTENT_TYPE, *kind),
-        (header::CONTENT_SECURITY_POLICY, POLICY),
+        (header::CONTENT_SECURITY_POLICY, policy),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
         // A newer Loki on the same port must not meet an older script.
