@@ -41,6 +41,22 @@ Two limits are worth knowing before you paste a whole library into a chat:
   about 11 minutes and one of a million about 2 hours. The next message in the same
   chat is fast, because only the new part is read.
 
+## Does a model still find things?
+
+One sentence with a number, hidden after a third of a long list of similar records, and the
+question for this number at the end. Measured on a Ryzen 9 7950X with an RTX 4080 16 GB:
+
+| Model | Tokens in the prompt | Reading | Found |
+|---|---|---|---|
+| Qwen4-35B-A3B Q4_K_M | 128,372 | 242 tokens/s | yes |
+| Muse-Glimmer 1.5 30B | 28,470 | 255 tokens/s | yes |
+| MiMo-V2.6-Flash Q3_K_M | 11,136 | 146 tokens/s | yes |
+| DeepSeek-V4.1-Flash | 9,836 | 181 tokens/s | yes |
+| MiniMax-M3.1-Flash Q3_K_M | 8,624 | 183 tokens/s | yes |
+| GLM-5.3-Flash Q3_K_XL | 7,292 | 165 tokens/s | yes |
+
+Longer prompts than these have not been tried with these models.
+
 ## Settings
 
 | Setting | Effect |
