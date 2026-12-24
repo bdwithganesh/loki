@@ -11,6 +11,7 @@ members = [
     "crates/loki-cli",
     "crates/loki",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -55,6 +56,10 @@ ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Waits until the GPU is done, see vendor/wgpu-hal/README.md.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
 
 [profile.release]
 opt-level = 3

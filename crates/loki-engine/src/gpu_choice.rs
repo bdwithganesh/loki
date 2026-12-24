@@ -6,6 +6,7 @@
 //! sixteen cores with AVX-512, while the one of a chip that is mostly GPU is far ahead.
 //! `--device auto` therefore lets both multiply the same matrix before it decides.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,15 @@ pub fn slower_than_the_processor() -> Option<&'static str> {
             return None;
         }
         let weights = weights();
-        let gpu = gpu_speed(&adapter, &weights)?;
+        // `wgpu` panics if the GPU gives up.
+        let gpu = catch_unwind(AssertUnwindSafe(|| gpu_speed(&adapter, &weights)));
+        let Ok(gpu) = gpu else {
+            return Some(format!(
+                "{} failed to multiply a matrix; --device gpu uses it anyway",
+                info.name
+            ));
+        };
+        let gpu = gpu?;
         let cpu = cpu_speed(&weights)?;
         (cpu > gpu).then(|| {
             format!(
@@ -175,12 +184,15 @@ fn gpu_speed(adapter: &wgpu::Adapter, weights: &[u8]) -> Option<f64> {
         layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
     });
-    // Several products per submission: a GPU is not used for single ones either.
-    const TIMES: u32 = 8;
+    // Several products per submission, because a GPU is not used for single ones either,
+    // but not on one that needs long for the first.
+    const MOST: u32 = 8;
+    const LONG: Duration = Duration::from_millis(10);
+    let mut times = 1;
     let (x, y, z) = groups.grid(TOKENS, ROWS, 1);
     best(|| {
         let mut encoder = device.create_command_encoder(&Default::default());
-        for _ in 0..TIMES {
+        for _ in 0..times {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bindings, &[]);
@@ -189,7 +201,11 @@ fn gpu_speed(adapter: &wgpu::Adapter, weights: &[u8]) -> Option<f64> {
         let start = Instant::now();
         queue.submit(Some(encoder.finish()));
         let _ = device.poll(wgpu::Maintain::Wait);
-        Some(start.elapsed() / TIMES)
+        let one = start.elapsed() / times;
+        if one < LONG {
+            times = MOST;
+        }
+        Some(one)
     })
 }
 

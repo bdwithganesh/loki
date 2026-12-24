@@ -40,6 +40,8 @@ Always measure release builds, and compare two versions in turns on an idle comp
 ## What a change should look like
 
 - Results stay correct: a faster kernel comes with a test that compares it with the plain one.
+- `vendor/wgpu-hal` is the library of that name with a fix for waiting. Its README says what
+  changed; leave the rest of it as it is.
 - Shaders are WGSL for wgpu 0.20. Write whole `vec4`s to buffers: Metal may overwrite the other
   components. One test checks this for all shaders.
 - Do not queue a lot of GPU work at once. Windows resets a GPU that has more than two seconds of
