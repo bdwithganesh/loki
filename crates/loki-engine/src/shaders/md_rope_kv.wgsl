@@ -1,9 +1,9 @@
 // Multi-slot decode: fused RoPE + f16 KV-cache store for independent rows.
 //
 // Workgroup (wg.x = head, wg.y = row). Row metadata lives in `row_meta`:
-//   row_meta[0..8)  row token ids (unused here)
-//   row_meta[8..16) row positions
-//   row_meta[16..24) per-row KV slot base offsets (u32 words into the shared pool)
+//   row_meta[0..ROWS)  row token ids (unused here)
+//   row_meta[ROWS..2 ROWS) row positions
+//   row_meta[2 ROWS..3 ROWS) per-row KV slot base offsets (u32 words into the shared pool)
 // Per-row arithmetic matches `rope_kv_store.wgsl` exactly.
 
 struct Params {
@@ -48,8 +48,8 @@ fn main(
     }
     let is_kv = head >= p.n_head;
     let h = select(head, head - p.n_head, is_kv);
-    let pos = row_meta[8u + row];
-    let slot_off = row_meta[16u + row];
+    let pos = row_meta[ROWS + row];
+    let slot_off = row_meta[2u * ROWS + row];
     let half = p.rope_dim >> 1u;
     let base = select(
         p.q_off + row * p.q_stride + h * p.head_dim,

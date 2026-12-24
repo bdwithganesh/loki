@@ -41,8 +41,8 @@ fn main(
     let head = wg.x;
     let row = wg.y;
     let kvh = head / p.group_size;
-    let pos = row_meta[8u + row];
-    let slot_off = row_meta[16u + row];
+    let pos = row_meta[ROWS + row];
+    let slot_off = row_meta[2u * ROWS + row];
     let n = pos + 1u;
     let qbase = p.q_off + row * p.q_stride + head * p.key_dim;
     let sbase = p.scores_off + row * p.scores_row_stride + head * p.score_stride;

@@ -12,6 +12,10 @@
 // kv       the caches, in pairs of words
 // first_position(), token_count(), kv_offset() (in pairs of words of `kv`)
 //
+// `part` and `join` also take a token of each of several sequences: `row`, for which
+// these functions may then differ. The queries and results of a row follow those of
+// the one before, and so do its parts.
+//
 // All queries of a workgroup share the keys and values, which are read once for them.
 // The softmax runs along with the spans of positions: whenever a larger score turns
 // up, the sums so far shrink to match.
@@ -36,6 +40,7 @@ var<workgroup> decay: array<vec4<f32>, 4>;
 var<workgroup> total: array<vec4<f32>, 4>;
 // Position of the token of every query.
 var<private> ends: array<vec4<u32>, QUADS>;
+var<private> row: u32 = 0u;
 // Sums of the values for the queries of this lane, to be divided by `total`.
 var<private> sum: array<array<vec4<f32>, 4>, PART_QUADS>;
 
@@ -204,26 +209,36 @@ fn part_positions(n: u32) -> u32 {
 
 // Result for a head: HD4 vec4s of the sum, then its largest score and total weight.
 fn part_at(split: u32, head: u32) -> u32 {
-    return p.parts + (split * p.kv_heads * GROUP + head) * (HD4 + 1u);
+    return p.parts + ((row * SPLITS + split) * p.kv_heads * GROUP + head) * (HD4 + 1u);
 }
 
-// Grid: (key/value heads, parts).
+// Vec4s before the queries and the results of the row.
+fn row_vectors() -> u32 {
+    return row * p.kv_heads * GROUP * HD4;
+}
+
+// Grid: (key/value heads, parts, rows).
 @compute @workgroup_size(LANES)
 fn part(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    row = wg.z;
     let head = wg.x * GROUP;
-    for (var i: u32 = lane; i < GROUP * HD4; i = i + LANES) {
-        queries[i] = act[p.q + head * HD4 + i];
-    }
-    for (var q: u32 = 0u; q < QUADS; q = q + 1u) {
-        ends[q] = vec4<u32>(first_position());
-    }
     let end = first_position() + 1u;
     let seen = first_seen(first_position());
     let positions = part_positions(end - seen);
     let first = seen + wg.y * positions;
+    if (first >= end) {
+        // Another row has more positions.
+        return;
+    }
+    for (var i: u32 = lane; i < GROUP * HD4; i = i + LANES) {
+        queries[i] = act[p.q + row_vectors() + head * HD4 + i];
+    }
+    for (var q: u32 = 0u; q < QUADS; q = q + 1u) {
+        ends[q] = vec4<u32>(first_position());
+    }
     sum_positions(lane, kv_offset() + wg.x * HD4, first, min(first + positions, end));
     let own = lane / HD4;
     if (own < PARTS) {
@@ -240,12 +255,13 @@ fn part(
     }
 }
 
-// Grid: heads of the queries.
+// Grid: (heads of the queries, 1, rows).
 @compute @workgroup_size(LANES)
 fn join(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
+    row = wg.z;
     let n = first_position() + 1u - first_seen(first_position());
     let positions = part_positions(n);
     let splits = (n + positions - 1u) / positions;
@@ -275,6 +291,6 @@ fn join(
         for (var s: u32 = 1u; s < shares; s = s + 1u) {
             joined += red[s * HD4 + lane];
         }
-        act[p.out + wg.x * HD4 + lane] = joined / weights;
+        act[p.out + row_vectors() + wg.x * HD4 + lane] = joined / weights;
     }
 }

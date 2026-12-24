@@ -14,6 +14,11 @@ pub(super) const ROWS: usize = 4;
 /// Workgroup width of `stored_matrix.wgsl`.
 const LANES: usize = 32;
 
+/// [`Layout::shape`] of the kernels for several tokens. Fewer invocations leave some of
+/// a large GPU without work, and with more rows per workgroup there are too few of them.
+/// Measured with 1 to 9 billion weights on an RTX 4080.
+pub(super) const SEVERAL_SHAPE: [usize; 2] = [4, 32];
+
 /// What the matrices in video memory are made of.
 pub(super) struct Kinds {
     /// Of each matrix.
@@ -119,6 +124,9 @@ pub(super) struct Layout {
     pub(super) matrices: [u32; 3],
     /// Tokens per workgroup; one for the layout of single tokens.
     pub(super) tokens: usize,
+    /// For several tokens: groups of four rows per workgroup, and the invocations that
+    /// divide the columns.
+    pub(super) shape: [usize; 2],
 }
 
 const PARAMS: &str = "struct Params { rows: u32, cols: u32, in_off: u32, out_off: u32, \
@@ -130,10 +138,19 @@ const EMBED_PARAMS: &str = "struct Params { n_embd: u32, out_off: u32, _p0: u32,
     _p2: u32, _p3: u32, _p4: u32, _p5: u32 };";
 
 const SOURCE: &str = include_str!("../shaders/stored_matrix.wgsl");
+const SEVERAL: &str = include_str!("../shaders/stored_matrices.wgsl");
 
 impl Layout {
     fn source(&self, entry: &str, params: &str, kinds: &[&str]) -> String {
-        self.source_from(SOURCE, entry, params, kinds)
+        let several = self.tokens > 1 && entry != "embed";
+        let text = if several { SEVERAL } else { SOURCE };
+        self.source_from(text, entry, params, kinds)
+    }
+
+    /// Workgroups for matrices of so many rows, one after the other.
+    pub(super) fn grid(&self, rows: &[usize]) -> (u32, u32) {
+        let each = ROWS * self.shape[0];
+        super::row_grid(rows.iter().map(|rows| rows.div_ceil(each)).sum())
     }
 
     /// The lines of `text` may end with a carriage return, as Git writes them on Windows.
@@ -150,11 +167,18 @@ impl Layout {
         let tokens = self.tokens;
         // Matrices whose products a workgroup needs at the same time.
         let together = if entry == "gate_up" { 2 } else { 1 };
+        let [quads, blocks] = self.shape;
+        let parts = if tokens == 1 {
+            LANES * together
+        } else {
+            quads * blocks * together
+        };
         let mut out = format!(
             "{params}\n@group(0) @binding(2) var<uniform> p: Params;\n\
              const TOKENS: u32 = {tokens}u;\n\
-             const PARTS: u32 = {}u;\n",
-            LANES * tokens * together,
+             const QUADS: u32 = {quads}u;\n\
+             const BLOCKS: u32 = {blocks}u;\n\
+             const PARTS: u32 = {parts}u;\n",
         );
         let names = ["a", "b", "c"];
         for (name, binding) in names.iter().zip(self.matrices).take(kinds.len()) {
@@ -211,7 +235,7 @@ mod tests {
 
     use super::super::prompt::tests::{model, Shape, VOCAB};
     use super::super::{GpuShared, PendingReq};
-    use super::{Layout, PARAMS, SOURCE};
+    use super::{Layout, LANES, PARAMS, SOURCE};
     use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig, MoeFastPath};
 
     /// A checkout with carriage returns once made every start fail.
@@ -222,6 +246,7 @@ mod tests {
         let layout = Layout {
             matrices: [1, 4, 5],
             tokens: 1,
+            shape: [1, LANES],
         };
         for (entry, kinds) in [("matvec", 1), ("gate_up", 2)] {
             let kinds = &["Q4_K", "Q4_K"][..kinds];
@@ -326,7 +351,8 @@ mod tests {
             }
             let logits = batch.prefill_tokens(&tokens[14..100], 14, true).unwrap();
             check(&logits.unwrap(), 99, "long prompt");
-            if stored.md.is_some() {
+            assert!(stored.md.is_some());
+            {
                 let request = |pos: usize| PendingReq {
                     token: tokens[pos],
                     pos,

@@ -1,7 +1,7 @@
 // Multi-slot decode: fused f16-KV attention (scores + softmax + weighted V)
 // for independent rows. Workgroup (wg.x = head, wg.y = row); per-row position
-// and KV slot word offset come from `row_meta` (pos at [8..16), slot offset at
-// [16..24)). Per-row arithmetic matches `attn_fused.wgsl` exactly.
+// and KV slot word offset come from `row_meta` (pos at [ROWS..2 ROWS), slot offset at
+// [2 ROWS..3 ROWS)). Per-row arithmetic matches `attn_fused.wgsl` exactly.
 
 struct Params {
     q_off: u32,
@@ -53,8 +53,8 @@ fn main(
     let head = wg.x;
     let row = wg.y;
     let kvh = head / p.group_size;
-    let pos = row_meta[8u + row];
-    let slot_off = row_meta[16u + row];
+    let pos = row_meta[ROWS + row];
+    let slot_off = row_meta[2u * ROWS + row];
     let n = pos + 1u;
     let qbase = p.q_off + row * p.q_stride + head * p.key_dim;
     let sbase = p.scores_off + row * p.scores_row_stride + head * p.score_stride;

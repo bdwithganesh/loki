@@ -966,6 +966,7 @@ fn token_count() -> u32 { return p.tokens; }
 fn kv_offset() -> u32 { return 0u; }
 ",
     ring: true,
+    splits: gpu_attention::SPLITS,
 };
 
 fn build_pipelines(
@@ -2769,7 +2770,7 @@ impl MuseGlimmerGpuRunner {
                         } else {
                             0
                         };
-                        let parts = gpu_attention::parts(pos + 1 - start);
+                        let parts = gpu_attention::parts(pos + 1 - start, gpu_attention::SPLITS);
                         if let Some([part, join]) =
                             shared.pipelines.split_attn.as_ref().filter(|_| parts > 1)
                         {

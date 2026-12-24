@@ -9,8 +9,8 @@ use std::num::NonZeroU64;
 use bytemuck::Pod;
 
 use super::{
-    div_ceil, push_batch_params, BatchState, Compiler, CopyLastParams, EmbedParams, GpuShared,
-    KvParams, MatvecParams, NormParams, Pipeline, ResNormParams, RopeBatchParams, NO_BIAS, WG,
+    div_ceil, push_batch_params, BatchState, Compiler, EmbedParams, GpuShared, KvParams,
+    MatvecParams, NormParams, Pipeline, ResNormParams, RopeBatchParams, NO_BIAS, WG,
 };
 use crate::config::KvCacheType;
 use crate::gpu_attention::{self, AttendParams, QUERIES};
@@ -48,7 +48,6 @@ enum Grid {
     Matrix(usize, Groups),
     /// Key/value heads, and tokens per workgroup.
     Attention(u32, usize),
-    Fixed(u32),
 }
 
 impl Grid {
@@ -62,7 +61,6 @@ impl Grid {
                 (tokens, rows)
             }
             Self::Attention(heads, batch) => (heads, div_ceil(tokens, batch)),
-            Self::Fixed(columns) => (columns, 1),
         }
     }
 }
@@ -78,7 +76,6 @@ enum Kernel {
     Rope,
     Store,
     Attend,
-    CopyLast,
 }
 
 struct Op {
@@ -94,8 +91,9 @@ struct Op {
 enum Bindings {
     Plain,
     Embed,
-    CopyLast,
     Weight(usize),
+    /// The KV buffer of a layer.
+    Kv(usize),
 }
 
 /// What the first layer on the GPU starts from.
@@ -133,7 +131,8 @@ pub(super) struct LongPrompt {
     token_ids: wgpu::Buffer,
     /// Operations of the layers. The first ones include the embedding.
     layers: Vec<Vec<Op>>,
-    copy_last: Op,
+    /// Where the normalized hidden states are in `scratch`, in bytes.
+    norm: u64,
     bindings: Vec<wgpu::BindGroup>,
     /// Products per token and layer.
     products: u64,
@@ -224,12 +223,11 @@ impl GpuShared {
         })
     }
 
-    /// Buffers for chunks of `tokens` of a sequence with the cache `kv`. The last
-    /// hidden state of a chunk goes to `act`, the scratch buffer for single tokens.
+    /// Buffers for chunks of `tokens` of a sequence with the caches `kv`, one for each
+    /// layer.
     pub(super) fn long_prompt(
         &self,
-        kv: &wgpu::Buffer,
-        act: &wgpu::Buffer,
+        kv: &[wgpu::Buffer],
         tokens: usize,
     ) -> Result<LongPrompt, EngineError> {
         let cfg = &self.cfg;
@@ -289,30 +287,20 @@ impl GpuShared {
             self.plan_layer(layer, &layout, batch, &mut plan, &mut ops);
             layers.push(ops);
         }
-        let copy_last = plan.op(
-            Kernel::CopyLast,
-            Bindings::CopyLast,
-            Grid::Fixed(div_ceil(e, WG)),
-            CopyLastParams {
-                n: e as u32,
-                src_off: layout.norm,
-                dst_off: self.act_layout.norm,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
-                _p3: 0,
-                _p4: 0,
-            },
-        );
         let params = resize_uniform(&self.device, &self.queue, &plan.params);
         let bindings = plan
             .keys
             .iter()
             .map(|&key| {
+                let cache = match key {
+                    Bindings::Kv(layer) => &kv[layer],
+                    _ => &self.dummy_kv,
+                };
                 let (first, weight, other) = match key {
-                    Bindings::Plain => (&scratch, &self.dummy_weight, &self.dummy_weight),
+                    Bindings::Plain | Bindings::Kv(_) => {
+                        (&scratch, &self.dummy_weight, &self.dummy_weight)
+                    }
                     Bindings::Embed => (&scratch, &*self.weights[self.embed_idx], &token_ids),
-                    Bindings::CopyLast => (act, &scratch, &self.dummy_weight),
                     Bindings::Weight(index) => {
                         (&scratch, &*self.weights[index], &self.dummy_weight)
                     }
@@ -328,7 +316,7 @@ impl GpuShared {
                     params,
                     state.as_entire_binding(),
                     weight.as_entire_binding(),
-                    kv.as_entire_binding(),
+                    cache.as_entire_binding(),
                     other.as_entire_binding(),
                 ];
                 let entries: Vec<wgpu::BindGroupEntry<'_>> = (0..)
@@ -349,7 +337,7 @@ impl GpuShared {
             state,
             token_ids,
             layers,
-            copy_last,
+            norm: u64::from(layout.norm) * 4,
             bindings,
             products: (e * (q_dim + 2 * kv_dim + o_dim + 3 * ff)) as u64,
             in_flight: InFlight::default(),
@@ -444,10 +432,10 @@ impl GpuShared {
                 _p1: 0,
             },
         ));
-        let (k_base, v_base) = (self.k_data_base(layer), self.v_data_base(layer));
+        let (k_base, v_base) = (Self::K_DATA_BASE, self.v_data_base());
         ops.push(plan.op(
             Kernel::Store,
-            Bindings::Plain,
+            Bindings::Kv(layer),
             Grid::TokenRows(div_ceil(kv_dim / 2, WG)),
             KvParams {
                 k_in: k,
@@ -462,7 +450,7 @@ impl GpuShared {
         ));
         ops.push(plan.op(
             Kernel::Attend,
-            Bindings::Plain,
+            Bindings::Kv(layer),
             Grid::Attention(cfg.n_head_kv as u32, batch),
             AttendParams {
                 q: q / 4,
@@ -513,7 +501,6 @@ impl GpuShared {
             Kernel::Rope => &shared.rope,
             Kernel::Store => &shared.kv,
             Kernel::Attend => &own.attend,
-            Kernel::CopyLast => &shared.copy_last,
         }
     }
 }
@@ -606,14 +593,15 @@ impl Plan {
 impl LongPrompt {
     /// Run up to [`Self::tokens`] tokens of `input` from position `start` on through all
     /// layers and return how many. `finish` adds what follows the last layer, if
-    /// `need_last_logits` is set and there are no further tokens.
+    /// `need_last_logits` is set and there are no further tokens. It gets the buffer and
+    /// the byte in it where the normalized hidden state of the last token begins.
     pub(super) fn run(
         &mut self,
         shared: &GpuShared,
         input: Input,
         start: usize,
         kv_off: u32,
-        finish: impl FnOnce(&mut wgpu::CommandEncoder),
+        finish: impl FnOnce(&mut wgpu::CommandEncoder, (&wgpu::Buffer, u64)),
         need_last_logits: bool,
     ) -> usize {
         let n_embd = shared.cfg.n_embd;
@@ -656,8 +644,8 @@ impl LongPrompt {
             }
         }
         if need_last_logits && tokens == all {
-            self.encode(&mut encoder, shared, &self.copy_last, tokens);
-            finish(&mut encoder);
+            let last = (tokens - 1) * n_embd * 4;
+            finish(&mut encoder, (&self.scratch, self.norm + last as u64));
         }
         in_flight.push(&shared.device, queue.submit(Some(encoder.finish())));
         self.in_flight = in_flight;
@@ -898,7 +886,7 @@ pub(super) mod tests {
             for (from, to) in [(0, 600), (600, 633)] {
                 let logits = long.prefill_tokens(&tokens[from..to], from, true).unwrap();
                 assert!(matches!(
-                    long.long_prompt,
+                    *long.long_prompt.lock().unwrap(),
                     crate::gpu_stream::OnDemand::Ready(_)
                 ));
                 check(&logits.unwrap(), &wanted[to - 1], to - 1);

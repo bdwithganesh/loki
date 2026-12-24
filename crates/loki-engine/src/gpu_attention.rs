@@ -5,8 +5,8 @@ use bytemuck::{Pod, Zeroable};
 /// Queries that a workgroup handles at most.
 pub(crate) const QUERIES: usize = 16;
 /// Most parts of the positions of a single token.
-const SPLITS: usize = 256;
-/// Positions per part, up to [`SPLITS`] of them.
+pub(crate) const SPLITS: usize = 256;
+/// Positions per part, up to the most parts.
 const PART: usize = 64;
 
 #[repr(C)]
@@ -57,6 +57,8 @@ pub(crate) struct Bindings {
     pub(crate) source: &'static str,
     /// If the caches may be rings.
     pub(crate) ring: bool,
+    /// Most parts of the positions of a token.
+    pub(crate) splits: usize,
 }
 
 /// If the kernels work for heads of this size and `group` of them per key/value head.
@@ -72,7 +74,7 @@ pub(crate) fn source(head: usize, group: usize, batch: usize, bindings: Bindings
         ("BATCH", batch),
         ("QUERIES", queries),
         ("QUERY_VEC4S", queries.next_multiple_of(4) * head / 4),
-        ("SPLITS", SPLITS),
+        ("SPLITS", bindings.splits),
     ]
     .iter()
     .map(|(name, value)| format!("const {name}: u32 = {value}u;\n"))
@@ -84,9 +86,9 @@ pub(crate) fn source(head: usize, group: usize, batch: usize, bindings: Bindings
     source
 }
 
-/// Parts for a token that attends to `positions`.
-pub(crate) fn parts(positions: usize) -> u32 {
-    let each = 64 * positions.div_ceil(64 * SPLITS).max(PART / 64);
+/// Parts for a token that attends to `positions`, `splits` at most.
+pub(crate) fn parts(positions: usize, splits: usize) -> u32 {
+    let each = 64 * positions.div_ceil(64 * splits).max(PART / 64);
     positions.div_ceil(each) as u32
 }
 

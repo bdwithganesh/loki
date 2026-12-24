@@ -25,6 +25,7 @@ use wgpu::util::DeviceExt;
 use crate::config::{split_rotary_pairs, GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::build_rope_freqs;
 use crate::gpu_attention;
+use crate::gpu_context::{Placement, Resize};
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::OnDemand;
 use crate::kv_page::{KvPagingRequest, KvPagingStats, RestoreKvFailure};
@@ -36,6 +37,7 @@ mod moe_gpu;
 #[path = "gpu_paged.rs"]
 mod paged;
 mod prompt;
+mod rows;
 mod stored;
 
 use moe_gpu::{GpuMoe, MoeRunnerState};
@@ -240,9 +242,11 @@ const BATCH_TILE: usize = 8;
 /// staging readback to `VERIFY_MAX * n_vocab` floats.
 const VERIFY_MAX: usize = crate::planner::GPU_VERIFY_ROWS;
 
-/// Maximum independent rows (sequence slots) in one multi-slot batched decode
-/// step. Equal to one 8-token weight-reuse tile of the batch matvec kernels.
-const MD_MAX_ROWS: usize = 8;
+/// Maximum independent rows (sequence slots) in one multi-slot batched decode step.
+const MD_MAX_ROWS: usize = 32;
+/// Rows that share the weights in the kernels for other formats than the one of the
+/// file.
+const MD_TILE: usize = 8;
 /// Uniform arena stride / binding size for multi-slot decode parameter blocks.
 const MD_PARAM_STRIDE: usize = 256;
 
@@ -273,9 +277,9 @@ fn check_uniform_alignment_bound(uniform_offset_alignment: u32) -> Result<(), St
     Ok(())
 }
 
-/// Logical (non-paged) KV buffer limits. Paged mode never allocates the
-/// logical KV buffer (only the pool/table/staging buffers validated by
-/// `plan_paged_kv`), so these limits must be skipped when paging is enabled.
+/// Limits of the KV buffer of one layer. Paged mode never allocates these buffers
+/// (only the pool/table/staging buffers validated by `plan_paged_kv`), so the limits
+/// must be skipped when paging is enabled.
 fn check_logical_kv_limits(
     kv_words: usize,
     kv_bytes: u64,
@@ -291,24 +295,18 @@ fn check_logical_kv_limits(
                 .to_string(),
         );
     }
-    if kv_bytes > 64 * 1024 * 1024 * 1024 {
-        return Err(format!(
-            "GPU KV cache would need {} MiB; reduce context_size",
-            kv_bytes / (1024 * 1024)
-        ));
-    }
     if kv_bytes > max_buffer {
         return Err(format!(
-            "GPU KV cache needs {} MiB, above max buffer size {} MiB",
+            "GPU KV cache needs {} MiB per layer, above max buffer size {} MiB; reduce context_size",
             kv_bytes / (1024 * 1024),
             max_buffer / (1024 * 1024)
         ));
     }
     Ok(())
 }
-/// Per-row metadata words in the shared `md.meta` buffer: `[0..8)` tokens,
-/// `[8..16)` positions, `[16..24)` per-row KV slot base offsets (u32 words).
-const MD_META_WORDS: usize = 32;
+/// Words in the shared `md.meta` buffer, [`MD_MAX_ROWS`] each: tokens, positions, and
+/// where the slot of a row begins in the KV buffers (u32 words).
+const MD_META_WORDS: usize = 3 * MD_MAX_ROWS;
 /// A slot counts as an active batching peer if it issued a decode step within
 /// this window.
 const COORD_RECENT_WINDOW: Duration = Duration::from_millis(50);
@@ -672,6 +670,7 @@ fn token_count() -> u32 { return state.tokens; }
 fn kv_offset() -> u32 { return state.kv_off / 2u; }
 ",
     ring: false,
+    splits: gpu_attention::SPLITS,
 };
 
 #[derive(Clone, Copy)]
@@ -816,6 +815,8 @@ enum BatchBgKey {
     Copy,
     Weight(usize),
     GateUp(usize, usize),
+    /// The KV buffer of a layer.
+    Kv(usize),
     PagedKv,
 }
 
@@ -967,7 +968,7 @@ struct MdQkNormParams {
     _p1: u32,
 }
 
-/// Multi-slot row-major activation arena layout (`[MD_MAX_ROWS, dim]` per region).
+/// Multi-slot row-major activation arena layout (`[rows, dim]` per region).
 #[derive(Clone, Copy)]
 struct MdLayout {
     x: u32,
@@ -988,7 +989,11 @@ struct MdPipelines {
     rope_kv: Pipeline,
     attn: Pipeline,
     qk_norm: Pipeline,
-    /// One for each combination in [`stored::Kinds`].
+    /// The products for matrices in the format of the file.
+    products: Option<rows::Products>,
+    /// `part` and `join` of `attention.wgsl`, if they fit the model.
+    split_attn: Option<[Pipeline; 2]>,
+    /// One for each combination in [`stored::Kinds`]. Empty with `products`.
     qkv: Vec<Pipeline>,
     gate_up: Vec<Pipeline>,
 }
@@ -996,13 +1001,15 @@ struct MdPipelines {
 #[derive(Clone, Copy)]
 enum MdKind {
     Embed { gx: u32 },
-    Matvec { gx: u32, gy: u32, kernel: usize },
-    Qkv { gx: u32, gy: u32, kernel: usize },
-    GateUp { gx: u32, gy: u32, kernel: usize },
+    Matvec { rows: usize, kernel: usize },
+    Qkv { rows: [usize; 3], kernel: usize },
+    GateUp { rows: usize, kernel: usize },
     RmsNorm { gx_per_token: u32 },
     ResNorm,
     RopeKv { gx_heads: u32 },
     Attn { gx_heads: u32 },
+    AttnPart { kv_heads: u32 },
+    AttnJoin { heads: u32 },
     QkNorm { gx_heads: u32 },
 }
 
@@ -1010,7 +1017,11 @@ impl MdKind {
     fn is_special(self) -> bool {
         matches!(
             self,
-            MdKind::RopeKv { .. } | MdKind::Attn { .. } | MdKind::QkNorm { .. }
+            MdKind::RopeKv { .. }
+                | MdKind::Attn { .. }
+                | MdKind::AttnPart { .. }
+                | MdKind::AttnJoin { .. }
+                | MdKind::QkNorm { .. }
         )
     }
 }
@@ -1018,7 +1029,7 @@ impl MdKind {
 struct MdOp {
     kind: MdKind,
     /// Index into `MdResources::bind_groups` (or `qkv_bgs` for `MdKind::Qkv`;
-    /// unused for special pipelines, which use `MdResources::special_bg`).
+    /// for special pipelines the layer, for `MdResources::special_bgs`).
     bg: usize,
     param_off: u32,
 }
@@ -1035,18 +1046,18 @@ struct MdPlanItem {
 /// parameter arena for all full-GPU sequence slots.
 struct MdResources {
     act: wgpu::Buffer,
-    /// Shared KV pool: `[slot][per-slot KV words]`.
-    kv: wgpu::Buffer,
-    /// Row metadata: `[0..8)` tokens, `[8..16)` positions, `[16..24)` slot KV word offsets.
+    /// KV buffer of each layer: `[slot][KV words of a sequence]`.
+    kv: Vec<wgpu::Buffer>,
+    /// Row metadata, see [`MD_META_WORDS`].
     meta: wgpu::Buffer,
     /// BatchState for the batch kernels (`tokens = active rows`).
     state: wgpu::Buffer,
-    /// Logits readback staging (`MD_MAX_ROWS * n_vocab * 4` bytes).
+    /// Logits readback staging, `n_vocab` floats for each row.
     staging: wgpu::Buffer,
     _params: wgpu::Buffer,
     pipelines: MdPipelines,
-    /// Bind group for the special multi-row shaders (md_bgl).
-    special_bg: wgpu::BindGroup,
+    /// Bind group for the special multi-row shaders of each layer (md_bgl).
+    special_bgs: Vec<wgpu::BindGroup>,
     /// Bind groups for the batched matvec/gate-up/embed/norm kernels (batch_bgl).
     bind_groups: Vec<wgpu::BindGroup>,
     /// Bind groups for the fused multi-row Q/K/V batch kernel (md_qkv_bgl).
@@ -1371,6 +1382,9 @@ pub(crate) struct GpuShared {
     prompt_pipelines: OnceLock<prompt::PromptPipelines>,
     aux: wgpu::Buffer,
     dummy_weight: wgpu::Buffer,
+    /// In the place of the KV buffer for kernels that do not use it. Not
+    /// `dummy_weight`, which they may only read.
+    dummy_kv: wgpu::Buffer,
     weights: Vec<WeightBuffer>,
     weight_index: HashMap<String, usize>,
     layer_aux: Vec<LayerAux>,
@@ -1382,24 +1396,28 @@ pub(crate) struct GpuShared {
     act_layout: ActLayout,
     act_bytes: u64,
     kv_type: KvCacheType,
+    /// Bytes of the KV cache of a sequence.
     kv_bytes: u64,
     /// u32 words per GPU layer: K data, V data, and (int8 only) scale arrays.
     k_layer_words: usize,
     v_layer_words: usize,
     k_scale_layer: usize,
-    v_scale_layer: usize,
     staging_size: u64,
     weight_format: GpuWeightFormat,
     kinds: stored::Kinds,
     first_layer: usize,
     num_layers: usize,
-    /// u32 words per sequence slot in the shared KV pool (per-slot KV size).
-    kv_words: usize,
+    /// u32 words of a sequence in the KV buffer of a layer. Each layer has its own
+    /// buffer, because a GPU only binds a part of its memory at a time (2 GiB here):
+    /// one buffer for all layers of all slots would hardly ever fit.
+    kv_layer_words: usize,
     /// Number of full-GPU sequence slots sharing this context.
     slot_count: usize,
     /// Multi-slot batched decode resources (full-GPU runners with >1 slot and
     /// a shared KV pool that fits GPU buffer limits).
     md: Option<MdResources>,
+    /// For the slots with their caches in `md`.
+    long_prompt: SharedPrompt,
     /// Decode-step coalescing coordinator (present iff `md` is present).
     coord: Option<CoordCore<Vec<f32>>>,
     /// Paged / streamed KV state (present iff KV paging is enabled).
@@ -1407,6 +1425,11 @@ pub(crate) struct GpuShared {
     /// Shared MoE expert cache and routing state (present iff `cfg.is_moe()`).
     moe: Option<GpuMoe>,
 }
+
+/// Buffers for long prompts. Sequences with their caches in one pool share them: the
+/// GPU reads one prompt after the other anyway, and they take 100 MiB for a model with 8
+/// billion weights.
+type SharedPrompt = Arc<Mutex<OnDemand<prompt::LongPrompt>>>;
 
 /// Per-sequence GPU state: KV cache, activation scratch, uniform state and bind groups.
 pub struct GpuRunner {
@@ -1420,12 +1443,12 @@ pub struct GpuRunner {
     prefetch_cmd: Option<(u32, wgpu::CommandBuffer)>,
     shared: Arc<GpuShared>,
     act: wgpu::Buffer,
-    /// Per-runner KV buffer for hybrid / legacy runners; `None` when this
+    /// KV buffer of each layer for hybrid / legacy runners; `None` when this
     /// runner uses the shared multi-slot KV pool in `GpuShared::md`.
-    _kv_own: Option<wgpu::Buffer>,
+    kv_own: Option<Vec<wgpu::Buffer>>,
     slot: usize,
-    /// Word offset of this runner's slot inside the shared KV pool (0 for
-    /// per-runner KV buffers or legacy mode).
+    /// Word offset of this runner's slot inside the shared KV buffer of a layer (0
+    /// for per-runner KV buffers or legacy mode).
     kv_slot_off: u32,
     pos: usize,
     state_buf: wgpu::Buffer,
@@ -1438,7 +1461,7 @@ pub struct GpuRunner {
     post_steps: Vec<Step>,
     out_steps: Vec<Step>,
     batch: Option<BatchRunner>,
-    long_prompt: OnDemand<prompt::LongPrompt>,
+    long_prompt: SharedPrompt,
     moe: Option<MoeRunnerState>,
     logits_cpu: Vec<f32>,
 }
@@ -1607,14 +1630,12 @@ fn row_grid(rows: usize) -> (u32, u32) {
 const SINGLE_MATRICES: stored::Layout = stored::Layout {
     matrices: [4, 6, 7],
     tokens: 1,
+    shape: [1, 32],
 };
 const BATCH_MATRICES: stored::Layout = stored::Layout {
     matrices: [4, 6, 0],
     tokens: BATCH_TILE,
-};
-const MD_MATRICES: stored::Layout = stored::Layout {
-    matrices: [4, 5, 6],
-    tokens: BATCH_TILE,
+    shape: stored::SEVERAL_SHAPE,
 };
 
 /// Rows computed per workgroup by the dense decode matvec/QKV/gate-up kernels
@@ -1950,7 +1971,7 @@ impl GpuShared {
     /// The same for the kernels for short batches.
     fn batch_grid(&self, rows: usize) -> (u32, u32) {
         match self.weight_format {
-            GpuWeightFormat::Auto => row_grid(rows.div_ceil(stored::ROWS)),
+            GpuWeightFormat::Auto => BATCH_MATRICES.grid(&[rows]),
             _ => row_grid(rows),
         }
     }
@@ -1966,36 +1987,38 @@ impl GpuShared {
         div_ceil(lanes, WG)
     }
 
-    /// Word offset of the K data region for GPU layer `idx`.
-    fn k_data_base(&self, idx: usize) -> u32 {
-        (idx * self.k_layer_words) as u32
+    /// Word offset of the K data in the KV buffer of a layer.
+    const K_DATA_BASE: u32 = 0;
+
+    /// Word offset of the V data in the KV buffer of a layer.
+    fn v_data_base(&self) -> u32 {
+        self.k_layer_words as u32
     }
 
-    /// Word offset of the V data region for GPU layer `idx`.
-    fn v_data_base(&self, idx: usize) -> u32 {
-        (self.num_layers * self.k_layer_words + idx * self.v_layer_words) as u32
+    /// Word offsets of the per-head scales in the KV buffer of a layer (int8 only).
+    fn k_scale_base(&self) -> u32 {
+        (self.k_layer_words + self.v_layer_words) as u32
     }
 
-    /// Word offset of the per-head scale regions (int8 only).
-    fn scales_region_start(&self) -> usize {
-        self.num_layers * (self.k_layer_words + self.v_layer_words)
+    fn v_scale_base(&self) -> u32 {
+        self.k_scale_base() + self.k_scale_layer as u32
     }
 
-    fn k_scale_base(&self, idx: usize) -> u32 {
-        (self.scales_region_start() + idx * self.k_scale_layer) as u32
-    }
-
-    fn v_scale_base(&self, idx: usize) -> u32 {
-        (self.scales_region_start()
-            + self.num_layers * self.k_scale_layer
-            + idx * self.v_scale_layer) as u32
+    /// The KV buffers of all layers for `slots` sequences.
+    fn new_kv(&self, label: &str, slots: usize) -> Result<Vec<wgpu::Buffer>, String> {
+        let bytes = (self.kv_layer_words * slots) as u64 * 4;
+        let resize = Resize::begin(&self.device, &self.queue);
+        (0..self.num_layers)
+            .map(|_| resize.allocate(label, bytes, Placement::Vram))
+            .collect::<Result<_, _>>()
+            .map_err(|error| error.to_string())
     }
 
     /// Build per-slot scratch buffers, uniform param arena and bind groups for
     /// batched prompt prefill. Only valid when all layers are on the GPU.
     fn create_batch_runner(
         &self,
-        kv: &wgpu::Buffer,
+        kv: &[wgpu::Buffer],
         decode_act: &wgpu::Buffer,
         slot: usize,
     ) -> Result<BatchRunner, String> {
@@ -2314,14 +2337,14 @@ impl GpuShared {
                     ));
                 }
             } else {
-                let k_base = self.k_data_base(idx);
-                let v_base = self.v_data_base(idx);
+                let k_base = Self::K_DATA_BASE;
+                let v_base = self.v_data_base();
                 let attn_scale = 1.0 / (cfg.key_len as f32).sqrt();
                 if self.kv_type == KvCacheType::Int8 {
                     items.push(push_batch_item(
                         &mut arena,
                         stride,
-                        BatchBgKey::Dummy,
+                        BatchBgKey::Kv(idx),
                         BatchStepKind::Kv {
                             gx: (2 * n_head_kv) as u32,
                         },
@@ -2330,8 +2353,8 @@ impl GpuShared {
                             v_in: layout.v,
                             k_base,
                             v_base,
-                            k_scale_base: self.k_scale_base(idx),
-                            v_scale_base: self.v_scale_base(idx),
+                            k_scale_base: self.k_scale_base(),
+                            v_scale_base: self.v_scale_base(),
                             k_words: (kv_dim / 4) as u32,
                             v_words: (v_dim / 4) as u32,
                             n_head_kv: n_head_kv as u32,
@@ -2348,7 +2371,7 @@ impl GpuShared {
                     items.push(push_batch_item(
                         &mut arena,
                         stride,
-                        BatchBgKey::Dummy,
+                        BatchBgKey::Kv(idx),
                         BatchStepKind::Kv {
                             gx: div_ceil(kv_dim.max(v_dim) / 2, WG),
                         },
@@ -2374,7 +2397,7 @@ impl GpuShared {
                         items.push(push_batch_item(
                             &mut arena,
                             stride,
-                            BatchBgKey::Dummy,
+                            BatchBgKey::Kv(idx),
                             BatchStepKind::Attn {
                                 gx: n_head as u32,
                                 token: t,
@@ -2393,8 +2416,8 @@ impl GpuShared {
                                 score_stride: self.capacity as u32,
                                 scale: attn_scale,
                                 token: t as u32,
-                                k_scale_base: self.k_scale_base(idx),
-                                v_scale_base: self.v_scale_base(idx),
+                                k_scale_base: self.k_scale_base(),
+                                v_scale_base: self.v_scale_base(),
                                 _p0: 0,
                             },
                         ));
@@ -2402,7 +2425,7 @@ impl GpuShared {
                         items.push(push_batch_item(
                             &mut arena,
                             stride,
-                            BatchBgKey::Dummy,
+                            BatchBgKey::Kv(idx),
                             BatchStepKind::Attn {
                                 gx: n_head as u32,
                                 token: t,
@@ -2601,7 +2624,9 @@ impl GpuShared {
         let (ops_embed, ops_pre, layer_ops, router_ops, post_ops, ops_copy, ops_head, bind_groups) = {
             let make_bg = |key: BatchBgKey| -> wgpu::BindGroup {
                 let (act_buf, w1, w2): (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) = match key {
-                    BatchBgKey::Dummy => (&batch_act, &self.dummy_weight, &self.dummy_weight),
+                    BatchBgKey::Dummy | BatchBgKey::Kv(_) => {
+                        (&batch_act, &self.dummy_weight, &self.dummy_weight)
+                    }
                     BatchBgKey::Embed => (&batch_act, &self.weights[self.embed_idx], &batch_tokens),
                     BatchBgKey::Copy => (decode_act, &batch_act, &self.dummy_weight),
                     BatchBgKey::Weight(i) => (&batch_act, &self.weights[i], &self.dummy_weight),
@@ -2624,7 +2649,8 @@ impl GpuShared {
                             .expect("paged KV batch bind group without paged state")
                             .pages
                     }
-                    _ => kv,
+                    BatchBgKey::Kv(layer) => &kv[layer],
+                    _ => &self.dummy_kv,
                 };
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("loki-batch-op"),
@@ -3428,6 +3454,12 @@ impl GpuShared {
             contents: bytemuck::bytes_of(&[0f32; 4]),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let dummy_kv = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-dummy-kv"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
 
         // GPU KV layout (in u32 words):
         //   f16:  K data [layer][pos][kv_head][key_dim/2 words] (packed f16 pairs),
@@ -3456,13 +3488,14 @@ impl GpuShared {
             .checked_add(v_layer_words)
             .and_then(|x| x.checked_add(k_scale_layer + v_scale_layer))
             .ok_or_else(|| "KV cache size overflow".to_string())?;
-        let kv_words = num_layers
-            .checked_mul(per_layer_words)
-            .ok_or_else(|| "KV cache size overflow".to_string())?;
-        let kv_bytes = (kv_words as u64)
+        let layer_bytes = (per_layer_words as u64)
             .checked_mul(4)
             .ok_or_else(|| "KV cache byte size overflow".to_string())?;
-        check_logical_kv_limits(kv_words, kv_bytes, max_buffer, paging.is_some())?;
+        let kv_bytes = layer_bytes
+            .checked_mul(num_layers as u64)
+            .ok_or_else(|| "KV cache byte size overflow".to_string())?;
+        let largest = max_buffer.min(device.limits().max_storage_buffer_binding_size as u64);
+        check_logical_kv_limits(per_layer_words, layer_bytes, largest, paging.is_some())?;
         let paged = match paging {
             Some(req) => Some(paged::PagedKv::new(
                 &device,
@@ -3494,6 +3527,7 @@ impl GpuShared {
             prompt_pipelines: OnceLock::new(),
             aux: aux_buf,
             dummy_weight,
+            dummy_kv,
             weights: weight_buffers,
             weight_index,
             layer_aux,
@@ -3509,7 +3543,6 @@ impl GpuShared {
             k_layer_words,
             v_layer_words,
             k_scale_layer,
-            v_scale_layer,
             staging_size: {
                 // Holds one vocabulary row for decode, or up to VERIFY_MAX rows
                 // for batched speculative verification readback.
@@ -3523,9 +3556,10 @@ impl GpuShared {
             kinds,
             first_layer,
             num_layers,
-            kv_words,
+            kv_layer_words: per_layer_words,
             slot_count: slots.max(1),
             md: None,
+            long_prompt: SharedPrompt::default(),
             coord: None,
             paged,
             moe: None,
@@ -3570,8 +3604,8 @@ impl GpuShared {
 
     /// Enable multi-slot batched decode when this is a full-GPU context with
     /// more than one slot and a shared KV pool fits GPU buffer limits. Any
-    /// failure (or an oversized pool) simply leaves the engine on the legacy
-    /// per-runner KV path.
+    /// failure (or an oversized pool) is reported and leaves the engine on the
+    /// legacy per-runner KV path.
     fn try_enable_md(&mut self) {
         if self.paged.is_some()
             || self.cfg.is_moe()
@@ -3581,25 +3615,14 @@ impl GpuShared {
         {
             return;
         }
-        let Some(total_words) = self.kv_words.checked_mul(self.slot_count) else {
-            return;
-        };
-        if total_words > u32::MAX as usize {
-            return;
-        }
-        let pool_bytes = (total_words as u64).saturating_mul(4);
-        let limits = self.device.limits();
-        if pool_bytes > limits.max_buffer_size
-            || pool_bytes > limits.max_storage_buffer_binding_size as u64
-        {
-            return;
-        }
-        if check_md_param_alignment(limits.min_uniform_buffer_offset_alignment).is_err() {
-            return;
-        }
-        if let Ok(md) = self.build_md_resources() {
-            self.coord = Some(CoordCore::new(self.slot_count));
-            self.md = Some(md);
+        match self.build_md_resources() {
+            Ok(md) => {
+                self.coord = Some(CoordCore::new(self.slot_count));
+                self.md = Some(md);
+            }
+            Err(reason) => {
+                eprintln!("loki: answers at the same time take turns on the GPU: {reason}");
+            }
         }
     }
 
@@ -3626,20 +3649,21 @@ impl GpuShared {
         }
         check_md_param_alignment(limits.min_uniform_buffer_offset_alignment)?;
 
-        let total_words = self
-            .kv_words
+        let layer_words = self
+            .kv_layer_words
             .checked_mul(self.slot_count)
             .ok_or_else(|| "shared KV pool size overflow".to_string())?;
-        if total_words > u32::MAX as usize {
+        if layer_words > u32::MAX as usize {
             return Err("shared KV pool exceeds 32-bit shader addressing".to_string());
         }
-        let kv_pool_bytes = (total_words as u64)
+        let layer_bytes = (layer_words as u64)
             .checked_mul(4)
             .ok_or_else(|| "shared KV pool byte size overflow".to_string())?;
-        if kv_pool_bytes > max_buffer || kv_pool_bytes > max_binding {
+        if layer_bytes > max_buffer || layer_bytes > max_binding {
             return Err(format!(
-                "shared KV pool needs {} MiB, above GPU buffer limits",
-                kv_pool_bytes / (1024 * 1024)
+                "their attention caches need {} MiB per layer, above the GPU's limit of {} MiB",
+                layer_bytes / (1024 * 1024),
+                max_buffer.min(max_binding) / (1024 * 1024)
             ));
         }
 
@@ -3794,38 +3818,39 @@ impl GpuShared {
                     device,
                     layout,
                 });
+            let products = (self.weight_format == GpuWeightFormat::Auto)
+                .then(|| rows::Products::new(&self.kinds, &batch, &qkv));
+            // The kernels for other formats.
+            let own = products.is_none().then_some(&self.kinds);
             MdPipelines {
+                products,
+                split_attn: self.row_attention(&cache),
                 rope_kv: cache.pipeline(
                     "loki-md-rope-kv",
-                    match self.kv_type {
+                    &rows::with_rows(match self.kv_type {
                         KvCacheType::F16 => include_str!("shaders/md_rope_kv.wgsl"),
                         KvCacheType::Int8 => include_str!("shaders/md_rope_kv_i8.wgsl"),
                         KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
-                    },
+                    }),
                 ),
                 attn: cache.pipeline(
                     "loki-md-attn",
-                    match self.kv_type {
+                    &rows::with_rows(match self.kv_type {
                         KvCacheType::F16 => concat!(
                             include_str!("shaders/md_attn.wgsl"),
                             include_str!("shaders/attn_values.wgsl")
                         ),
                         KvCacheType::Int8 => include_str!("shaders/md_attn_i8.wgsl"),
                         KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
-                    },
+                    }),
                 ),
                 qk_norm: cache.pipeline("loki-md-qk-norm", include_str!("shaders/md_qk_norm.wgsl")),
-                qkv: self
-                    .kinds
-                    .qkv
+                qkv: own
                     .iter()
-                    .map(|&kinds| {
-                        let own;
+                    .flat_map(|kinds| &kinds.qkv)
+                    .map(|_| {
                         let source = match self.weight_format {
-                            GpuWeightFormat::Auto => {
-                                own = MD_MATRICES.qkv(kinds);
-                                &own
-                            }
+                            GpuWeightFormat::Auto => unreachable!("they have `products`"),
                             GpuWeightFormat::F16 => include_str!("shaders/md_qkv_batch_f16.wgsl"),
                             GpuWeightFormat::Q8_0 => include_str!("shaders/md_qkv_batch_q8.wgsl"),
                             GpuWeightFormat::F32 => include_str!("shaders/md_qkv_batch_f32.wgsl"),
@@ -3836,17 +3861,12 @@ impl GpuShared {
                 // 256-thread multi-row gate+up+SwiGLU matching solo accumulation
                 // order (the 128-thread prefill tile kernel is not bit-identical
                 // to solo decode, which int8 KV quantization can amplify).
-                gate_up: self
-                    .kinds
-                    .gate_up
+                gate_up: own
                     .iter()
-                    .map(|&kinds| {
-                        let own;
+                    .flat_map(|kinds| &kinds.gate_up)
+                    .map(|_| {
                         let source = match self.weight_format {
-                            GpuWeightFormat::Auto => {
-                                own = BATCH_MATRICES.gate_up(kinds);
-                                &own
-                            }
+                            GpuWeightFormat::Auto => unreachable!("they have `products`"),
                             GpuWeightFormat::F16 => include_str!("shaders/md_gate_up_f16.wgsl"),
                             GpuWeightFormat::Q8_0 => include_str!("shaders/md_gate_up_q8.wgsl"),
                             GpuWeightFormat::F32 => include_str!("shaders/md_gate_up_f32.wgsl"),
@@ -3857,7 +3877,8 @@ impl GpuShared {
             }
         });
 
-        // Row-major activation arena: `[MD_MAX_ROWS, dim]` per region.
+        // Row-major activation arena: `[rows, dim]` per region.
+        let most = self.slot_count.min(MD_MAX_ROWS);
         let mut total_floats: usize = 0;
         let mut alloc = |n: usize| -> Result<u32, String> {
             let off = total_floats;
@@ -3874,19 +3895,23 @@ impl GpuShared {
             a.checked_mul(b)
                 .ok_or_else(|| format!("multi-slot scratch overflow ({what})"))
         };
-        let scores_len = mul(mul(MD_MAX_ROWS, n_head, "scores")?, capacity, "scores")?;
+        let scores_len = if pipelines.split_attn.is_some() {
+            mul(most, self.row_part_floats(), "scores")?
+        } else {
+            mul(mul(most, n_head, "scores")?, capacity, "scores")?
+        };
         let layout = MdLayout {
-            x: alloc(mul(MD_MAX_ROWS, e, "x")?)?,
-            norm: alloc(mul(MD_MAX_ROWS, e, "norm")?)?,
-            q: alloc(mul(MD_MAX_ROWS, q_dim, "q")?)?,
-            k: alloc(mul(MD_MAX_ROWS, kv_dim, "k")?)?,
-            v: alloc(mul(MD_MAX_ROWS, v_dim, "v")?)?,
-            attn: alloc(mul(MD_MAX_ROWS, o_dim, "attn")?)?,
-            attn_out: alloc(mul(MD_MAX_ROWS, e, "attn_out")?)?,
-            ffn_act: alloc(mul(MD_MAX_ROWS, ff, "ffn_act")?)?,
-            ffn_out: alloc(mul(MD_MAX_ROWS, e, "ffn_out")?)?,
+            x: alloc(mul(most, e, "x")?)?,
+            norm: alloc(mul(most, e, "norm")?)?,
+            q: alloc(mul(most, q_dim, "q")?)?,
+            k: alloc(mul(most, kv_dim, "k")?)?,
+            v: alloc(mul(most, v_dim, "v")?)?,
+            attn: alloc(mul(most, o_dim, "attn")?)?,
+            attn_out: alloc(mul(most, e, "attn_out")?)?,
+            ffn_act: alloc(mul(most, ff, "ffn_act")?)?,
+            ffn_out: alloc(mul(most, e, "ffn_out")?)?,
             scores: alloc(scores_len)?,
-            logits: alloc(mul(MD_MAX_ROWS, self.logits_step(), "logits")?)?,
+            logits: alloc(mul(most, self.logits_step(), "logits")?)?,
         };
         let act_bytes = (total_floats as u64)
             .checked_mul(4)
@@ -3905,14 +3930,7 @@ impl GpuShared {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let kv = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("loki-md-kv-pool"),
-            size: kv_pool_bytes,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let kv = self.new_kv("loki-md-kv", self.slot_count)?;
         let meta = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-md-meta"),
             size: (MD_META_WORDS * 4) as u64,
@@ -3925,7 +3943,7 @@ impl GpuShared {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let staging_size = (MD_MAX_ROWS as u64)
+        let staging_size = (most as u64)
             .checked_mul(vocab as u64)
             .and_then(|x| x.checked_mul(4))
             .ok_or_else(|| "multi-slot staging size overflow".to_string())?;
@@ -3990,12 +4008,11 @@ impl GpuShared {
                         .weight_index
                         .get(&key)
                         .ok_or_else(|| format!("missing GPU weight '{key}'"))?;
-                    let (gx, gy) = self.batch_grid(rows);
                     let kernel = self.kinds.of_matrix(wi);
                     items.push(push_md_item(
                         &mut arena,
                         BatchBgKey::Weight(wi),
-                        MdKind::Matvec { gx, gy, kernel },
+                        MdKind::Matvec { rows, kernel },
                         MatvecParams {
                             rows: rows as u32,
                             cols: cols as u32,
@@ -4022,12 +4039,10 @@ impl GpuShared {
                 .weight_index
                 .get(&lp("attn_v.weight"))
                 .ok_or_else(|| format!("missing GPU weight '{}'", lp("attn_v.weight")))?;
-            let (qkv_gx, qkv_gy) = self.batch_grid(q_dim + kv_dim + v_dim);
             items.push(push_md_qkv_item(
                 &mut arena,
                 MdKind::Qkv {
-                    gx: qkv_gx,
-                    gy: qkv_gy,
+                    rows: [q_dim, kv_dim, v_dim],
                     kernel: self.kinds.of_qkv([wi_q, wi_k, wi_v]),
                 },
                 QkvParams {
@@ -4111,8 +4126,8 @@ impl GpuShared {
                     }
                 }
             }
-            let k_base_layer = self.k_data_base(idx);
-            let v_base_layer = self.v_data_base(idx);
+            let k_base_layer = Self::K_DATA_BASE;
+            let v_base_layer = self.v_data_base();
             match self.kv_type {
                 KvCacheType::F32 => {
                     return Err("f32 KV cache is not supported on the GPU backend".to_string())
@@ -4147,35 +4162,60 @@ impl GpuShared {
                             _p2: 0,
                         },
                     ));
-                    items.push(push_md_item(
-                        &mut arena,
-                        BatchBgKey::Dummy,
-                        MdKind::Attn {
-                            gx_heads: n_head as u32,
-                        },
-                        MdAttnParams {
-                            q_off: layout.q,
-                            scores_off: layout.scores,
-                            out_off: layout.attn,
-                            key_dim: cfg.key_len as u32,
-                            value_dim: cfg.value_len as u32,
-                            group_size: cfg.gqa_group() as u32,
-                            k_base_layer,
-                            k_dim: (kv_dim / 2) as u32,
-                            v_base_layer,
-                            v_dim: (v_dim / 2) as u32,
-                            score_stride: capacity as u32,
+                    if pipelines.split_attn.is_some() {
+                        let params = gpu_attention::AttendParams {
+                            q: layout.q / 4,
+                            out: layout.attn / 4,
+                            keys: k_base_layer / 2,
+                            values: v_base_layer / 2,
+                            kv_heads: n_head_kv as u32,
+                            kv_step: (kv_dim / 4) as u32,
                             scale: 1.0 / (cfg.key_len as f32).sqrt(),
-                            q_stride: q_dim as u32,
-                            out_stride: o_dim as u32,
-                            scores_row_stride: (n_head * capacity) as u32,
-                            _p0: 0,
-                            _p1: 0,
-                            _p2: 0,
-                            _p3: 0,
-                            _p4: 0,
-                        },
-                    ));
+                            parts: layout.scores / 4,
+                            span: 0,
+                            window: 0,
+                            start: 0,
+                            tokens: 0,
+                        };
+                        let part = MdKind::AttnPart {
+                            kv_heads: n_head_kv as u32,
+                        };
+                        let join = MdKind::AttnJoin {
+                            heads: n_head as u32,
+                        };
+                        items.push(push_md_item(&mut arena, BatchBgKey::Dummy, part, params));
+                        items.push(push_md_item(&mut arena, BatchBgKey::Dummy, join, params));
+                    } else {
+                        items.push(push_md_item(
+                            &mut arena,
+                            BatchBgKey::Dummy,
+                            MdKind::Attn {
+                                gx_heads: n_head as u32,
+                            },
+                            MdAttnParams {
+                                q_off: layout.q,
+                                scores_off: layout.scores,
+                                out_off: layout.attn,
+                                key_dim: cfg.key_len as u32,
+                                value_dim: cfg.value_len as u32,
+                                group_size: cfg.gqa_group() as u32,
+                                k_base_layer,
+                                k_dim: (kv_dim / 2) as u32,
+                                v_base_layer,
+                                v_dim: (v_dim / 2) as u32,
+                                score_stride: capacity as u32,
+                                scale: 1.0 / (cfg.key_len as f32).sqrt(),
+                                q_stride: q_dim as u32,
+                                out_stride: o_dim as u32,
+                                scores_row_stride: (n_head * capacity) as u32,
+                                _p0: 0,
+                                _p1: 0,
+                                _p2: 0,
+                                _p3: 0,
+                                _p4: 0,
+                            },
+                        ));
+                    }
                 }
                 KvCacheType::Int8 => {
                     items.push(push_md_item(
@@ -4200,8 +4240,8 @@ impl GpuShared {
                             v_stride: v_dim as u32,
                             k_base_layer,
                             v_base_layer,
-                            k_scale_layer_base: self.k_scale_base(idx),
-                            v_scale_layer_base: self.v_scale_base(idx),
+                            k_scale_layer_base: self.k_scale_base(),
+                            v_scale_layer_base: self.v_scale_base(),
                             k_words: (kv_dim / 4) as u32,
                             v_words: (v_dim / 4) as u32,
                             capacity: capacity as u32,
@@ -4230,8 +4270,8 @@ impl GpuShared {
                             v_dim: (v_dim / 4) as u32,
                             score_stride: capacity as u32,
                             scale: 1.0 / (cfg.key_len as f32).sqrt(),
-                            k_scale_layer_base: self.k_scale_base(idx),
-                            v_scale_layer_base: self.v_scale_base(idx),
+                            k_scale_layer_base: self.k_scale_base(),
+                            v_scale_layer_base: self.v_scale_base(),
                             q_stride: q_dim as u32,
                             out_stride: o_dim as u32,
                             scores_row_stride: (n_head * capacity) as u32,
@@ -4273,13 +4313,11 @@ impl GpuShared {
                 .weight_index
                 .get(&lp("ffn_up.weight"))
                 .ok_or_else(|| format!("missing GPU weight '{}'", lp("ffn_up.weight")))?;
-            let (gx, gy) = self.batch_grid(ff);
             items.push(push_md_item(
                 &mut arena,
                 BatchBgKey::GateUp(gate_i, up_i),
                 MdKind::GateUp {
-                    gx,
-                    gy,
+                    rows: ff,
                     kernel: self.kinds.of_gate_up([gate_i, up_i]),
                 },
                 GateUpParams {
@@ -4323,13 +4361,11 @@ impl GpuShared {
             ));
             layer_ops.push(items);
         }
-        let (head_gx, head_gy) = self.batch_grid(vocab);
         let head_item = push_md_item(
             &mut arena,
             BatchBgKey::Weight(self.output_idx),
             MdKind::Matvec {
-                gx: head_gx,
-                gy: head_gy,
+                rows: vocab,
                 kernel: self.kinds.of_matrix(self.output_idx),
             },
             MatvecParams {
@@ -4348,42 +4384,45 @@ impl GpuShared {
             contents: &arena,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let special_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("loki-md-special"),
-            layout: &md_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: act.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.aux.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &params,
-                        offset: 0,
-                        size: NonZeroU64::new(MD_PARAM_STRIDE as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: kv.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: meta.as_entire_binding(),
-                },
-            ],
-        });
+        let special_bg = |kv: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("loki-md-special"),
+                layout: &md_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: act.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.aux.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &params,
+                            offset: 0,
+                            size: NonZeroU64::new(MD_PARAM_STRIDE as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: kv.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: meta.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let special_bgs = kv.iter().map(special_bg).collect();
 
         let mut bg_map: HashMap<BatchBgKey, usize> = HashMap::new();
         let mut bind_groups: Vec<wgpu::BindGroup> = Vec::new();
         let make_bg = |key: BatchBgKey| -> wgpu::BindGroup {
             let (w1, w2): (&wgpu::Buffer, &wgpu::Buffer) = match key {
-                BatchBgKey::Dummy => (&self.dummy_weight, &self.dummy_weight),
+                BatchBgKey::Dummy | BatchBgKey::Kv(_) => (&self.dummy_weight, &self.dummy_weight),
                 BatchBgKey::Embed => (&self.weights[self.embed_idx], &meta),
                 BatchBgKey::Weight(i) => (&self.weights[i], &self.dummy_weight),
                 BatchBgKey::GateUp(i, j) => (&self.weights[i], &self.weights[j]),
@@ -4420,7 +4459,7 @@ impl GpuShared {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: kv.as_entire_binding(),
+                        resource: self.dummy_kv.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
@@ -4430,7 +4469,7 @@ impl GpuShared {
             })
         };
         let mut qkv_specs: Vec<[usize; 3]> = Vec::new();
-        let mut to_ops = |items: Vec<MdPlanItem>| -> Vec<MdOp> {
+        let mut to_ops = |layer: usize, items: Vec<MdPlanItem>| -> Vec<MdOp> {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 let bg = if let Some(weights) = item.qkv_weights {
@@ -4438,7 +4477,7 @@ impl GpuShared {
                     qkv_specs.push(weights);
                     idx
                 } else if item.kind.is_special() {
-                    0
+                    layer
                 } else {
                     match bg_map.get(&item.key) {
                         Some(&idx) => idx,
@@ -4458,13 +4497,13 @@ impl GpuShared {
             }
             out
         };
-        let op_embed = to_ops(vec![embed_item]).pop();
-        let ops_pre = to_ops(vec![pre_item]);
+        let op_embed = to_ops(0, vec![embed_item]).pop();
+        let ops_pre = to_ops(0, vec![pre_item]);
         let mut layers = Vec::with_capacity(layer_ops.len());
-        for items in layer_ops {
-            layers.push(to_ops(items));
+        for (layer, items) in layer_ops.into_iter().enumerate() {
+            layers.push(to_ops(layer, items));
         }
-        let ops_head = to_ops(vec![head_item]);
+        let ops_head = to_ops(0, vec![head_item]);
         let qkv_bgs: Vec<wgpu::BindGroup> = qkv_specs
             .iter()
             .map(|&[wi_q, wi_k, wi_v]| {
@@ -4516,7 +4555,7 @@ impl GpuShared {
             staging,
             _params: params,
             pipelines,
-            special_bg,
+            special_bgs,
             bind_groups,
             qkv_bgs,
             op_embed,
@@ -4533,33 +4572,44 @@ impl GpuShared {
     /// pass for the whole step keeps ordering identical while avoiding
     /// per-pass encode overhead.
     fn encode_md_op<'a>(
+        &'a self,
         pass: &mut wgpu::ComputePass<'a>,
-        batch_pipes: &'a BatchPipelines,
         md: &'a MdResources,
         op: &MdOp,
         rows: usize,
+        parts: u32,
     ) {
+        let batch_pipes = &self.batch_pipelines;
+        let products = md.pipelines.products.as_ref();
+        let split = md.pipelines.split_attn.as_ref();
         let special = op.kind.is_special();
+        let with_tiles = |pipeline: &'a Pipeline, n: usize| {
+            let (gx, gy) = self.batch_grid(n);
+            let pipeline: &wgpu::ComputePipeline = pipeline;
+            (pipeline, gx, gy, div_ceil(rows, MD_TILE))
+        };
         let (pipeline, gx, gy, gz): (&wgpu::ComputePipeline, _, _, _) = match op.kind {
             MdKind::Embed { gx } => (&batch_pipes.embed, gx, rows as u32, 1),
-            MdKind::Matvec { gx, gy, kernel } => (
-                &batch_pipes.matvec[kernel],
-                gx,
-                gy,
-                div_ceil(rows, BATCH_TILE),
-            ),
-            MdKind::Qkv { gx, gy, kernel } => (
-                &md.pipelines.qkv[kernel],
-                gx,
-                gy,
-                div_ceil(rows, BATCH_TILE),
-            ),
-            MdKind::GateUp { gx, gy, kernel } => (
-                &md.pipelines.gate_up[kernel],
-                gx,
-                gy,
-                div_ceil(rows, BATCH_TILE),
-            ),
+            MdKind::Matvec { rows: n, kernel } => match products {
+                Some(products) => products.matvec(kernel, n, rows),
+                None => with_tiles(&batch_pipes.matvec[kernel], n),
+            },
+            MdKind::Qkv { rows: n, kernel } => match products {
+                Some(products) => products.qkv(kernel, n, rows),
+                None => with_tiles(&md.pipelines.qkv[kernel], n.iter().sum()),
+            },
+            MdKind::GateUp { rows: n, kernel } => match products {
+                Some(products) => products.gate_up(kernel, n, rows),
+                None => with_tiles(&md.pipelines.gate_up[kernel], n),
+            },
+            MdKind::AttnPart { kv_heads } => {
+                let [part, _] = split.expect("planned with these kernels");
+                (part, kv_heads, parts, rows as u32)
+            }
+            MdKind::AttnJoin { heads } => {
+                let [_, join] = split.expect("planned with these kernels");
+                (join, heads, 1, rows as u32)
+            }
             MdKind::RmsNorm { gx_per_token } => (
                 &batch_pipes.rmsnorm,
                 (rows as u32).saturating_mul(gx_per_token),
@@ -4574,7 +4624,7 @@ impl GpuShared {
         pass.set_pipeline(pipeline);
         let bg = match op.kind {
             MdKind::Qkv { .. } => &md.qkv_bgs[op.bg],
-            _ if special => &md.special_bg,
+            _ if special => &md.special_bgs[op.bg],
             _ => &md.bind_groups[op.bg],
         };
         pass.set_bind_group(0, bg, &[op.param_off]);
@@ -4607,15 +4657,16 @@ impl GpuShared {
         }
     }
 
-    /// Read `rows` logits rows from the multi-slot staging buffer, applying
-    /// logit scale / softcap to each row.
-    fn read_md_logits(&self, md: &MdResources, rows: usize) -> Result<Vec<f32>, String> {
+    /// Read a row of logits for each of `wanted` from the multi-slot staging buffer,
+    /// applying logit scale / softcap. Rows that are not wanted stay empty.
+    fn read_md_logits(&self, md: &MdResources, wanted: &[bool]) -> Result<Vec<Vec<f32>>, String> {
+        let rows = wanted.len();
         let n_vocab = self.cfg.n_vocab;
         let floats = rows
             .checked_mul(n_vocab)
             .ok_or_else(|| "multi-slot logits overflow".to_string())?;
         let bytes = (floats * 4) as u64;
-        if bytes > (MD_MAX_ROWS * n_vocab * 4) as u64 {
+        if bytes > md.staging.size() {
             return Err("multi-slot logits readback exceeds staging".to_string());
         }
         let (tx, rx) = mpsc::channel();
@@ -4629,27 +4680,30 @@ impl GpuShared {
             .recv()
             .map_err(|_| "GPU logits map callback dropped".to_string())?;
         res.map_err(|e| format!("GPU logits map failed: {e}"))?;
-        let mut out: Vec<f32> = vec![0.0; floats];
-        {
-            let _unmap = ReadbackUnmap {
-                buffer: &md.staging,
-            };
-            let slice = md.staging.slice(..bytes);
-            let data = slice.get_mapped_range();
-            let vals: &[f32] = bytemuck::cast_slice(&data[..bytes as usize]);
-            out.copy_from_slice(vals);
-        }
-        if let Some(s) = self.cfg.logit_scale {
-            for l in out.iter_mut() {
-                *l *= s;
+        let _unmap = ReadbackUnmap {
+            buffer: &md.staging,
+        };
+        let data = md.staging.slice(..bytes).get_mapped_range();
+        let all: &[f32] = bytemuck::cast_slice(&data[..bytes as usize]);
+        // Megabytes for each row, so every one gets a thread.
+        let read = |(row, &wanted): (&[f32], &bool)| {
+            if !wanted {
+                return Vec::new();
             }
-        }
-        if let Some(cap) = self.cfg.final_logit_softcap {
-            for l in out.iter_mut() {
-                *l = cap * (*l / cap).tanh();
+            let mut out = row.to_vec();
+            if let Some(s) = self.cfg.logit_scale {
+                for l in out.iter_mut() {
+                    *l *= s;
+                }
             }
-        }
-        Ok(out)
+            if let Some(cap) = self.cfg.final_logit_softcap {
+                for l in out.iter_mut() {
+                    *l = cap * (*l / cap).tanh();
+                }
+            }
+            out
+        };
+        Ok(all.par_chunks(n_vocab).zip(wanted).map(read).collect())
     }
 
     /// Execute one multi-slot batched decode step for `reqs` (2..=MD_MAX_ROWS
@@ -4664,7 +4718,7 @@ impl GpuShared {
             .as_ref()
             .ok_or_else(|| "multi-slot decode state missing".to_string())?;
         let rows = reqs.len();
-        if rows == 0 || rows > MD_MAX_ROWS {
+        if rows == 0 || rows > MD_MAX_ROWS.min(self.slot_count) {
             return Err(format!("invalid multi-slot batch size {rows}"));
         }
         let mut meta = [0u32; MD_META_WORDS];
@@ -4684,10 +4738,12 @@ impl GpuShared {
             meta[i] = req.token;
             meta[MD_MAX_ROWS + i] = req.pos as u32;
             let off = (*slot as u32)
-                .checked_mul(self.kv_words as u32)
+                .checked_mul(self.kv_layer_words as u32)
                 .ok_or_else(|| "slot KV offset overflow".to_string())?;
             meta[2 * MD_MAX_ROWS + i] = off;
         }
+        let longest = reqs.iter().map(|(_, req)| req.pos + 1).max();
+        let parts = rows::parts(longest.unwrap_or(1));
         self.queue
             .write_buffer(&md.meta, 0, bytemuck::cast_slice(&meta));
         let state = BatchState {
@@ -4709,33 +4765,25 @@ impl GpuShared {
                 timestamp_writes: None,
             });
             if let Some(op) = &md.op_embed {
-                Self::encode_md_op(&mut pass, &self.batch_pipelines, md, op, rows);
+                self.encode_md_op(&mut pass, md, op, rows, parts);
             }
             for op in &md.ops_pre {
-                Self::encode_md_op(&mut pass, &self.batch_pipelines, md, op, rows);
+                self.encode_md_op(&mut pass, md, op, rows, parts);
             }
             for layer in &md.layers {
                 for op in layer {
-                    Self::encode_md_op(&mut pass, &self.batch_pipelines, md, op, rows);
+                    self.encode_md_op(&mut pass, md, op, rows, parts);
                 }
             }
             for op in &md.ops_head {
-                Self::encode_md_op(&mut pass, &self.batch_pipelines, md, op, rows);
+                self.encode_md_op(&mut pass, md, op, rows, parts);
             }
         }
-        let n_vocab = self.cfg.n_vocab;
         self.copy_logits(&mut encoder, (&md.act, md.logits_off), &md.staging, rows);
         self.queue.submit(Some(encoder.finish()));
-        let all = self.read_md_logits(md, rows)?;
-        let mut out = Vec::with_capacity(rows);
-        for (i, (_, req)) in reqs.iter().enumerate() {
-            if req.need_logits {
-                out.push(Ok(all[i * n_vocab..(i + 1) * n_vocab].to_vec()));
-            } else {
-                out.push(Ok(Vec::new()));
-            }
-        }
-        Ok(out)
+        let wanted: Vec<bool> = reqs.iter().map(|(_, req)| req.need_logits).collect();
+        let logits = self.read_md_logits(md, &wanted)?;
+        Ok(logits.into_iter().map(Ok).collect())
     }
 
     /// Decode step for a full-GPU runner when peer slots are recently active:
@@ -4837,27 +4885,18 @@ impl GpuShared {
             (None, 0u32)
         } else if self.md.is_some() {
             let off = (slot as u32)
-                .checked_mul(self.kv_words as u32)
+                .checked_mul(self.kv_layer_words as u32)
                 .ok_or_else(|| "slot KV offset overflow".to_string())?;
             (None, off)
         } else {
-            let kv = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("loki-kv"),
-                size: self.kv_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            (Some(kv), 0u32)
+            (Some(self.new_kv("loki-kv", 1)?), 0u32)
         };
-        let kv_ref: &wgpu::Buffer = if let Some(paged) = self.paged.as_ref() {
-            &paged.pages
-        } else {
-            match &kv_own {
-                Some(buf) => buf,
-                None => &self.md.as_ref().unwrap().kv,
-            }
+        let pooled = kv_own.is_none();
+        // Empty if the cache is in pages.
+        let kv: &[wgpu::Buffer] = match (&kv_own, &self.md) {
+            (Some(own), _) => own,
+            (None, Some(md)) => &md.kv,
+            (None, None) => &[],
         };
         let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-state"),
@@ -4878,7 +4917,10 @@ impl GpuShared {
             act: &act,
             aux,
             state: &state_buf,
-            kv: kv_ref,
+            kv: self
+                .paged
+                .as_ref()
+                .map_or(&self.dummy_kv, |paged| &paged.pages),
             dummy: dummy_weight,
             page_table: self.paged.as_ref().map(|p| &p.table),
             params: Vec::new(),
@@ -5094,8 +5136,9 @@ impl GpuShared {
                     },
                 ));
             } else {
-                let k_base = self.k_data_base(idx) + kv_slot_off;
-                let v_base = self.v_data_base(idx) + kv_slot_off;
+                builder.kv = &kv[idx];
+                let k_base = Self::K_DATA_BASE + kv_slot_off;
+                let v_base = self.v_data_base() + kv_slot_off;
                 // Fused RoPE + KV-cache store: one workgroup per head.
                 if int8_kv {
                     steps.push(builder.push(
@@ -5115,8 +5158,8 @@ impl GpuShared {
                             v_in: act_layout.v,
                             k_base,
                             v_base,
-                            k_scale_base: self.k_scale_base(idx) + kv_slot_off,
-                            v_scale_base: self.v_scale_base(idx) + kv_slot_off,
+                            k_scale_base: self.k_scale_base() + kv_slot_off,
+                            v_scale_base: self.v_scale_base() + kv_slot_off,
                             k_words: kv_dim_u / 4,
                             v_words: v_dim_u / 4,
                             capacity: capacity as u32,
@@ -5142,8 +5185,8 @@ impl GpuShared {
                             v_dim: v_dim_u / 4,
                             score_stride: scores_stride,
                             scale: attn_scale,
-                            k_scale_base: self.k_scale_base(idx) + kv_slot_off,
-                            v_scale_base: self.v_scale_base(idx) + kv_slot_off,
+                            k_scale_base: self.k_scale_base() + kv_slot_off,
+                            v_scale_base: self.v_scale_base() + kv_slot_off,
                             _p0: 0,
                             _p1: 0,
                         },
@@ -5370,7 +5413,7 @@ impl GpuShared {
         ));
         let params_keepalive = builder.params;
         let batch = if first_layer == 0 {
-            Some(self.create_batch_runner(kv_ref, &act, slot)?)
+            Some(self.create_batch_runner(kv, &act, slot)?)
         } else {
             None
         };
@@ -5396,7 +5439,7 @@ impl GpuShared {
             prefetch_cmd: None,
             shared: Arc::clone(self),
             act,
-            _kv_own: kv_own,
+            kv_own,
             slot,
             kv_slot_off,
             pos: 0,
@@ -5409,7 +5452,10 @@ impl GpuShared {
             post_steps,
             out_steps,
             batch,
-            long_prompt: OnDemand::default(),
+            long_prompt: match pooled {
+                true => Arc::clone(&self.long_prompt),
+                false => SharedPrompt::default(),
+            },
             moe,
             logits_cpu: Vec::new(),
         })
@@ -5467,6 +5513,18 @@ impl GpuRunner {
         self.shared.kv_type
     }
 
+    /// The KV buffers of the layers, with those of other slots in them if there is a
+    /// shared pool.
+    fn kv_layers(&self) -> Result<&[wgpu::Buffer], EngineError> {
+        match (&self.kv_own, &self.shared.md) {
+            (Some(own), _) => Ok(own),
+            (None, Some(md)) => Ok(&md.kv),
+            (None, None) => Err(EngineError::Inference(
+                "this sequence has no attention cache of its own on the GPU".to_string(),
+            )),
+        }
+    }
+
     /// Export cached KV rows `0..rows` for the GPU-resident layers in the
     /// canonical snapshot layout (see `slot_cache`): per layer `[K rows][V
     /// rows]`, plus `[K scales][V scales]` (head-major `[kv_head][pos]`) for
@@ -5480,18 +5538,7 @@ impl GpuRunner {
         let shared = &self.shared;
         let cfg = &shared.cfg;
         let capacity = shared.capacity;
-        let kv_buf = match &self._kv_own {
-            Some(buf) => buf,
-            None => {
-                let md = shared.md.as_ref().ok_or_else(|| {
-                    EngineError::Inference(
-                        "GPU KV snapshot failed: runner has no private KV buffer and the shared KV pool is missing"
-                            .to_string(),
-                    )
-                })?;
-                &md.kv
-            }
-        };
+        let kv = self.kv_layers()?;
         let slot_off = u64::from(self.kv_slot_off);
         if rows > capacity {
             return Err(EngineError::InvalidSnapshot(format!(
@@ -5534,9 +5581,10 @@ impl GpuRunner {
                 label: Some("loki-kv-snapshot"),
             });
         for idx in 0..shared.num_layers {
+            let kv_buf = &kv[idx];
             let dst_layer = idx * layer_bytes;
-            let k_src = (u64::from(shared.k_data_base(idx)) + slot_off) * 4;
-            let v_src = (u64::from(shared.v_data_base(idx)) + slot_off) * 4;
+            let k_src = (u64::from(GpuShared::K_DATA_BASE) + slot_off) * 4;
+            let v_src = (u64::from(shared.v_data_base()) + slot_off) * 4;
             encoder.copy_buffer_to_buffer(
                 kv_buf,
                 k_src,
@@ -5557,11 +5605,9 @@ impl GpuRunner {
                 let vs_dst = ks_dst + nh * head_bytes;
                 for h in 0..nh {
                     let src_k =
-                        (u64::from(shared.k_scale_base(idx)) + slot_off + (h * capacity) as u64)
-                            * 4;
+                        (u64::from(shared.k_scale_base()) + slot_off + (h * capacity) as u64) * 4;
                     let src_v =
-                        (u64::from(shared.v_scale_base(idx)) + slot_off + (h * capacity) as u64)
-                            * 4;
+                        (u64::from(shared.v_scale_base()) + slot_off + (h * capacity) as u64) * 4;
                     encoder.copy_buffer_to_buffer(
                         kv_buf,
                         src_k,
@@ -5651,18 +5697,7 @@ impl GpuRunner {
         let shared = &self.shared;
         let cfg = &shared.cfg;
         let capacity = shared.capacity;
-        let kv_buf = match &self._kv_own {
-            Some(buf) => buf,
-            None => {
-                let md = shared.md.as_ref().ok_or_else(|| {
-                    EngineError::Inference(
-                        "GPU KV restore failed: runner has no private KV buffer and the shared KV pool is missing"
-                            .to_string(),
-                    )
-                })?;
-                &md.kv
-            }
-        };
+        let kv = self.kv_layers()?;
         let slot_off = u64::from(self.kv_slot_off);
         if rows > capacity {
             return Err(EngineError::InvalidSnapshot(format!(
@@ -5698,8 +5733,9 @@ impl GpuRunner {
         let v_bytes = rows * v_row_bytes;
         for idx in 0..shared.num_layers {
             let base = idx * layer_bytes;
-            let k_dst = (u64::from(shared.k_data_base(idx)) + slot_off) * 4;
-            let v_dst = (u64::from(shared.v_data_base(idx)) + slot_off) * 4;
+            let kv_buf = &kv[idx];
+            let k_dst = (u64::from(GpuShared::K_DATA_BASE) + slot_off) * 4;
+            let v_dst = (u64::from(shared.v_data_base()) + slot_off) * 4;
             shared
                 .queue
                 .write_buffer(kv_buf, k_dst, &payload[base..base + k_bytes]);
@@ -5714,11 +5750,9 @@ impl GpuRunner {
                 let vs_src = ks_src + nh * head_bytes;
                 for h in 0..nh {
                     let k_scale_dst =
-                        (u64::from(shared.k_scale_base(idx)) + slot_off + (h * capacity) as u64)
-                            * 4;
+                        (u64::from(shared.k_scale_base()) + slot_off + (h * capacity) as u64) * 4;
                     let v_scale_dst =
-                        (u64::from(shared.v_scale_base(idx)) + slot_off + (h * capacity) as u64)
-                            * 4;
+                        (u64::from(shared.v_scale_base()) + slot_off + (h * capacity) as u64) * 4;
                     shared.queue.write_buffer(
                         kv_buf,
                         k_scale_dst,
@@ -5741,7 +5775,7 @@ impl GpuRunner {
     /// Parts of the attention for the token at `pos`, see [`gpu_attention::parts`].
     fn attention_parts(&self, pos: usize) -> u32 {
         match self.shared.pipelines.split_attn {
-            Some(_) => gpu_attention::parts(pos + 1),
+            Some(_) => gpu_attention::parts(pos + 1, gpu_attention::SPLITS),
             None => 1,
         }
     }
@@ -6844,16 +6878,21 @@ impl GpuRunner {
         let Some((fewest, most)) = shared.long_prompt_range() else {
             return Ok(None);
         };
-        let kv = match (&self._kv_own, &shared.md) {
-            (Some(kv), _) => kv,
+        let kv: &[wgpu::Buffer] = match (&self.kv_own, &shared.md) {
+            (Some(own), _) => own,
             (None, Some(md)) => &md.kv,
             (None, None) => return Ok(None),
         };
-        let new = |tokens| shared.long_prompt(kv, &self.act, tokens);
-        let Some(long) = self.long_prompt.get(fewest, most, new) else {
+        let new = |tokens| shared.long_prompt(kv, tokens);
+        let long_prompt = Arc::clone(&self.long_prompt);
+        let mut long_prompt = long_prompt.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(long) = long_prompt.get(fewest, most, new) else {
             return Ok(None);
         };
-        let finish = |encoder: &mut wgpu::CommandEncoder| {
+        let finish = |encoder: &mut wgpu::CommandEncoder, (last, at): (&wgpu::Buffer, u64)| {
+            let to = u64::from(shared.act_layout.norm) * 4;
+            let bytes = (shared.cfg.n_embd * 4) as u64;
+            encoder.copy_buffer_to_buffer(last, at, &self.act, to, bytes);
             for step in &self.out_steps {
                 Self::encode_step(encoder, &shared, step, 1);
             }
@@ -6863,6 +6902,7 @@ impl GpuRunner {
         };
         let kv_off = self.kv_slot_off;
         let count = long.run(&shared, input, pos, kv_off, finish, need_last_logits);
+        drop(long_prompt);
         self.pos = pos + count;
         if need_last_logits && count == tokens {
             self.read_logits()?;
@@ -8038,7 +8078,7 @@ mod tests {
         let mut runner = shared.create_runner(0).unwrap();
         // The paged runners use the kernels for short batches, which add in another
         // order.
-        runner.long_prompt = OnDemand::Failed;
+        runner.long_prompt = Arc::new(Mutex::new(OnDemand::Failed));
         let prefill = runner.prefill_tokens(prompt, 0, true).unwrap().unwrap();
         let mut decode_logits = Vec::with_capacity(decode.len());
         for (i, &tok) in decode.iter().enumerate() {
@@ -8297,7 +8337,7 @@ mod tests {
             None,
         );
         let mut reference = ref_shared.create_runner(0).unwrap();
-        reference.long_prompt = OnDemand::Failed;
+        reference.long_prompt = Arc::new(Mutex::new(OnDemand::Failed));
         let ref_prefill = reference.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
         let ref_verify = reference.verify_tokens(&verify_toks, 40).unwrap();
         reference.rewind(43);
@@ -8564,16 +8604,12 @@ mod tests {
         let err = check_logical_kv_limits(kv_words, kv_bytes, max_buffer, false).unwrap_err();
         assert!(err.contains("above max buffer"), "{err}");
 
-        // > 32-bit shader word addressing and > 64 GiB logical KV: paging skips
-        // both logical-buffer checks while non-paged still rejects.
+        // > 32-bit shader word addressing: paging skips the check while non-paged
+        // still rejects.
         let too_many_words = u32::MAX as usize + 1;
         assert!(check_logical_kv_limits(too_many_words, 1024, max_buffer, true).is_ok());
         let err = check_logical_kv_limits(too_many_words, 1024, max_buffer, false).unwrap_err();
         assert!(err.contains("32-bit"), "{err}");
-        let huge_bytes = 65u64 * 1024 * 1024 * 1024;
-        assert!(check_logical_kv_limits(1024, huge_bytes, u64::MAX / 2, true).is_ok());
-        let err = check_logical_kv_limits(1024, huge_bytes, u64::MAX / 2, false).unwrap_err();
-        assert!(err.contains("would need"), "{err}");
     }
 
     #[test]
