@@ -12,8 +12,8 @@ when a conversation gets longer. After it, the memory is given back.
    cache is copied; nothing is computed again.
 2. As long as there is video memory left, the larger cache goes there. After that it
    goes into main memory that the GPU can reach, which is slower but does not fail.
-3. LOKI always leaves 4 GiB of main memory to other programs. A conversation that
-   needs more ends with a clear error, and the server keeps running.
+3. LOKI leaves an eighth of the main memory, 4 GiB at most, to other programs. A
+   conversation that needs more ends with a clear error, and the server keeps running.
 
 Llama, Mistral, Qwen2, Qwen3 and other standard models have a cache of a fixed size.
 They get as many positions of their trained context as fit into spare memory without

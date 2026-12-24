@@ -5506,8 +5506,9 @@ mod tests {
             Ok(_) => panic!("oversized capacity must be rejected"),
             Err(e) => e.to_string(),
         };
+        // Which limit is met first depends on the GPU.
         assert!(
-            err.contains("storage buffer limit") || err.contains("buffer"),
+            err.contains("buffer") || err.contains("VRAM budget"),
             "{err}"
         );
         let err = match DeepSeekV41GpuShared::new(

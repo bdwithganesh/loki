@@ -1376,6 +1376,9 @@ fn engine_load_options_generation_and_prompt_cache_fallback() {
         let (gpu_tokens, gpu_reason) = run_greedy(&auto_engine, &prompt, golden_greedy.len());
         assert_eq!(gpu_tokens, golden_greedy);
         assert_eq!(gpu_reason, FinishReason::Length);
+    } else if let Some(reason) = loki_engine::gpu_choice::slower_than_the_processor() {
+        // A GPU without memory of its own that is slower than the cores or fails.
+        assert_eq!(auto_backend, "cpu (muse-glimmer)", "{reason}");
     } else {
         assert_eq!(
             auto_backend,
