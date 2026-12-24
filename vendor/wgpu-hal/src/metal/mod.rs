@@ -35,6 +35,7 @@ use std::{
 use arrayvec::ArrayVec;
 use bitflags::bitflags;
 use metal::foreign_types::ForeignTypeRef as _;
+use objc::{msg_send, sel, sel_impl};
 use parking_lot::{Mutex, RwLock};
 
 #[derive(Clone, Debug)]
@@ -372,7 +373,18 @@ unsafe impl Sync for SurfaceTexture {}
 /// LOKI: remember that a command buffer ended with an error. Metal counts it as completed.
 fn note_failure(cmd_buf: &metal::CommandBufferRef, failed: &atomic::AtomicBool) {
     if cmd_buf.status() == metal::MTLCommandBufferStatus::Error {
-        log::error!("a command buffer ended with an error");
+        let reason = unsafe {
+            let error: *mut objc::runtime::Object = msg_send![cmd_buf, error];
+            let text: *mut objc::runtime::Object = msg_send![error, localizedDescription];
+            let text: *const std::os::raw::c_char = msg_send![text, UTF8String];
+            // Messages to nil return nil.
+            if text.is_null() {
+                "no reason given".into()
+            } else {
+                std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned()
+            }
+        };
+        log::error!("a command buffer ended with an error: {reason}");
         failed.store(true, atomic::Ordering::Release);
     }
 }

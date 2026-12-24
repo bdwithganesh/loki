@@ -7,7 +7,7 @@
 //! `--device auto` therefore lets both multiply the same matrix before it decides.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 use loki_gguf::GgmlType;
@@ -23,6 +23,8 @@ const TOKENS: usize = 64;
 const PRODUCTS: f64 = (ROWS * COLS * TOKENS) as f64;
 /// Long enough for both to raise their clocks.
 const TIME: Duration = Duration::from_millis(80);
+/// A GPU that needs longer for a single product is of no use. Virtual ones take minutes.
+const LIMIT: Duration = Duration::from_secs(2);
 
 const BINDINGS: &str = "
 @group(0) @binding(1) var<storage, read> B0: array<vec4<u32>>;
@@ -41,15 +43,15 @@ pub fn slower_than_the_processor() -> Option<&'static str> {
             return None;
         }
         let weights = weights();
-        // `wgpu` panics if the GPU gives up.
-        let gpu = catch_unwind(AssertUnwindSafe(|| gpu_speed(&adapter, &weights)));
-        let Ok(gpu) = gpu else {
-            return Some(format!(
-                "{} failed to multiply a matrix; --device gpu uses it anyway",
-                info.name
-            ));
+        let gpu = match gpu_speed(&adapter, &weights) {
+            Ok(speed) => speed,
+            Err(problem) => {
+                return Some(format!(
+                    "{} {problem}; --device gpu uses it anyway",
+                    info.name
+                ))
+            }
         };
-        let gpu = gpu?;
         let cpu = cpu_speed(&weights)?;
         (cpu > gpu).then(|| {
             format!(
@@ -125,7 +127,15 @@ fn cpu_speed(weights: &[u8]) -> Option<f64> {
     })
 }
 
-fn gpu_speed(adapter: &wgpu::Adapter, weights: &[u8]) -> Option<f64> {
+/// Products per second, or what is wrong with the GPU.
+fn gpu_speed(adapter: &wgpu::Adapter, weights: &[u8]) -> Result<f64, &'static str> {
+    // `wgpu` panics if the GPU gives up.
+    catch_unwind(AssertUnwindSafe(|| measure_gpu(adapter, weights)))
+        .unwrap_or(None)
+        .ok_or("failed to multiply a matrix in time")
+}
+
+fn measure_gpu(adapter: &wgpu::Adapter, weights: &[u8]) -> Option<f64> {
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("loki-choice"),
         required_features: wgpu::Features::empty(),
@@ -190,7 +200,7 @@ fn gpu_speed(adapter: &wgpu::Adapter, weights: &[u8]) -> Option<f64> {
     const LONG: Duration = Duration::from_millis(10);
     let mut times = 1;
     let (x, y, z) = groups.grid(TOKENS, ROWS, 1);
-    best(|| {
+    let speed = best(|| {
         let mut encoder = device.create_command_encoder(&Default::default());
         for _ in 0..times {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -200,13 +210,27 @@ fn gpu_speed(adapter: &wgpu::Adapter, weights: &[u8]) -> Option<f64> {
         }
         let start = Instant::now();
         queue.submit(Some(encoder.finish()));
-        let _ = device.poll(wgpu::Maintain::Wait);
+        let (done, finished) = mpsc::channel();
+        queue.on_submitted_work_done(move || {
+            let _ = done.send(());
+        });
+        while finished.try_recv().is_err() {
+            if start.elapsed() > LIMIT {
+                return None;
+            }
+            let _ = device.poll(wgpu::Maintain::Poll);
+        }
         let one = start.elapsed() / times;
         if one < LONG {
             times = MOST;
         }
         Some(one)
-    })
+    });
+    if speed.is_none() {
+        // Dropping it would wait for the GPU.
+        std::mem::forget(device);
+    }
+    speed
 }
 
 #[cfg(test)]
@@ -222,7 +246,15 @@ mod tests {
             eprintln!("no GPU, skipped");
             return;
         };
-        let gpu = gpu_speed(&adapter, &weights).unwrap();
+        let gpu = match gpu_speed(&adapter, &weights) {
+            Ok(speed) => speed,
+            // Such as the virtual GPU of a macOS runner.
+            Err(problem) if info.device_type != "DiscreteGpu" => {
+                eprintln!("{} {problem}", info.name);
+                return;
+            }
+            Err(problem) => panic!("{} {problem}", info.name),
+        };
         assert!(gpu.is_finite() && gpu > 0.0);
         eprintln!(
             "processor {:.3} T/s, {} {:.3} T/s",
