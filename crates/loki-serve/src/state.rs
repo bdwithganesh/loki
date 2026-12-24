@@ -37,6 +37,7 @@ pub struct ServerConfig {
     pub model_alias: Option<String>,
     pub context_size: Option<usize>,
     pub api_key: Option<String>,
+    /// Slots, or 0 for as many as the model leaves room for.
     pub max_concurrency: usize,
     pub device: Device,
     pub gpu_weights: GpuWeightFormat,
@@ -134,7 +135,7 @@ impl ServerConfig {
             api_key: None,
             max_concurrency: 1,
             device: Device::Auto,
-            gpu_weights: GpuWeightFormat::F16,
+            gpu_weights: GpuWeightFormat::Auto,
             gpu_layers: GpuLayers::All,
             kv_type: KvCacheType::F16,
             vram_budget_mib: None,
@@ -316,7 +317,7 @@ impl AppState {
                 }),
                 last_stats: Mutex::new(None),
                 admission: tokio::sync::Mutex::new(()),
-                slot_semaphore: Arc::new(tokio::sync::Semaphore::new(config_slots.max(1))),
+                slot_semaphore: Arc::new(tokio::sync::Semaphore::new(config_slots)),
                 waiting: AtomicUsize::new(0),
                 failures_in_a_row: AtomicU64::new(0),
             }),
@@ -357,6 +358,9 @@ impl AppState {
         }
         if let Ok(mut s) = self.inner.slot.lock() {
             s.model_alias = alias;
+        }
+        if self.inner.config.max_concurrency == 0 {
+            self.inner.slot_semaphore.add_permits(engine.max_slots());
         }
         if let Ok(mut g) = self.inner.engine.write() {
             *g = Some(engine);
@@ -414,8 +418,11 @@ impl AppState {
         }
     }
 
+    /// Slots of the engine or, before it is there, the configured ones.
     pub fn max_concurrency(&self) -> usize {
-        self.inner.config.max_concurrency.max(1)
+        self.with_engine(Engine::max_slots)
+            .unwrap_or(self.inner.config.max_concurrency)
+            .max(1)
     }
 
     pub fn api_key(&self) -> Option<&str> {
@@ -611,7 +618,7 @@ impl AppState {
             c.predicted_nanos_total.load(Ordering::Relaxed),
             c.decode_rounds_total.load(Ordering::Relaxed),
             self.inner.active.load(Ordering::Relaxed) as u64,
-            self.inner.config.max_concurrency.max(1) as u64,
+            self.max_concurrency() as u64,
         )
     }
 }
@@ -639,7 +646,7 @@ pub fn spawn_model_load(
     device: Device,
 ) -> tokio::sync::oneshot::Receiver<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let max_slots = state.max_concurrency();
+    let max_slots = state.config().max_concurrency;
     tokio::task::spawn_blocking(move || {
         let options = EngineOptions {
             context_size,

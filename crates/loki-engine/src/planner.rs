@@ -19,7 +19,7 @@
 //! All math lives in [`plan_from_components`] so it can be tested with
 //! synthetic sizes without a GPU or a GGUF file.
 
-use loki_gguf::{GgufFile, TensorInfo};
+use loki_gguf::{GgmlType, GgufFile, TensorInfo};
 
 use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat};
 use crate::moe_cache::{ExpertSlotLayout, ExpertStorageMode, MOE_RAW_TABLES_BYTES};
@@ -104,6 +104,75 @@ pub fn budget_bytes_from_mib(mib: u64) -> Result<u64, EngineError> {
         .ok_or_else(|| EngineError::Inference(format!("VRAM budget {mib} MiB is too large")))
 }
 
+/// Name of a weight type in the shaders, see `weights.wgsl`.
+pub(crate) fn weight_kind(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::F32 => "f32",
+        GgmlType::Q8_0 => "q8_0",
+        GgmlType::Q4_0 => "q4_0",
+        GgmlType::Q4_1 => "q4_1",
+        GgmlType::Q5_0 => "q5_0",
+        GgmlType::Q5_1 => "q5_1",
+        GgmlType::Q2_K => "q2k",
+        GgmlType::Q3_K => "q3k",
+        GgmlType::Q4_K => "q4k",
+        GgmlType::Q5_K => "q5k",
+        GgmlType::Q6_K => "q6k",
+        GgmlType::IQ4_XS => "iq4_xs",
+        GgmlType::IQ4_NL => "iq4_nl",
+        GgmlType::IQ3_S => "iq3_s",
+        GgmlType::IQ3_XXS => "iq3_xxs",
+        GgmlType::IQ2_XXS => "iq2_xxs",
+        GgmlType::IQ2_XS => "iq2_xs",
+        GgmlType::IQ2_S => "iq2_s",
+        GgmlType::IQ1_M => "iq1_m",
+        _ => return None,
+    })
+}
+
+/// What a matrix of a standard model becomes in video memory: the name of its kind of
+/// weights in the shaders, and the bytes.
+pub(crate) fn gpu_storage(
+    info: &TensorInfo,
+    format: GpuWeightFormat,
+) -> Result<(&'static str, u64), EngineError> {
+    let ty = info.ty;
+    let quantized = weight_kind(ty).filter(|_| ty != GgmlType::F32);
+    Ok(match (format, quantized) {
+        (GpuWeightFormat::Auto, Some(kind)) => (kind, align_up(info.byte_len, BUFFER_ALIGNMENT)),
+        (GpuWeightFormat::Auto | GpuWeightFormat::F16, _) => {
+            ("f16", tensor_gpu_bytes(info, GpuWeightFormat::F16)?)
+        }
+        (GpuWeightFormat::F32, _) => ("f32", tensor_gpu_bytes(info, format)?),
+        (GpuWeightFormat::Q8_0, _) => ("q8_gpu", tensor_gpu_bytes(info, format)?),
+    })
+}
+
+/// [`GpuWeightFormat::Auto`] stays if the kernels for the formats of the file fit the
+/// model and it has quantized matrices.
+pub(crate) fn resolve_gpu_weights(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    format: GpuWeightFormat,
+) -> GpuWeightFormat {
+    if format != GpuWeightFormat::Auto {
+        return format;
+    }
+    let widths = [cfg.n_embd, cfg.o_dim(), cfg.n_ff];
+    let heads = [cfg.q_dim(), cfg.kv_dim(), cfg.n_head_kv * cfg.value_len];
+    let fits = !cfg.is_moe()
+        && widths.iter().all(|width| width % 64 == 0)
+        && heads.iter().all(|rows| rows % 4 == 0);
+    let quantized = |info: &TensorInfo| {
+        info.dims.len() == 2 && info.ty != GgmlType::F32 && weight_kind(info.ty).is_some()
+    };
+    if fits && gguf.tensors().iter().any(quantized) {
+        GpuWeightFormat::Auto
+    } else {
+        GpuWeightFormat::F16
+    }
+}
+
 /// GPU storage bytes for one uploaded weight matrix in `format`.
 ///
 /// Mirrors the upload paths in `gpu.rs`: f16 packs pairs (2 bytes/value), f32
@@ -116,6 +185,7 @@ pub fn tensor_gpu_bytes(info: &TensorInfo, format: GpuWeightFormat) -> Result<u6
         EngineError::Inference(format!("tensor '{}' has no dimensions", info.name))
     })?;
     let raw = match format {
+        GpuWeightFormat::Auto => return Ok(gpu_storage(info, format)?.1),
         GpuWeightFormat::F32 => numel.checked_mul(4),
         GpuWeightFormat::F16 => {
             if cols % 2 != 0 {
@@ -449,6 +519,7 @@ fn build_input(
             "KV cache capacity must be positive".into(),
         ));
     }
+    let weight_format = resolve_gpu_weights(gguf, cfg, weight_format);
     let e = cfg.n_embd as u64;
     let q_dim = cfg.q_dim() as u64;
     let kv_dim = cfg.kv_dim() as u64;

@@ -2678,6 +2678,8 @@ mod tests {
             covered += 1;
             let expected = if fallback.contains(&ty) {
                 Avx2
+            } else if ty == GgmlType::IQ3_XXS {
+                iq3_xxs_auto
             } else if ty == GgmlType::F16 {
                 f16_auto
             } else {

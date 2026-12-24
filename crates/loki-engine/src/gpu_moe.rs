@@ -1061,7 +1061,7 @@ impl GpuMoe {
         let (gate_up_src, down_src, gate_up_entry, down_entry) = match storage {
             ExpertStorageMode::Packed(fmt) => {
                 let (gate_up_src, down_src) = match fmt {
-                    GpuWeightFormat::F16 => (
+                    GpuWeightFormat::Auto | GpuWeightFormat::F16 => (
                         include_str!("shaders/moe_gate_up_f16.wgsl"),
                         include_str!("shaders/moe_down_f16.wgsl"),
                     ),
@@ -2159,6 +2159,7 @@ impl GpuRunner {
         need_logits: bool,
         from_hidden: Option<&[f32]>,
     ) -> Result<(), EngineError> {
+        let parts = self.attention_parts(pos);
         let cfg = &shared.cfg;
         let n_embd = cfg.n_embd;
         let n_expert = cfg.n_expert;
@@ -2228,22 +2229,22 @@ impl GpuRunner {
         };
         if from_hidden.is_none() {
             if let Some(embed) = &self.embed_step {
-                Self::encode_step(&mut encoder, shared, embed);
+                Self::encode_step(&mut encoder, shared, embed, parts);
             }
         }
         // Initial norm (pre_steps) runs for both token and hidden-state input,
         // matching the legacy solo path.
         for step in &self.pre_steps {
-            Self::encode_step(&mut encoder, shared, step);
+            Self::encode_step(&mut encoder, shared, step, parts);
         }
         for idx in 0..num_layers {
             if idx > 0 {
                 if let Some(post) = self.post_steps.get(idx - 1) {
-                    Self::encode_step(&mut encoder, shared, post);
+                    Self::encode_step(&mut encoder, shared, post, parts);
                 }
             }
             for step in &self.layer_steps[idx] {
-                Self::encode_step(&mut encoder, shared, step);
+                Self::encode_step(&mut encoder, shared, step, parts);
             }
             let shard = shared_moe
                 .plan
@@ -2297,11 +2298,11 @@ impl GpuRunner {
             }
         }
         if let Some(post) = self.post_steps.last() {
-            Self::encode_step(&mut encoder, shared, post);
+            Self::encode_step(&mut encoder, shared, post, parts);
         }
         if need_logits {
             for step in &self.out_steps {
-                Self::encode_step(&mut encoder, shared, step);
+                Self::encode_step(&mut encoder, shared, step, parts);
             }
             encoder.copy_buffer_to_buffer(
                 &self.act,
@@ -2342,6 +2343,7 @@ impl GpuRunner {
         need_logits: bool,
         from_hidden: Option<&[f32]>,
     ) -> Result<(), EngineError> {
+        let parts = self.attention_parts(pos);
         let cfg = &shared.cfg;
         let n_embd = cfg.n_embd;
         let n_expert = cfg.n_expert;
@@ -2415,20 +2417,20 @@ impl GpuRunner {
                     });
             if from_hidden.is_none() {
                 if let Some(embed) = &self.embed_step {
-                    Self::encode_step(&mut encoder, shared, embed);
+                    Self::encode_step(&mut encoder, shared, embed, parts);
                 }
             }
             for step in &self.pre_steps {
-                Self::encode_step(&mut encoder, shared, step);
+                Self::encode_step(&mut encoder, shared, step, parts);
             }
             for idx in 0..fast_layers {
                 if idx > 0 {
                     if let Some(post) = self.post_steps.get(idx - 1) {
-                        Self::encode_step(&mut encoder, shared, post);
+                        Self::encode_step(&mut encoder, shared, post, parts);
                     }
                 }
                 for step in &self.layer_steps[idx] {
-                    Self::encode_step(&mut encoder, shared, step);
+                    Self::encode_step(&mut encoder, shared, step, parts);
                 }
                 let shard = shared_moe
                     .plan
@@ -2484,10 +2486,10 @@ impl GpuRunner {
             // First legacy layer's attention/router pass joins the same
             // encoder; its expert FFN then runs through the host loop below.
             if let Some(post) = self.post_steps.get(fast_layers - 1) {
-                Self::encode_step(&mut encoder, shared, post);
+                Self::encode_step(&mut encoder, shared, post, parts);
             }
             for step in &self.layer_steps[fast_layers] {
-                Self::encode_step(&mut encoder, shared, step);
+                Self::encode_step(&mut encoder, shared, step, parts);
             }
             encoder.copy_buffer_to_buffer(
                 &self.act,
@@ -2515,10 +2517,10 @@ impl GpuRunner {
                             label: Some("loki-moe-mixed-layer-attn-router"),
                         });
                 if let Some(post) = self.post_steps.get(idx - 1) {
-                    Self::encode_step(&mut encoder, shared, post);
+                    Self::encode_step(&mut encoder, shared, post, parts);
                 }
                 for step in &self.layer_steps[idx] {
-                    Self::encode_step(&mut encoder, shared, step);
+                    Self::encode_step(&mut encoder, shared, step, parts);
                 }
                 encoder.copy_buffer_to_buffer(
                     &self.act,
@@ -2553,11 +2555,11 @@ impl GpuRunner {
                         label: Some("loki-moe-mixed-final"),
                     });
             if let Some(post) = self.post_steps.last() {
-                Self::encode_step(&mut encoder, shared, post);
+                Self::encode_step(&mut encoder, shared, post, parts);
             }
             if need_logits {
                 for step in &self.out_steps {
-                    Self::encode_step(&mut encoder, shared, step);
+                    Self::encode_step(&mut encoder, shared, step, parts);
                 }
                 encoder.copy_buffer_to_buffer(
                     &self.act,
@@ -3562,6 +3564,7 @@ impl GpuRunner {
         need_logits: bool,
         from_hidden: Option<&[f32]>,
     ) -> Result<(), EngineError> {
+        let parts = self.attention_parts(pos);
         let shared = Arc::clone(&self.shared);
         let cfg = &shared.cfg;
         let n_embd = cfg.n_embd;
@@ -3640,17 +3643,17 @@ impl GpuRunner {
                 if idx == 0 {
                     if from_hidden.is_none() {
                         if let Some(embed) = &self.embed_step {
-                            Self::encode_step(&mut encoder, &shared, embed);
+                            Self::encode_step(&mut encoder, &shared, embed, parts);
                         }
                     }
                     for step in &self.pre_steps {
-                        Self::encode_step(&mut encoder, &shared, step);
+                        Self::encode_step(&mut encoder, &shared, step, parts);
                     }
                 } else if let Some(post) = self.post_steps.get(idx - 1) {
-                    Self::encode_step(&mut encoder, &shared, post);
+                    Self::encode_step(&mut encoder, &shared, post, parts);
                 }
                 for step in &self.layer_steps[idx] {
-                    Self::encode_step(&mut encoder, &shared, step);
+                    Self::encode_step(&mut encoder, &shared, step, parts);
                 }
                 encoder.copy_buffer_to_buffer(
                     &self.act,
@@ -3684,11 +3687,11 @@ impl GpuRunner {
                         label: Some("loki-moe-final"),
                     });
             if let Some(post) = self.post_steps.last() {
-                Self::encode_step(&mut encoder, &shared, post);
+                Self::encode_step(&mut encoder, &shared, post, parts);
             }
             if need_logits {
                 for step in &self.out_steps {
-                    Self::encode_step(&mut encoder, &shared, step);
+                    Self::encode_step(&mut encoder, &shared, step, parts);
                 }
                 encoder.copy_buffer_to_buffer(
                     &self.act,
@@ -3864,7 +3867,7 @@ impl GpuRunner {
                     Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
                 }
                 for step in &self.out_steps {
-                    Self::encode_step(&mut encoder, &shared, step);
+                    Self::encode_step(&mut encoder, &shared, step, 1);
                 }
                 encoder.copy_buffer_to_buffer(
                     &self.act,

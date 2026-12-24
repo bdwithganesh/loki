@@ -226,7 +226,10 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{}{}{}, speculative {}{}{})",
         config.model_path.display(),
         config.device,
-        config.max_concurrency.max(1),
+        match config.max_concurrency {
+            0 => "auto".to_string(),
+            slots => slots.to_string(),
+        },
         gpu_layers,
         kv_type,
         low_memory,
@@ -1451,7 +1454,7 @@ mod tests {
                 assert_eq!(v["muse_glimmer"]["gpu"]["gpu_layers"], 1);
                 assert_eq!(v["muse_glimmer"]["gpu"]["cpu_layers"], 1);
                 assert_eq!(v["muse_glimmer"]["gpu"]["slots"], 1);
-                assert_eq!(v["kv_type"], "f32");
+                assert_eq!(v["kv_type"], "f16 on the GPU, f32 on the CPU");
                 assert!(v["backend"]
                     .as_str()
                     .unwrap()
@@ -2136,6 +2139,40 @@ mod tests {
         third.await.unwrap();
         assert_eq!(state.waiting_requests(), 0);
         drop(p2);
+    }
+
+    /// Without a number of slots, the ones of the engine count.
+    #[tokio::test]
+    async fn automatic_slots_come_from_the_engine() {
+        let root = std::env::temp_dir().join(format!("loki-serve-slots-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny.gguf");
+        write_tiny_serve_model(&model);
+        let state = AppState::new(ServerConfig {
+            max_concurrency: 0,
+            gpu_layers: loki_engine::GpuLayers::Fixed(0),
+            ..config_for_test(&model, loki_engine::Device::Cpu)
+        });
+        assert_eq!(state.max_concurrency(), 1);
+        let options = loki_engine::EngineOptions {
+            context_size: Some(32),
+            device: loki_engine::Device::Cpu,
+            max_slots: 3,
+            gpu_layers: loki_engine::GpuLayers::Fixed(0),
+            ..Default::default()
+        };
+        state.set_engine(loki_engine::Engine::load(&model, options).unwrap());
+        assert_eq!(state.max_concurrency(), 3);
+        let mut permits = Vec::new();
+        for _ in 0..3 {
+            permits.push(state.acquire_slot_permit().await.unwrap());
+        }
+        let fourth = state.acquire_slot_permit();
+        let wait = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(wait, fourth).await.is_err());
+        drop(permits);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

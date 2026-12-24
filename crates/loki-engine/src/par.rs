@@ -468,6 +468,7 @@ fn pool() -> &'static Pool {
             panic_payload: Mutex::new(None),
         });
         let worker_count = total.saturating_sub(1);
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut worker_cpus: Vec<Option<usize>> = Vec::new();
         let affinity_on = affinity_requested(std::env::var("LOKI_THREAD_AFFINITY").ok().as_deref());
         #[cfg(windows)]

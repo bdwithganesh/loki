@@ -99,6 +99,11 @@ pub const DEFAULT_CONTEXT_CAP: usize = 8192;
 /// Requested contexts up to this size are reserved at load time. Longer ones are
 /// limits: their memory is taken when a conversation needs it.
 const MAX_RESERVED_CONTEXT: usize = 65_536;
+/// Video memory for a standard model without experts on a card with 16 GB: all that is
+/// free. The planner of the layers leaves some of it.
+const DEFAULT_DENSE_VRAM_BUDGET_MIB: u64 = 15_360;
+/// Most slots without an explicit number.
+const MOST_AUTOMATIC_SLOTS: usize = 6;
 /// What the Qwen4 runners reserve; their half-float cache takes little memory.
 const QWEN4EXP_RESERVED_CONTEXT: usize = 2 * DEFAULT_CONTEXT_CAP;
 /// Largest cache of all slots together that a standard model gets by default.
@@ -162,7 +167,8 @@ pub struct EngineOptions {
     pub context_size: Option<usize>,
     /// Compute backend: Auto (GPU when available), Cpu, or Gpu.
     pub device: Device,
-    /// Number of concurrent sequence slots (`>= 1`). Each slot owns one KV cache.
+    /// Number of concurrent sequence slots. Each slot owns one KV cache. 0 takes as
+    /// many as the model leaves room for.
     pub max_slots: usize,
     /// Reuse matching prompt prefixes from each slot's previous KV cache.
     pub prompt_cache: bool,
@@ -275,7 +281,7 @@ impl Default for EngineOptions {
             device: Device::Auto,
             max_slots: 1,
             prompt_cache: true,
-            gpu_weights: GpuWeightFormat::F16,
+            gpu_weights: GpuWeightFormat::Auto,
             gpu_layers: GpuLayers::All,
             kv_type: KvCacheType::F16,
             vram_budget_mib: None,
@@ -1260,6 +1266,8 @@ impl RunnerBackend {
                 crate::host_experts::MAX_PROMPT_CHUNK
             }
             RunnerBackend::MinimaxM3(r) => r.prompt_chunk().max(PREFILL_PIECE),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(r) => r.prompt_chunk().max(PREFILL_PIECE),
             #[cfg(feature = "gpu")]
             RunnerBackend::DeepSeekV41Gpu(r) => r.prompt_chunk().max(PREFILL_PIECE),
             _ => PREFILL_PIECE,
@@ -3502,7 +3510,7 @@ pub fn validate_minimaxm3_options(options: &EngineOptions) -> Result<(), EngineE
             )));
         }
     }
-    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+    if options.vram_budget_mib.is_some() || !options.gpu_weights.allows_stored() {
         return Err(unsupported(
             "GPU memory/weight options are not supported on the CPU backend",
         ));
@@ -3762,7 +3770,7 @@ pub fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError
             "mimo2 uses an f32 KV cache; the int8 KV option is not implemented",
         ));
     }
-    if options.gpu_weights != GpuWeightFormat::F16 {
+    if !options.gpu_weights.allows_stored() {
         return Err(unsupported(
             "GPU memory/weight formats other than the default raw GGUF storage (f16) are not supported",
         ));
@@ -4114,7 +4122,7 @@ pub fn validate_glm5_next_options(options: &EngineOptions) -> Result<(), EngineE
             "glm5-next uses an f32 latent/recurrent cache; the int8 KV option is not implemented",
         ));
     }
-    if options.gpu_weights != GpuWeightFormat::F16 {
+    if !options.gpu_weights.allows_stored() {
         return Err(unsupported(
             "GPU memory/weight formats other than the default raw GGUF storage (f16) are not supported",
         ));
@@ -4486,7 +4494,7 @@ pub fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError>
             "MoE expert cache options are not supported by the dense muse-glimmer backend",
         ));
     }
-    if options.gpu_weights != GpuWeightFormat::F16 {
+    if !options.gpu_weights.allows_stored() {
         return Err(unsupported(
             "GPU weight-format selection is not supported; muse-glimmer executes the stored F32/IQ4_XS/Q5_K/Q6_K weights directly",
         ));
@@ -4592,7 +4600,7 @@ pub fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineEr
             "MoE expert format/fast-path flags are not supported by the qwen4exp raw-expert cache",
         ));
     }
-    if options.gpu_weights != GpuWeightFormat::F16 {
+    if !options.gpu_weights.allows_stored() {
         return Err(unsupported(
             "GPU weight-format selection is not supported; qwen4exp executes the stored Q8_0/F32/k-quant weights directly",
         ));
@@ -4718,7 +4726,7 @@ pub fn validate_deepseek_v41_options(options: &EngineOptions) -> Result<(), Engi
                 "GPU MoE expert cache options are not supported on the CPU backend",
             ));
         }
-        if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+        if options.vram_budget_mib.is_some() || !options.gpu_weights.allows_stored() {
             return Err(unsupported(
                 "GPU memory/weight options are not supported on the CPU backend",
             ));
@@ -4752,7 +4760,7 @@ pub fn validate_deepseek_v41_options(options: &EngineOptions) -> Result<(), Engi
     if let Some(mib) = options.vram_budget_mib {
         crate::planner::budget_bytes_from_mib(mib)?;
     }
-    if options.gpu_weights != GpuWeightFormat::F16 {
+    if !options.gpu_weights.allows_stored() {
         return Err(unsupported(
             "GPU memory/weight options: container weights are executed directly; --gpu-weights must remain the default",
         ));
@@ -5096,11 +5104,33 @@ fn load_backends(
     let mut plan: Option<crate::planner::GpuPlan> = None;
     let mut planned_moe_cache_bytes: Option<u64> = None;
     let mut planned_moe_storage: Option<crate::moe_cache::ExpertStorageMode> = None;
+    let budget_mib =
+        vram_budget_mib.unwrap_or_else(|| standard_budget_mib(config, memory, low_memory));
+    // Memory that the card does not have would end in a lost device, so `all` means as
+    // many layers as fit. The planner does not know about pages of the cache.
+    let experts_fit = || {
+        let cache = crate::planner::plan_moe_cache_bytes_with_format(
+            gguf.as_ref(),
+            config,
+            capacity,
+            slots,
+            gpu_weights,
+            kv_type,
+            config.n_layer,
+            budget_mib,
+            moe_expert_cache_mib,
+            moe_expert_format,
+        );
+        cache.is_ok()
+    };
+    let all = gpu_layers == GpuLayers::All && paging.is_none();
+    let gpu_layers = if all && !(config.is_moe() && experts_fit()) {
+        GpuLayers::Auto
+    } else {
+        gpu_layers
+    };
     let resolved = match gpu_layers {
         GpuLayers::Auto => {
-            let budget_mib = vram_budget_mib.unwrap_or_else(|| {
-                default_vram_budget_mib_for(memory, DEFAULT_VRAM_BUDGET_MIB, low_memory)
-            });
             let p = if config.is_moe() {
                 if moe_expert_cache_mib == Some(0) {
                     if paging.is_some() {
@@ -5228,9 +5258,6 @@ fn load_backends(
                 )?);
             }
             if planned_moe_cache_bytes.is_none() {
-                let budget_mib = vram_budget_mib.unwrap_or_else(|| {
-                    default_vram_budget_mib_for(memory, DEFAULT_VRAM_BUDGET_MIB, low_memory)
-                });
                 planned_moe_cache_bytes = Some(crate::planner::plan_moe_cache_bytes_with_format(
                     gguf.as_ref(),
                     config,
@@ -6172,6 +6199,89 @@ fn reserve_from_env() -> Option<usize> {
     size.trim().parse().ok().filter(|&size| size > 0)
 }
 
+/// Whether a model is not one of the standard ones.
+fn has_own_runner(gguf: &GgufFile) -> bool {
+    let arch = gguf.architecture().unwrap_or_default();
+    [
+        QWEN4EXP_ARCH,
+        MINIMAXM3_ARCH,
+        MIMO2_ARCH,
+        GLM5_NEXT_ARCH,
+        DEEPSEEK_V41_ARCH,
+        MUSE_GLIMMER_ARCH,
+    ]
+    .contains(&arch)
+}
+
+/// Default budget in MiB for the video memory of a standard model.
+fn standard_budget_mib(config: &ModelConfig, memory: &HostMemory, low_memory: bool) -> u64 {
+    let base = if config.is_moe() {
+        DEFAULT_VRAM_BUDGET_MIB
+    } else {
+        DEFAULT_DENSE_VRAM_BUDGET_MIB
+    };
+    default_vram_budget_mib_for(memory, base, low_memory)
+}
+
+/// Slots for [`EngineOptions::max_slots`] 0: as many as leave all layers on the GPU
+/// that are there with a single slot.
+fn affordable_slots(
+    gguf: &GgufFile,
+    config: &ModelConfig,
+    options: &EngineOptions,
+    memory: &HostMemory,
+    low_memory: bool,
+) -> usize {
+    let context = options.context_size.unwrap_or(DEFAULT_CONTEXT_CAP);
+    let context = context.min(config.context_length).min(MAX_RESERVED_CONTEXT);
+    let arch = gguf.architecture().unwrap_or_default();
+    if config.is_moe() || (has_own_runner(gguf) && arch != MUSE_GLIMMER_ARCH) {
+        // Every slot takes memory from the cache of the experts. The second one keeps
+        // the conversation if a client asks something else in between.
+        return 2;
+    }
+    #[cfg(feature = "gpu")]
+    if options.device != Device::Cpu
+        && matches!(options.gpu_layers, GpuLayers::Auto | GpuLayers::All)
+        && options.kv_page_dir.is_none()
+        && muse_gpu_available()
+    {
+        let muse = (arch == MUSE_GLIMMER_ARCH)
+            .then(|| MuseGlimmerConfig::from_gguf(gguf).ok())
+            .flatten();
+        let budget = options.vram_budget_mib.unwrap_or_else(|| match muse {
+            Some(_) => {
+                default_vram_budget_mib_for(memory, DEFAULT_MUSE_VRAM_BUDGET_MIB, low_memory)
+            }
+            None => standard_budget_mib(config, memory, low_memory),
+        });
+        let layers = |slots: usize| -> Option<usize> {
+            if let Some(muse) = &muse {
+                let limit = muse_gpu_storage_limit().ok()?;
+                return muse_gpu_plan_layers(gguf, muse, context, slots, budget, limit).ok();
+            }
+            let (weights, kv_type) = (options.gpu_weights, options.kv_type);
+            let plan = crate::planner::plan_gpu_layers(
+                gguf, config, context, slots, weights, kv_type, budget,
+            );
+            Some(plan.ok()?.gpu_layers)
+        };
+        match layers(1) {
+            Some(alone) if alone == config.n_layer => {
+                let fits = |&slots: &usize| layers(slots) == Some(alone);
+                return (2..=MOST_AUTOMATIC_SLOTS).rev().find(fits).unwrap_or(1);
+            }
+            Some(alone) if alone > 0 => return 2,
+            _ => {}
+        }
+    }
+    // The caches are in the main memory.
+    let cache = config.kv_cache_bytes(context, config.n_layer, options.kv_type);
+    let spare = memory.available_bytes().unwrap_or(0) / 4;
+    let fit = spare / cache.map_or(u64::MAX, |bytes| bytes.max(1) as u64);
+    (fit as usize).clamp(1, MOST_AUTOMATIC_SLOTS)
+}
+
 /// The default context of a standard model, whose cache cannot grow: as many of
 /// the positions it was trained for as fit into spare memory. The weights stay
 /// where a short context would put them.
@@ -6193,9 +6303,9 @@ fn affordable_context(
             // Its expert cache makes better use of the memory.
             return shortest;
         }
-        let budget = options.vram_budget_mib.unwrap_or_else(|| {
-            default_vram_budget_mib_for(memory, DEFAULT_VRAM_BUDGET_MIB, low_memory)
-        });
+        let budget = options
+            .vram_budget_mib
+            .unwrap_or_else(|| standard_budget_mib(config, memory, low_memory));
         let plan = crate::planner::plan_gpu_layers(
             gguf,
             config,
@@ -6682,6 +6792,11 @@ impl Engine {
                 embedding: config.n_vocab,
             });
         }
+        options.gpu_weights =
+            crate::planner::resolve_gpu_weights(&gguf, &config, options.gpu_weights);
+        if options.max_slots == 0 {
+            options.max_slots = affordable_slots(&gguf, &config, &options, &memory, low_memory);
+        }
         // The longest context, and the positions to reserve memory for right away.
         let grows = (qwen4exp || muse_glimmer || minimaxm3 || mimo2 || glm5_next || deepseek_v41)
             && options.draft_model.is_none();
@@ -6875,11 +6990,11 @@ impl Engine {
                 } else if want_auto_host {
                     effective_ram_budget_mib = Some(resolved_host_mib);
                 }
-                let effective_vram_for_plan = options.vram_budget_mib.or_else(|| {
-                    low_memory.then(|| {
-                        default_vram_budget_mib_for(&memory, DEFAULT_VRAM_BUDGET_MIB, true)
-                    })
-                });
+                let effective_vram_for_plan = Some(
+                    options
+                        .vram_budget_mib
+                        .unwrap_or_else(|| standard_budget_mib(&config, &memory, low_memory)),
+                );
                 let mut policy = OffloadPolicy {
                     mode: options.offload_mode,
                     vram_budget_mib: effective_vram_for_plan,
@@ -7393,6 +7508,8 @@ impl Engine {
             15_360
         } else if deepseek_runtime.is_some() {
             14_336
+        } else if !config.is_moe() && !has_own_runner(&gguf) {
+            DEFAULT_DENSE_VRAM_BUDGET_MIB
         } else {
             12_288
         };
@@ -9601,6 +9718,46 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn automatic_slots_leave_all_layers_on_the_gpu() {
+        let model = temp_test_path("automatic-slots.gguf");
+        write_tiny_llama_model(&model);
+        let engine = tiny_engine(&model, 0, KvCacheType::F16, None);
+        assert!((1..=MOST_AUTOMATIC_SLOTS).contains(&engine.max_slots()));
+        drop(engine);
+        #[cfg(feature = "gpu")]
+        if muse_gpu_available() {
+            let gguf = GgufFile::open(&model).unwrap();
+            let mut config = ModelConfig::from_gguf(&gguf).unwrap();
+            config.context_length = 40_000;
+            let memory = HostMemory::cached();
+            let mut last = 0;
+            for budget in [2, 8, 16, 24, 32, 48, 4096] {
+                let options = EngineOptions {
+                    context_size: Some(config.context_length),
+                    vram_budget_mib: Some(budget),
+                    ..EngineOptions::default()
+                };
+                let slots = affordable_slots(&gguf, &config, &options, &memory, false);
+                let layers = |slots| {
+                    let context = config.context_length;
+                    let (weights, kv_type) = (GpuWeightFormat::Auto, KvCacheType::F16);
+                    let plan = crate::planner::plan_gpu_layers(
+                        &gguf, &config, context, slots, weights, kv_type, budget,
+                    );
+                    plan.unwrap().gpu_layers
+                };
+                if layers(1) == config.n_layer {
+                    assert_eq!(layers(slots), config.n_layer, "{budget} MiB");
+                    assert!(slots >= last, "{budget} MiB");
+                    last = slots;
+                }
+            }
+            assert_eq!(last, MOST_AUTOMATIC_SLOTS);
+        }
+        let _ = std::fs::remove_file(&model);
     }
 
     #[test]

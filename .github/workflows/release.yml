@@ -3,7 +3,7 @@ name: Release packaging
 # Builds Loki packaging artifacts on native runners:
 #   * Windows x64 (windows-latest): portable ZIP + optional WiX MSI / NSIS installer (best effort)
 #   * Linux x86_64 (ubuntu-latest): tar.gz + .deb + optional .rpm (rpm tools installed best effort)
-#   * macOS arm64 (macos-14) and x86_64 (macos-15-intel): .pkg + .dmg (unsigned by default)
+#   * macOS arm64 (macos-latest) and x86_64 (macos-15-intel): .pkg + .dmg (unsigned by default)
 #
 # Artifacts and their .sha256 files are uploaded with actions/upload-artifact. This workflow
 # does not publish a GitHub Release or push to any registry. See docs/PACKAGING.md.
@@ -39,7 +39,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Resolve version
         id: version
@@ -113,7 +113,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Resolve version
         id: version
@@ -170,13 +170,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14        # Apple Silicon (arm64)
+          - runner: macos-latest    # Apple Silicon (arm64)
             arch: arm64
           - runner: macos-15-intel  # Intel (x86_64); macos-13 is the legacy alternative
             arch: x86_64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Resolve version
         id: version

@@ -1,6 +1,8 @@
 //! Dense `f32` matrix product for the vision tower.
 
-use loki_gguf::quant::{simd_backend, SimdBackend};
+use loki_gguf::quant::simd_backend;
+#[cfg(target_arch = "x86_64")]
+use loki_gguf::quant::SimdBackend;
 
 /// Destination of [`products`]: value `(row, input)` is `row * row_stride +
 /// input * input_stride` values behind the pointer.
@@ -192,6 +194,7 @@ mod tests {
             let rows: Vec<f32> = (0..n_rows * cols).map(value).collect();
             let inputs: Vec<f32> = (0..n_inputs * cols).map(|i| value(i * 3 + 5)).collect();
             type Products = unsafe fn(&[f32], &[f32], usize, Output);
+            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
             let mut backends: Vec<Products> = vec![products];
             #[cfg(target_arch = "x86_64")]
             if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {

@@ -125,7 +125,9 @@ use crate::backend::{
     check_block_range, BackendError, BackendErrorKind, BackendResult, BackendType, BlockBackend,
 };
 use crate::buffer::AlignedBuffer;
-use crate::file::{AlignedFile, AlignedFileError, FILE_FLAG_NO_BUFFERING};
+#[cfg(windows)]
+use crate::file::FILE_FLAG_NO_BUFFERING;
+use crate::file::{AlignedFile, AlignedFileError};
 use crate::status::{IoStatus, Operation};
 use crate::BLOCK_SIZE;
 
@@ -692,6 +694,7 @@ impl BlockBackend for OverlappedFile {
     }
 }
 
+#[cfg(windows)]
 fn checked_byte_len(blocks: u64) -> Result<u64, AlignedFileError> {
     blocks
         .checked_mul(BLOCK_SIZE as u64)

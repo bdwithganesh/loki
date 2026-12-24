@@ -1057,6 +1057,7 @@ pub fn dequantize_row(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), 
             return Ok(());
         }
         GgmlType::F16 => {
+            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
             let mut done = 0;
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("f16c") {

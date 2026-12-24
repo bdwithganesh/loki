@@ -974,12 +974,13 @@ mod tests {
         let with_layer = |layer: usize| {
             let mut builder = GgufBuilder::new();
             builder.add_metadata("general.architecture", Value::String("llama".into()));
-            builder.add_f32_tensor(
+            let added = builder.add_f32_tensor(
                 format!("blk.{layer}.attn_norm.weight"),
                 &[1],
                 GgmlType::F32,
                 &[1.0],
             );
+            added.unwrap();
             GgufFile::from_bytes(builder.build().unwrap()).unwrap()
         };
         assert!(draft_only(&with_layer(40)).is_some());

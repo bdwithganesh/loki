@@ -991,6 +991,17 @@ pub(crate) mod tests {
         GgmlType::IQ1_M,
     ];
 
+    /// Types that only the kernels of the standard models use.
+    pub(crate) const MORE_TYPES: [GgmlType; 7] = [
+        GgmlType::Q4_0,
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
+        GgmlType::IQ4_NL,
+        GgmlType::IQ3_S,
+        GgmlType::IQ2_S,
+    ];
+
     const LAYERS: usize = 2 * TYPES.len();
 
     pub(crate) fn noise(seed: u64, len: usize) -> Vec<f32> {
@@ -1013,7 +1024,7 @@ pub(crate) mod tests {
             let scales: &[usize] = match ty {
                 GgmlType::Q2_K => &[80, 82],
                 GgmlType::Q3_K => &[108],
-                GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],
+                GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
                 GgmlType::Q6_K => &[208],
                 GgmlType::IQ1_M => &[],
                 _ => &[0],

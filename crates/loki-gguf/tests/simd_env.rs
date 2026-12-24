@@ -122,6 +122,12 @@ fn cpu_caps() -> (bool, bool, bool) {
     (false, false, false)
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn auto_avx512_uses_avx2(_ty: GgmlType, _f16c: bool) -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
 fn auto_avx512_uses_avx2(ty: GgmlType, f16c: bool) -> bool {
     match ty {
         GgmlType::NVFP4 | GgmlType::BF16 | GgmlType::I16 | GgmlType::I32 => true,

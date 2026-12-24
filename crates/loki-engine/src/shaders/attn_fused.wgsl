@@ -30,6 +30,17 @@ struct ForwardState {
 @group(0) @binding(5) var<storage, read_write> kv: array<u32>;
 
 var<workgroup> red: array<f32, 256>;
+var<private> values_at: u32;
+var<private> weights_at: u32;
+
+fn weighted(t: u32, q: u32) -> vec4<f32> {
+    let at = values_at + t * p.v_dim + 2u * q;
+    var value = vec4<f32>(unpack2x16float(kv[at]), 0.0, 0.0);
+    if (4u * q + 2u < p.value_dim) {
+        value = vec4<f32>(value.xy, unpack2x16float(kv[at + 1u]));
+    }
+    return act[weights_at + t] * value;
+}
 
 @compute @workgroup_size(256)
 fn main(
@@ -112,23 +123,15 @@ fn main(
     workgroupBarrier();
     storageBarrier();
 
-    let pairs = p.value_dim >> 1u;
-    if (lid < pairs) {
-        let vbase = p.v_base + kvh * pairs + lid;
-        var sum0: f32 = 0.0;
-        var sum1: f32 = 0.0;
-        var tt: u32 = 0u;
-        loop {
-            if (tt >= n) {
-                break;
-            }
-            let vv = unpack2x16float(kv[vbase + tt * p.v_dim]);
-            let w = act[sbase + tt] * inv;
-            sum0 = sum0 + w * vv.x;
-            sum1 = sum1 + w * vv.y;
-            tt = tt + 1u;
+    // Two halves per word.
+    let quads = (p.value_dim + 3u) / 4u;
+    values_at = p.v_base + kvh * (p.value_dim / 2u);
+    weights_at = sbase;
+    let sum = sum_values(lid, n, quads) * inv;
+    if (lid < quads) {
+        let o = p.out_off + head * p.value_dim + 4u * lid;
+        for (var i: u32 = 0u; i < min(4u, p.value_dim - 4u * lid); i = i + 1u) {
+            act[o + i] = sum[i];
         }
-        act[p.out_off + head * p.value_dim + 2u * lid] = sum0;
-        act[p.out_off + head * p.value_dim + 2u * lid + 1u] = sum1;
     }
 }

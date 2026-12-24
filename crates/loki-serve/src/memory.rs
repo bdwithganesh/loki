@@ -191,7 +191,10 @@ pub fn evaluate_memory(
 
 /// Build the `/props` memory section from loaded engine info.
 pub fn estimate_from_info(info: &ModelInfo, config: &ServerConfig) -> MemoryEstimate {
-    let slots = config.max_concurrency.max(1);
+    let slots = match config.max_concurrency {
+        0 => info.max_slots.max(1),
+        slots => slots,
+    };
     let kv_bytes_per_slot = info.kv_cache_bytes as u64;
     let kv_bytes_total = kv_bytes_per_slot.saturating_mul(slots as u64);
     let available = physical_memory_bytes();

@@ -11,9 +11,10 @@
 //! `qwen3`) and top-k MoE architectures (`qwen3moe`, `mixtral`) with
 //! host-orchestrated routing and a shared GPU expert cache (`gpu_moe.rs`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
@@ -23,7 +24,9 @@ use wgpu::util::DeviceExt;
 
 use crate::config::{split_rotary_pairs, GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::build_rope_freqs;
+use crate::gpu_attention;
 use crate::gpu_memory::WeightBuffer;
+use crate::gpu_stream::OnDemand;
 use crate::kv_page::{KvPagingRequest, KvPagingStats, RestoreKvFailure};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model};
 use crate::EngineError;
@@ -32,6 +35,8 @@ use crate::EngineError;
 mod moe_gpu;
 #[path = "gpu_paged.rs"]
 mod paged;
+mod prompt;
+mod stored;
 
 use moe_gpu::{GpuMoe, MoeRunnerState};
 #[cfg(test)]
@@ -646,17 +651,71 @@ struct CopyLastParams {
     _p4: u32,
 }
 
+/// The attention kernels with the bindings of this module.
+const ATTENTION_BINDINGS: gpu_attention::Bindings = gpu_attention::Bindings {
+    source: "
+struct State {
+    start: u32,
+    // The token itself, if there is just one.
+    tokens: u32,
+    // Words before the caches of this sequence.
+    kv_off: u32,
+    _p0: u32,
+};
+@group(0) @binding(0) var<storage, read_write> act: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> p: AttendParams;
+@group(0) @binding(3) var<uniform> state: State;
+@group(0) @binding(5) var<storage, read_write> kv: array<vec2<u32>>;
+
+fn first_position() -> u32 { return state.start; }
+fn token_count() -> u32 { return state.tokens; }
+fn kv_offset() -> u32 { return state.kv_off / 2u; }
+",
+    ring: false,
+};
+
 #[derive(Clone, Copy)]
 enum StepKind {
-    Matvec { gx: u32, gy: u32 },
-    Qkv { gx: u32, gy: u32 },
-    RmsNorm { gx: u32 },
-    QkNorm { gx: u32 },
-    Embed { gx: u32 },
-    RopeKv { gx: u32 },
-    Attn { gx: u32 },
-    GateUp { gx: u32, gy: u32 },
-    ResNorm { gx: u32 },
+    Matvec {
+        gx: u32,
+        gy: u32,
+        kernel: usize,
+    },
+    Qkv {
+        gx: u32,
+        gy: u32,
+        kernel: usize,
+    },
+    RmsNorm {
+        gx: u32,
+    },
+    QkNorm {
+        gx: u32,
+    },
+    Embed {
+        gx: u32,
+    },
+    RopeKv {
+        gx: u32,
+    },
+    Attn {
+        gx: u32,
+    },
+    /// Attention of a part of the positions, by many workgroups at a time.
+    AttnPart {
+        kv_heads: u32,
+    },
+    AttnJoin {
+        heads: u32,
+    },
+    GateUp {
+        gx: u32,
+        gy: u32,
+        kernel: usize,
+    },
+    ResNorm {
+        gx: u32,
+    },
 }
 
 struct Step {
@@ -666,21 +725,25 @@ struct Step {
 }
 
 struct Pipelines {
-    matvec: wgpu::ComputePipeline,
-    qkv: wgpu::ComputePipeline,
+    /// One for each combination in [`stored::Kinds`].
+    matvec: Vec<wgpu::ComputePipeline>,
+    qkv: Vec<wgpu::ComputePipeline>,
     rmsnorm: wgpu::ComputePipeline,
     qk_norm: wgpu::ComputePipeline,
     rope_kv: wgpu::ComputePipeline,
     attn: wgpu::ComputePipeline,
-    gate_up: wgpu::ComputePipeline,
+    /// `part` and `join` of `attention.wgsl`, if they fit the model.
+    split_attn: Option<[wgpu::ComputePipeline; 2]>,
+    gate_up: Vec<wgpu::ComputePipeline>,
     residual_rmsnorm: wgpu::ComputePipeline,
     embed: wgpu::ComputePipeline,
 }
 
 /// Pipelines compiled against the batched-prefill bind group layout.
 struct BatchPipelines {
-    matvec: wgpu::ComputePipeline,
-    gate_up: wgpu::ComputePipeline,
+    /// One for each combination in [`stored::Kinds`].
+    matvec: Vec<wgpu::ComputePipeline>,
+    gate_up: Vec<wgpu::ComputePipeline>,
     embed: wgpu::ComputePipeline,
     rmsnorm: wgpu::ComputePipeline,
     resnorm: wgpu::ComputePipeline,
@@ -693,8 +756,8 @@ struct BatchPipelines {
 #[derive(Clone, Copy)]
 enum BatchStepKind {
     Embed { gx: u32 },
-    Matvec { gx: u32, gy: u32 },
-    GateUp { gx: u32, gy: u32 },
+    Matvec { gx: u32, gy: u32, kernel: usize },
+    GateUp { gx: u32, gy: u32, kernel: usize },
     RmsNorm { gx_per_token: u32 },
     ResNorm,
     Rope { gx: u32 },
@@ -925,16 +988,17 @@ struct MdPipelines {
     rope_kv: wgpu::ComputePipeline,
     attn: wgpu::ComputePipeline,
     qk_norm: wgpu::ComputePipeline,
-    qkv: wgpu::ComputePipeline,
-    gate_up: wgpu::ComputePipeline,
+    /// One for each combination in [`stored::Kinds`].
+    qkv: Vec<wgpu::ComputePipeline>,
+    gate_up: Vec<wgpu::ComputePipeline>,
 }
 
 #[derive(Clone, Copy)]
 enum MdKind {
     Embed { gx: u32 },
-    Matvec { gx: u32, gy: u32 },
-    Qkv { gx: u32, gy: u32 },
-    GateUp { gx: u32, gy: u32 },
+    Matvec { gx: u32, gy: u32, kernel: usize },
+    Qkv { gx: u32, gy: u32, kernel: usize },
+    GateUp { gx: u32, gy: u32, kernel: usize },
     RmsNorm { gx_per_token: u32 },
     ResNorm,
     RopeKv { gx_heads: u32 },
@@ -1303,6 +1367,8 @@ pub(crate) struct GpuShared {
     _batch_bgl: wgpu::BindGroupLayout,
     _batch_layout: wgpu::PipelineLayout,
     batch_pipelines: BatchPipelines,
+    /// Kernels for long prompts, made for the first one.
+    prompt_pipelines: OnceLock<prompt::PromptPipelines>,
     aux: wgpu::Buffer,
     dummy_weight: wgpu::Buffer,
     weights: Vec<WeightBuffer>,
@@ -1324,6 +1390,7 @@ pub(crate) struct GpuShared {
     v_scale_layer: usize,
     staging_size: u64,
     weight_format: GpuWeightFormat,
+    kinds: stored::Kinds,
     first_layer: usize,
     num_layers: usize,
     /// u32 words per sequence slot in the shared KV pool (per-slot KV size).
@@ -1349,7 +1416,8 @@ pub struct GpuRunner {
     /// by the next solo decode call; a prefetch is also encoded for the final
     /// token of a sequence (unsubmitted and dropped with the runner) because
     /// the runner cannot know in advance which call is last.
-    prefetch_cmd: Option<wgpu::CommandBuffer>,
+    /// With the number of parts of the attention that it is for.
+    prefetch_cmd: Option<(u32, wgpu::CommandBuffer)>,
     shared: Arc<GpuShared>,
     act: wgpu::Buffer,
     /// Per-runner KV buffer for hybrid / legacy runners; `None` when this
@@ -1370,6 +1438,7 @@ pub struct GpuRunner {
     post_steps: Vec<Step>,
     out_steps: Vec<Step>,
     batch: Option<BatchRunner>,
+    long_prompt: OnDemand<prompt::LongPrompt>,
     moe: Option<MoeRunnerState>,
     logits_cpu: Vec<f32>,
 }
@@ -1532,6 +1601,21 @@ fn div_ceil(n: usize, d: usize) -> u32 {
 fn row_grid(rows: usize) -> (u32, u32) {
     (rows.min(65535) as u32, div_ceil(rows, 65535))
 }
+
+/// Where the bind group layouts for single tokens, short batches and the Q/K/V
+/// matrices of several sequences have the weights.
+const SINGLE_MATRICES: stored::Layout = stored::Layout {
+    matrices: [4, 6, 7],
+    tokens: 1,
+};
+const BATCH_MATRICES: stored::Layout = stored::Layout {
+    matrices: [4, 6, 0],
+    tokens: BATCH_TILE,
+};
+const MD_MATRICES: stored::Layout = stored::Layout {
+    matrices: [4, 5, 6],
+    tokens: BATCH_TILE,
+};
 
 /// Rows computed per workgroup by the dense decode matvec/QKV/gate-up kernels
 /// (one warp per row, eight warps per workgroup).
@@ -1772,7 +1856,54 @@ fn push_batch_item<T: Pod>(
     }
 }
 
+/// Bytes of a matrix in the file, with the rows of rotary pairs apart like in the
+/// matrices that are converted.
+fn stored_rows<'a>(
+    gguf: &'a GgufFile,
+    cfg: &ModelConfig,
+    name: &str,
+) -> Result<Cow<'a, [u8]>, String> {
+    let bytes = gguf.tensor_bytes(name).map_err(|e| e.to_string())?;
+    if !cfg.has_rotary_pair_rows(name) {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let rows = gguf.tensor(name).map_or(1, |info| info.dims[1] as usize);
+    let row = bytes.len() / rows;
+    let mut bytes = bytes.to_vec();
+    bytes
+        .par_chunks_exact_mut(cfg.key_len * row)
+        .for_each(|head| split_rotary_pairs(head, row, cfg.rope_dim));
+    Ok(Cow::Owned(bytes))
+}
+
 impl GpuShared {
+    /// Workgroups of the kernels for single tokens for a matrix of `rows` rows.
+    fn single_grid(&self, rows: usize) -> (u32, u32) {
+        match self.weight_format {
+            GpuWeightFormat::Auto => row_grid(rows.div_ceil(stored::ROWS)),
+            _ => matvec_grid(rows),
+        }
+    }
+
+    /// The same for the kernels for short batches.
+    fn batch_grid(&self, rows: usize) -> (u32, u32) {
+        match self.weight_format {
+            GpuWeightFormat::Auto => row_grid(rows.div_ceil(stored::ROWS)),
+            _ => row_grid(rows),
+        }
+    }
+
+    /// Workgroups for the embedding of a token.
+    fn embed_grid(&self) -> u32 {
+        let e = self.cfg.n_embd;
+        let lanes = match self.weight_format {
+            GpuWeightFormat::F16 => e / 2,
+            GpuWeightFormat::Auto | GpuWeightFormat::Q8_0 => e / 4,
+            GpuWeightFormat::F32 => e,
+        };
+        div_ceil(lanes, WG)
+    }
+
     /// Word offset of the K data region for GPU layer `idx`.
     fn k_data_base(&self, idx: usize) -> u32 {
         (idx * self.k_layer_words) as u32
@@ -1895,11 +2026,7 @@ impl GpuShared {
         debug_assert!(stride >= 64 && stride % align == 0);
         let mut arena: Vec<u8> = Vec::new();
 
-        let embed_gx = match self.weight_format {
-            GpuWeightFormat::F16 => div_ceil(e / 2, WG),
-            GpuWeightFormat::Q8_0 => div_ceil(e / 4, WG),
-            GpuWeightFormat::F32 => div_ceil(e, WG),
-        };
+        let embed_gx = self.embed_grid();
         let embed_item = push_batch_item(
             &mut arena,
             stride,
@@ -1950,14 +2077,13 @@ impl GpuShared {
                     let rows: usize = $rows;
                     let cols: usize = $cols;
                     let wi = self.weight_index[&lp($name)];
+                    let (gx, gy) = self.batch_grid(rows);
+                    let kernel = self.kinds.of_matrix(wi);
                     items.push(push_batch_item(
                         &mut arena,
                         stride,
                         BatchBgKey::Weight(wi),
-                        BatchStepKind::Matvec {
-                            gx: (rows as u32).min(65535),
-                            gy: div_ceil(rows, 65535),
-                        },
+                        BatchStepKind::Matvec { gx, gy, kernel },
                         MatvecParams {
                             rows: rows as u32,
                             cols: cols as u32,
@@ -2277,6 +2403,7 @@ impl GpuShared {
                     BatchStepKind::Matvec {
                         gx: (ne as u32).min(65535),
                         gy: div_ceil(ne, 65535),
+                        kernel: self.kinds.of_matrix(router_i),
                     },
                     MatvecParams {
                         rows: ne as u32,
@@ -2313,13 +2440,15 @@ impl GpuShared {
             } else {
                 let gate_i = self.weight_index[&lp("ffn_gate")];
                 let up_i = self.weight_index[&lp("ffn_up")];
+                let (gx, gy) = self.batch_grid(ff);
                 items.push(push_batch_item(
                     &mut arena,
                     stride,
                     BatchBgKey::GateUp(gate_i, up_i),
                     BatchStepKind::GateUp {
-                        gx: (ff as u32).min(65535),
-                        gy: div_ceil(ff, 65535),
+                        gx,
+                        gy,
+                        kernel: self.kinds.of_gate_up([gate_i, up_i]),
                     },
                     GateUpParams {
                         rows: ff as u32,
@@ -2379,13 +2508,15 @@ impl GpuShared {
         // The final layer's residual RMSNorm already wrote the output-normalized
         // hidden rows into `layout.norm` for all tokens.
         let vocab = cfg.n_vocab;
+        let (gx, gy) = self.batch_grid(vocab);
         let head_item = push_batch_item(
             &mut arena,
             stride,
             BatchBgKey::Weight(self.output_idx),
             BatchStepKind::Matvec {
-                gx: (vocab as u32).min(65535),
-                gy: div_ceil(vocab, 65535),
+                gx,
+                gy,
+                kernel: self.kinds.of_matrix(self.output_idx),
             },
             MatvecParams {
                 rows: vocab as u32,
@@ -2594,6 +2725,7 @@ impl GpuShared {
         moe_fast_path: crate::config::MoeFastPath,
         offload_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
     ) -> Result<Self, String> {
+        let weight_format = crate::planner::resolve_gpu_weights(gguf, &cfg, weight_format);
         let weight_f16 = weight_format == GpuWeightFormat::F16;
         let weight_q8 = weight_format == GpuWeightFormat::Q8_0;
         let total_layers = cfg.n_layer;
@@ -2715,27 +2847,68 @@ impl GpuShared {
             bind_group_layouts: &[&bgl],
             push_constant_ranges: &[],
         });
+        let split_attn = paging.is_none()
+            && kv_type == KvCacheType::F16
+            && cfg.key_len == cfg.value_len
+            && gpu_attention::fits(cfg.key_len, cfg.gqa_group());
+        // --- Weight matrices: only the GPU-resident layers + output head ---
+        let has_output = gguf.tensor("output.weight").is_some();
+        let mut weight_names: Vec<String> = Vec::new();
+        if first_layer == 0 || !has_output {
+            weight_names.push("token_embd.weight".to_string());
+        }
+        if has_output {
+            weight_names.push("output.weight".to_string());
+        }
+        for l in first_layer..total_layers {
+            let suffixes: &[&str] = if cfg.is_moe() {
+                &MOE_GPU_WEIGHT_SUFFIXES
+            } else {
+                &DENSE_GPU_WEIGHT_SUFFIXES
+            };
+            for suffix in suffixes {
+                weight_names.push(format!("blk.{l}.{suffix}"));
+            }
+        }
+        let kinds = stored::Kinds::new(gguf, &weight_names, weight_format)?;
+        let embed_kind = kinds.kind(0);
+        let embed_single = SINGLE_MATRICES.embed(embed_kind);
+        let embed_batch = BATCH_MATRICES.embed(embed_kind);
         let pipelines = Pipelines {
-            matvec: make_pipeline(
-                &device,
-                &layout,
-                "loki-matvec",
-                match weight_format {
-                    GpuWeightFormat::F16 => include_str!("shaders/matvec_f16.wgsl"),
-                    GpuWeightFormat::Q8_0 => include_str!("shaders/matvec_q8.wgsl"),
-                    GpuWeightFormat::F32 => include_str!("shaders/matvec.wgsl"),
-                },
-            ),
-            qkv: make_pipeline(
-                &device,
-                &layout,
-                "loki-qkv-fused",
-                match weight_format {
-                    GpuWeightFormat::F16 => include_str!("shaders/qkv_fused_f16.wgsl"),
-                    GpuWeightFormat::Q8_0 => include_str!("shaders/qkv_fused_q8.wgsl"),
-                    GpuWeightFormat::F32 => include_str!("shaders/qkv_fused.wgsl"),
-                },
-            ),
+            matvec: kinds
+                .matvec
+                .iter()
+                .map(|&kinds| {
+                    let own;
+                    let source = match weight_format {
+                        GpuWeightFormat::Auto => {
+                            own = SINGLE_MATRICES.matvec(kinds);
+                            &own
+                        }
+                        GpuWeightFormat::F16 => include_str!("shaders/matvec_f16.wgsl"),
+                        GpuWeightFormat::Q8_0 => include_str!("shaders/matvec_q8.wgsl"),
+                        GpuWeightFormat::F32 => include_str!("shaders/matvec.wgsl"),
+                    };
+                    make_pipeline(&device, &layout, "loki-matvec", source)
+                })
+                .collect(),
+            qkv: kinds
+                .qkv
+                .iter()
+                .map(|&kinds| {
+                    let own;
+                    let source = match weight_format {
+                        GpuWeightFormat::Auto => {
+                            own = SINGLE_MATRICES.qkv(kinds);
+                            &own
+                        }
+                        GpuWeightFormat::F16 => include_str!("shaders/qkv_fused_f16.wgsl"),
+                        GpuWeightFormat::Q8_0 => include_str!("shaders/qkv_fused_q8.wgsl"),
+                        GpuWeightFormat::F32 => include_str!("shaders/qkv_fused.wgsl"),
+                    };
+                    make_pipeline(&device, &layout, "loki-qkv-fused", source)
+                })
+                .collect(),
             rmsnorm: make_pipeline(
                 &device,
                 &layout,
@@ -2763,21 +2936,37 @@ impl GpuShared {
                 &layout,
                 "loki-attn-fused",
                 match kv_type {
-                    KvCacheType::F16 => include_str!("shaders/attn_fused.wgsl"),
+                    KvCacheType::F16 => concat!(
+                        include_str!("shaders/attn_fused.wgsl"),
+                        include_str!("shaders/attn_values.wgsl")
+                    ),
                     KvCacheType::Int8 => include_str!("shaders/attn_fused_i8.wgsl"),
                     KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
                 },
             ),
-            gate_up: make_pipeline(
-                &device,
-                &layout,
-                "loki-gate-up-silu",
-                match weight_format {
-                    GpuWeightFormat::F16 => include_str!("shaders/gate_up_silu_f16.wgsl"),
-                    GpuWeightFormat::Q8_0 => include_str!("shaders/gate_up_silu_q8.wgsl"),
-                    GpuWeightFormat::F32 => include_str!("shaders/gate_up_silu.wgsl"),
-                },
-            ),
+            split_attn: split_attn.then(|| {
+                let source =
+                    gpu_attention::source(cfg.key_len, cfg.gqa_group(), 1, ATTENTION_BINDINGS);
+                ["part", "join"]
+                    .map(|entry| make_pipeline_entry(&device, &layout, entry, &source, entry))
+            }),
+            gate_up: kinds
+                .gate_up
+                .iter()
+                .map(|&kinds| {
+                    let own;
+                    let source = match weight_format {
+                        GpuWeightFormat::Auto => {
+                            own = SINGLE_MATRICES.gate_up(kinds);
+                            &own
+                        }
+                        GpuWeightFormat::F16 => include_str!("shaders/gate_up_silu_f16.wgsl"),
+                        GpuWeightFormat::Q8_0 => include_str!("shaders/gate_up_silu_q8.wgsl"),
+                        GpuWeightFormat::F32 => include_str!("shaders/gate_up_silu.wgsl"),
+                    };
+                    make_pipeline(&device, &layout, "loki-gate-up-silu", source)
+                })
+                .collect(),
             residual_rmsnorm: make_pipeline(
                 &device,
                 &layout,
@@ -2789,6 +2978,7 @@ impl GpuShared {
                 &layout,
                 "loki-embed",
                 match weight_format {
+                    GpuWeightFormat::Auto => &embed_single,
                     GpuWeightFormat::F16 => include_str!("shaders/embed_f16.wgsl"),
                     GpuWeightFormat::Q8_0 => include_str!("shaders/embed_q8.wgsl"),
                     GpuWeightFormat::F32 => include_str!("shaders/embed.wgsl"),
@@ -2879,37 +3069,46 @@ impl GpuShared {
             push_constant_ranges: &[],
         });
         let batch_pipelines = BatchPipelines {
-            matvec: make_pipeline(
-                &device,
-                &batch_layout,
-                "loki-batch-matvec",
-                match weight_format {
-                    GpuWeightFormat::F16 => include_str!("shaders/matvec_batch_f16.wgsl"),
-                    GpuWeightFormat::Q8_0 => include_str!("shaders/matvec_batch_q8.wgsl"),
-                    GpuWeightFormat::F32 => include_str!("shaders/matvec_batch_f32.wgsl"),
-                },
-            ),
-            gate_up: make_pipeline(
-                &device,
-                &batch_layout,
-                "loki-batch-gate-up-silu",
-                match weight_format {
-                    GpuWeightFormat::F16 => {
-                        include_str!("shaders/gate_up_silu_batch_f16.wgsl")
-                    }
-                    GpuWeightFormat::Q8_0 => {
-                        include_str!("shaders/gate_up_silu_batch_q8.wgsl")
-                    }
-                    GpuWeightFormat::F32 => {
-                        include_str!("shaders/gate_up_silu_batch_f32.wgsl")
-                    }
-                },
-            ),
+            matvec: kinds
+                .matvec
+                .iter()
+                .map(|&kinds| {
+                    let own;
+                    let source = match weight_format {
+                        GpuWeightFormat::Auto => {
+                            own = BATCH_MATRICES.matvec(kinds);
+                            &own
+                        }
+                        GpuWeightFormat::F16 => include_str!("shaders/matvec_batch_f16.wgsl"),
+                        GpuWeightFormat::Q8_0 => include_str!("shaders/matvec_batch_q8.wgsl"),
+                        GpuWeightFormat::F32 => include_str!("shaders/matvec_batch_f32.wgsl"),
+                    };
+                    make_pipeline(&device, &batch_layout, "loki-batch-matvec", source)
+                })
+                .collect(),
+            gate_up: kinds
+                .gate_up
+                .iter()
+                .map(|&kinds| {
+                    let own;
+                    let source = match weight_format {
+                        GpuWeightFormat::Auto => {
+                            own = BATCH_MATRICES.gate_up(kinds);
+                            &own
+                        }
+                        GpuWeightFormat::F16 => include_str!("shaders/gate_up_silu_batch_f16.wgsl"),
+                        GpuWeightFormat::Q8_0 => include_str!("shaders/gate_up_silu_batch_q8.wgsl"),
+                        GpuWeightFormat::F32 => include_str!("shaders/gate_up_silu_batch_f32.wgsl"),
+                    };
+                    make_pipeline(&device, &batch_layout, "loki-batch-gate-up-silu", source)
+                })
+                .collect(),
             embed: make_pipeline(
                 &device,
                 &batch_layout,
                 "loki-batch-embed",
                 match weight_format {
+                    GpuWeightFormat::Auto => &embed_batch,
                     GpuWeightFormat::F16 => include_str!("shaders/embed_batch_f16.wgsl"),
                     GpuWeightFormat::Q8_0 => include_str!("shaders/embed_batch_q8.wgsl"),
                     GpuWeightFormat::F32 => include_str!("shaders/embed_batch_f32.wgsl"),
@@ -2972,7 +3171,7 @@ impl GpuShared {
         let n_head = cfg.n_head;
 
         // --- 1-D helper vectors in `aux` (only for layers resident on the GPU) ---
-        let mut aux: Vec<f32> = Vec::new();
+        let mut aux: Vec<f32> = kinds.tables();
         let mut layer_aux: Vec<LayerAux> = Vec::with_capacity(num_layers);
         for l in first_layer..n_layer {
             let p = |s: &str| format!("blk.{l}.{s}");
@@ -3033,28 +3232,23 @@ impl GpuShared {
         let (rope_freqs, rope_attn_factor) = build_rope_freqs(&cfg);
         let rope_freq_off = push_aux(&mut aux, &rope_freqs);
 
-        // --- Weight matrices: only the GPU-resident layers + output head ---
-        let has_output = gguf.tensor("output.weight").is_some();
-        let mut weight_names: Vec<String> = Vec::new();
-        if first_layer == 0 || !has_output {
-            weight_names.push("token_embd.weight".to_string());
-        }
-        if has_output {
-            weight_names.push("output.weight".to_string());
-        }
-        for l in first_layer..n_layer {
-            let suffixes: &[&str] = if cfg.is_moe() {
-                &MOE_GPU_WEIGHT_SUFFIXES
-            } else {
-                &DENSE_GPU_WEIGHT_SUFFIXES
-            };
-            for suffix in suffixes {
-                weight_names.push(format!("blk.{l}.{suffix}"));
-            }
-        }
         let mut weight_buffers: Vec<WeightBuffer> = Vec::with_capacity(weight_names.len());
         let mut weight_index: HashMap<String, usize> = HashMap::with_capacity(weight_names.len());
-        for name in &weight_names {
+        for (at, name) in weight_names.iter().enumerate() {
+            if weight_format == GpuWeightFormat::Auto && kinds.kind(at) != "f16" {
+                let bytes = stored_rows(gguf, &cfg, name)?;
+                if bytes.len() as u64 > max_buffer.min(max_binding) {
+                    return Err(format!(
+                        "tensor '{name}' needs {} MiB, above the GPU storage-buffer limit ({} MiB binding / {} MiB buffer)",
+                        bytes.len() / (1024 * 1024),
+                        max_binding / (1024 * 1024),
+                        max_buffer / (1024 * 1024)
+                    ));
+                }
+                weight_index.insert(name.clone(), weight_buffers.len());
+                weight_buffers.push(WeightBuffer::init(&device, &queue, name, &bytes));
+                continue;
+            }
             let mut values = gguf
                 .tensor_f32(name)
                 .map_err(|e| format!("failed to dequantize '{name}' for GPU upload: {e}"))?;
@@ -3063,7 +3257,7 @@ impl GpuShared {
                     .par_chunks_exact_mut(cfg.key_len * e)
                     .for_each(|head| split_rotary_pairs(head, e, cfg.rope_dim));
             }
-            let (buf, bytes) = if weight_f16 {
+            let (buf, bytes) = if weight_f16 || weight_format == GpuWeightFormat::Auto {
                 let info = gguf
                     .tensor(name)
                     .ok_or_else(|| format!("tensor '{name}' missing"))?;
@@ -3139,8 +3333,9 @@ impl GpuShared {
         let mut total_floats: usize = 0;
         let mut alloc = |n: usize| -> Result<u32, String> {
             let off = total_floats;
+            // The attention reads vec4s.
             total_floats = total_floats
-                .checked_add(n)
+                .checked_add(n.next_multiple_of(4))
                 .ok_or_else(|| "activation scratch size overflow".to_string())?;
             if total_floats > u32::MAX as usize {
                 return Err("activation scratch exceeds 2^32 floats".to_string());
@@ -3149,7 +3344,8 @@ impl GpuShared {
         };
         let scores_len = n_head
             .checked_mul(capacity)
-            .ok_or_else(|| "attention score buffer overflow".to_string())?;
+            .ok_or_else(|| "attention score buffer overflow".to_string())?
+            .max(gpu_attention::part_floats(cfg.key_len, n_head, capacity));
         let act_layout = ActLayout {
             x: alloc(e)?,
             norm: alloc(e)?,
@@ -3250,6 +3446,7 @@ impl GpuShared {
             _batch_bgl: batch_bgl,
             _batch_layout: batch_layout,
             batch_pipelines,
+            prompt_pipelines: OnceLock::new(),
             aux: aux_buf,
             dummy_weight,
             weights: weight_buffers,
@@ -3278,6 +3475,7 @@ impl GpuShared {
                 staging_size
             },
             weight_format,
+            kinds,
             first_layer,
             num_layers,
             kv_words,
@@ -3560,7 +3758,10 @@ impl GpuShared {
                 &md_layout,
                 "loki-md-attn",
                 match self.kv_type {
-                    KvCacheType::F16 => include_str!("shaders/md_attn.wgsl"),
+                    KvCacheType::F16 => concat!(
+                        include_str!("shaders/md_attn.wgsl"),
+                        include_str!("shaders/attn_values.wgsl")
+                    ),
                     KvCacheType::Int8 => include_str!("shaders/md_attn_i8.wgsl"),
                     KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
                 },
@@ -3571,29 +3772,45 @@ impl GpuShared {
                 "loki-md-qk-norm",
                 include_str!("shaders/md_qk_norm.wgsl"),
             ),
-            qkv: make_pipeline(
-                device,
-                &md_qkv_layout,
-                "loki-md-qkv",
-                match self.weight_format {
-                    GpuWeightFormat::F16 => include_str!("shaders/md_qkv_batch_f16.wgsl"),
-                    GpuWeightFormat::F32 => include_str!("shaders/md_qkv_batch_f32.wgsl"),
-                    GpuWeightFormat::Q8_0 => include_str!("shaders/md_qkv_batch_q8.wgsl"),
-                },
-            ),
+            qkv: self
+                .kinds
+                .qkv
+                .iter()
+                .map(|&kinds| {
+                    let own;
+                    let source = match self.weight_format {
+                        GpuWeightFormat::Auto => {
+                            own = MD_MATRICES.qkv(kinds);
+                            &own
+                        }
+                        GpuWeightFormat::F16 => include_str!("shaders/md_qkv_batch_f16.wgsl"),
+                        GpuWeightFormat::Q8_0 => include_str!("shaders/md_qkv_batch_q8.wgsl"),
+                        GpuWeightFormat::F32 => include_str!("shaders/md_qkv_batch_f32.wgsl"),
+                    };
+                    make_pipeline(device, &md_qkv_layout, "loki-md-qkv", source)
+                })
+                .collect(),
             // 256-thread multi-row gate+up+SwiGLU matching solo accumulation
             // order (the 128-thread prefill tile kernel is not bit-identical
             // to solo decode, which int8 KV quantization can amplify).
-            gate_up: make_pipeline(
-                device,
-                &self._batch_layout,
-                "loki-md-gate-up",
-                match self.weight_format {
-                    GpuWeightFormat::F16 => include_str!("shaders/md_gate_up_f16.wgsl"),
-                    GpuWeightFormat::F32 => include_str!("shaders/md_gate_up_f32.wgsl"),
-                    GpuWeightFormat::Q8_0 => include_str!("shaders/md_gate_up_q8.wgsl"),
-                },
-            ),
+            gate_up: self
+                .kinds
+                .gate_up
+                .iter()
+                .map(|&kinds| {
+                    let own;
+                    let source = match self.weight_format {
+                        GpuWeightFormat::Auto => {
+                            own = BATCH_MATRICES.gate_up(kinds);
+                            &own
+                        }
+                        GpuWeightFormat::F16 => include_str!("shaders/md_gate_up_f16.wgsl"),
+                        GpuWeightFormat::Q8_0 => include_str!("shaders/md_gate_up_q8.wgsl"),
+                        GpuWeightFormat::F32 => include_str!("shaders/md_gate_up_f32.wgsl"),
+                    };
+                    make_pipeline(device, &self._batch_layout, "loki-md-gate-up", source)
+                })
+                .collect(),
         };
 
         // Row-major activation arena: `[MD_MAX_ROWS, dim]` per region.
@@ -3681,11 +3898,7 @@ impl GpuShared {
         debug_assert!(MD_PARAM_STRIDE >= align.max(64));
         let mut arena: Vec<u8> = Vec::new();
 
-        let embed_gx = match self.weight_format {
-            GpuWeightFormat::F16 => div_ceil(e / 2, WG),
-            GpuWeightFormat::Q8_0 => div_ceil(e / 4, WG),
-            GpuWeightFormat::F32 => div_ceil(e, WG),
-        };
+        let embed_gx = self.embed_grid();
         let embed_item = push_md_item(
             &mut arena,
             BatchBgKey::Embed,
@@ -3732,11 +3945,12 @@ impl GpuShared {
                         .weight_index
                         .get(&key)
                         .ok_or_else(|| format!("missing GPU weight '{key}'"))?;
-                    let (gx, gy) = row_grid(rows);
+                    let (gx, gy) = self.batch_grid(rows);
+                    let kernel = self.kinds.of_matrix(wi);
                     items.push(push_md_item(
                         &mut arena,
                         BatchBgKey::Weight(wi),
-                        MdKind::Matvec { gx, gy },
+                        MdKind::Matvec { gx, gy, kernel },
                         MatvecParams {
                             rows: rows as u32,
                             cols: cols as u32,
@@ -3763,12 +3977,13 @@ impl GpuShared {
                 .weight_index
                 .get(&lp("attn_v.weight"))
                 .ok_or_else(|| format!("missing GPU weight '{}'", lp("attn_v.weight")))?;
-            let (qkv_gx, qkv_gy) = row_grid(q_dim + kv_dim + v_dim);
+            let (qkv_gx, qkv_gy) = self.batch_grid(q_dim + kv_dim + v_dim);
             items.push(push_md_qkv_item(
                 &mut arena,
                 MdKind::Qkv {
                     gx: qkv_gx,
                     gy: qkv_gy,
+                    kernel: self.kinds.of_qkv([wi_q, wi_k, wi_v]),
                 },
                 QkvParams {
                     rows_q: q_dim as u32,
@@ -4013,12 +4228,14 @@ impl GpuShared {
                 .weight_index
                 .get(&lp("ffn_up.weight"))
                 .ok_or_else(|| format!("missing GPU weight '{}'", lp("ffn_up.weight")))?;
+            let (gx, gy) = self.batch_grid(ff);
             items.push(push_md_item(
                 &mut arena,
                 BatchBgKey::GateUp(gate_i, up_i),
                 MdKind::GateUp {
-                    gx: (ff as u32).min(65535),
-                    gy: div_ceil(ff, 65535),
+                    gx,
+                    gy,
+                    kernel: self.kinds.of_gate_up([gate_i, up_i]),
                 },
                 GateUpParams {
                     rows: ff as u32,
@@ -4061,13 +4278,14 @@ impl GpuShared {
             ));
             layer_ops.push(items);
         }
-        let (head_gx, head_gy) = row_grid(vocab);
+        let (head_gx, head_gy) = self.batch_grid(vocab);
         let head_item = push_md_item(
             &mut arena,
             BatchBgKey::Weight(self.output_idx),
             MdKind::Matvec {
                 gx: head_gx,
                 gy: head_gy,
+                kernel: self.kinds.of_matrix(self.output_idx),
             },
             MatvecParams {
                 rows: vocab as u32,
@@ -4279,11 +4497,24 @@ impl GpuShared {
         let special = op.kind.is_special();
         let (pipeline, gx, gy, gz) = match op.kind {
             MdKind::Embed { gx } => (&batch_pipes.embed, gx, rows as u32, 1),
-            MdKind::Matvec { gx, gy } => (&batch_pipes.matvec, gx, gy, div_ceil(rows, BATCH_TILE)),
-            MdKind::Qkv { gx, gy } => (&md.pipelines.qkv, gx, gy, div_ceil(rows, BATCH_TILE)),
-            MdKind::GateUp { gx, gy } => {
-                (&md.pipelines.gate_up, gx, gy, div_ceil(rows, BATCH_TILE))
-            }
+            MdKind::Matvec { gx, gy, kernel } => (
+                &batch_pipes.matvec[kernel],
+                gx,
+                gy,
+                div_ceil(rows, BATCH_TILE),
+            ),
+            MdKind::Qkv { gx, gy, kernel } => (
+                &md.pipelines.qkv[kernel],
+                gx,
+                gy,
+                div_ceil(rows, BATCH_TILE),
+            ),
+            MdKind::GateUp { gx, gy, kernel } => (
+                &md.pipelines.gate_up[kernel],
+                gx,
+                gy,
+                div_ceil(rows, BATCH_TILE),
+            ),
             MdKind::RmsNorm { gx_per_token } => (
                 &batch_pipes.rmsnorm,
                 (rows as u32).saturating_mul(gx_per_token),
@@ -4588,11 +4819,7 @@ impl GpuShared {
             params: Vec::new(),
         };
         let embed_step = if first_layer == 0 {
-            let embed_gx = match self.weight_format {
-                GpuWeightFormat::F16 => div_ceil(e / 2, WG),
-                GpuWeightFormat::Q8_0 => div_ceil(e / 4, WG),
-                GpuWeightFormat::F32 => div_ceil(e, WG),
-            };
+            let embed_gx = self.embed_grid();
             Some(builder.push(
                 StepKind::Embed { gx: embed_gx },
                 EmbedParams {
@@ -4647,9 +4874,11 @@ impl GpuShared {
             macro_rules! matvec {
                 ($rows:expr, $cols:expr, $in_off:expr, $out_off:expr, $bias:expr, $name:expr) => {{
                     let rows: usize = $rows;
-                    let (gx, gy) = matvec_grid(rows);
+                    let (gx, gy) = self.single_grid(rows);
+                    let weight = weight_index[&lp($name)];
+                    let kernel = self.kinds.of_matrix(weight);
                     builder.push(
-                        StepKind::Matvec { gx, gy },
+                        StepKind::Matvec { gx, gy, kernel },
                         MatvecParams {
                             rows: rows as u32,
                             cols: $cols as u32,
@@ -4660,18 +4889,20 @@ impl GpuShared {
                             _p1: 0,
                             _p2: 0,
                         },
-                        &weight_buffers[weight_index[&lp($name)]],
+                        &weight_buffers[weight],
                     )
                 }};
             }
 
             // Fused Q/K/V projections from the already-normalized `norm` buffer.
             let qkv_rows = q_dim + kv_dim + v_dim;
-            let (qkv_gx, qkv_gy) = matvec_grid(qkv_rows);
+            let (qkv_gx, qkv_gy) = self.single_grid(qkv_rows);
+            let qkv = ["attn_q", "attn_k", "attn_v"].map(|name| weight_index[&lp(name)]);
             steps.push(builder.push3(
                 StepKind::Qkv {
                     gx: qkv_gx,
                     gy: qkv_gy,
+                    kernel: self.kinds.of_qkv(qkv),
                 },
                 QkvParams {
                     rows_q: q_dim as u32,
@@ -4687,9 +4918,9 @@ impl GpuShared {
                     v_bias: la.v_bias.unwrap_or(NO_BIAS),
                     _p0: 0,
                 },
-                &weight_buffers[weight_index[&lp("attn_q")]],
-                &weight_buffers[weight_index[&lp("attn_k")]],
-                &weight_buffers[weight_index[&lp("attn_v")]],
+                &weight_buffers[qkv[0]],
+                &weight_buffers[qkv[1]],
+                &weight_buffers[qkv[2]],
             ));
             match (la.q_norm, la.k_norm) {
                 (Some(q_weight_off), Some(k_weight_off)) => {
@@ -4901,6 +5132,30 @@ impl GpuShared {
                         },
                         dummy_weight,
                     ));
+                    if self.pipelines.split_attn.is_some() && k_base % 2 == 0 && v_base % 2 == 0 {
+                        let params = gpu_attention::AttendParams {
+                            q: act_layout.q / 4,
+                            out: act_layout.attn / 4,
+                            keys: k_base / 2,
+                            values: v_base / 2,
+                            kv_heads: n_head_kv as u32,
+                            kv_step: kv_dim_u / 4,
+                            scale: attn_scale,
+                            parts: act_layout.scores / 4,
+                            span: 0,
+                            window: 0,
+                            start: 0,
+                            tokens: 0,
+                        };
+                        let part = StepKind::AttnPart {
+                            kv_heads: n_head_kv as u32,
+                        };
+                        let join = StepKind::AttnJoin {
+                            heads: n_head as u32,
+                        };
+                        steps.push(builder.push(part, params, dummy_weight));
+                        steps.push(builder.push(join, params, dummy_weight));
+                    }
                 }
             }
             // Output projection.
@@ -4931,9 +5186,14 @@ impl GpuShared {
                 // Router matvec writes `n_expert` logits into `act.router`;
                 // the host reads them back, routes, then runs the expert FFN.
                 let ne = cfg.n_expert;
-                let (r_gx, r_gy) = matvec_grid(ne);
+                let (r_gx, r_gy) = self.single_grid(ne);
+                let router = weight_index[&lp("ffn_gate_inp")];
                 steps.push(builder.push(
-                    StepKind::Matvec { gx: r_gx, gy: r_gy },
+                    StepKind::Matvec {
+                        gx: r_gx,
+                        gy: r_gy,
+                        kernel: self.kinds.of_matrix(router),
+                    },
                     MatvecParams {
                         rows: ne as u32,
                         cols: e as u32,
@@ -4944,7 +5204,7 @@ impl GpuShared {
                         _p1: 0,
                         _p2: 0,
                     },
-                    &weight_buffers[weight_index[&lp("ffn_gate_inp")]],
+                    &weight_buffers[router],
                 ));
                 let next_norm = if idx + 1 < num_layers {
                     layer_aux[idx + 1].attn_norm
@@ -4969,11 +5229,13 @@ impl GpuShared {
                 ));
             } else {
                 // Fused gate + up projections and SwiGLU activation.
-                let (gate_gx, gate_gy) = matvec_grid(ff);
+                let (gate_gx, gate_gy) = self.single_grid(ff);
+                let gate_up = ["ffn_gate", "ffn_up"].map(|name| weight_index[&lp(name)]);
                 steps.push(builder.push2(
                     StepKind::GateUp {
                         gx: gate_gx,
                         gy: gate_gy,
+                        kernel: self.kinds.of_gate_up(gate_up),
                     },
                     GateUpParams {
                         rows: ff as u32,
@@ -4985,8 +5247,8 @@ impl GpuShared {
                         _p2: 0,
                         _p3: 0,
                     },
-                    &weight_buffers[weight_index[&lp("ffn_gate")]],
-                    &weight_buffers[weight_index[&lp("ffn_up")]],
+                    &weight_buffers[gate_up[0]],
+                    &weight_buffers[gate_up[1]],
                 ));
                 steps.push(matvec!(
                     e,
@@ -5022,11 +5284,12 @@ impl GpuShared {
 
         // Vocabulary projection from the final `norm` produced by the last layer.
         let mut out_steps = Vec::with_capacity(1);
-        let (out_gx, out_gy) = matvec_grid(vocab);
+        let (out_gx, out_gy) = self.single_grid(vocab);
         out_steps.push(builder.push(
             StepKind::Matvec {
                 gx: out_gx,
                 gy: out_gy,
+                kernel: self.kinds.of_matrix(output_idx),
             },
             MatvecParams {
                 rows: vocab as u32,
@@ -5081,6 +5344,7 @@ impl GpuShared {
             post_steps,
             out_steps,
             batch,
+            long_prompt: OnDemand::default(),
             moe,
             logits_cpu: Vec::new(),
         })
@@ -5409,14 +5673,28 @@ impl GpuRunner {
 
     /// Shared dispatch resolver for single-pass (`dispatch_step`) and
     /// per-step (`encode_step`) encoders, including paged-KV pipeline choice.
+    /// Parts of the attention for the token at `pos`, see [`gpu_attention::parts`].
+    fn attention_parts(&self, pos: usize) -> u32 {
+        match self.shared.pipelines.split_attn {
+            Some(_) => gpu_attention::parts(pos + 1),
+            None => 1,
+        }
+    }
+
+    /// `None` if the step does nothing for this number of parts of the attention.
     fn resolve_step_pipeline<'a>(
         shared: &'a GpuShared,
         step: &Step,
-    ) -> (&'a wgpu::ComputePipeline, u32, u32) {
+        parts: u32,
+    ) -> Option<(&'a wgpu::ComputePipeline, u32, u32)> {
         let paged = shared.paged.as_ref();
-        match step.kind {
-            StepKind::Matvec { gx, gy } => (&shared.pipelines.matvec, gx, gy),
-            StepKind::Qkv { gx, gy } => (&shared.pipelines.qkv, gx, gy),
+        let split = shared.pipelines.split_attn.as_ref().filter(|_| parts > 1);
+        Some(match step.kind {
+            StepKind::AttnPart { kv_heads } => (&split?[0], kv_heads, parts),
+            StepKind::AttnJoin { heads } => (&split?[1], heads, 1),
+            StepKind::Attn { .. } if split.is_some() => return None,
+            StepKind::Matvec { gx, gy, kernel } => (&shared.pipelines.matvec[kernel], gx, gy),
+            StepKind::Qkv { gx, gy, kernel } => (&shared.pipelines.qkv[kernel], gx, gy),
             StepKind::RmsNorm { gx } => (&shared.pipelines.rmsnorm, gx, 1),
             StepKind::QkNorm { gx } => (&shared.pipelines.qk_norm, gx, 1),
             StepKind::Embed { gx } => (&shared.pipelines.embed, gx, 1),
@@ -5444,20 +5722,34 @@ impl GpuRunner {
                 gx,
                 1,
             ),
-            StepKind::GateUp { gx, gy } => (&shared.pipelines.gate_up, gx, gy),
+            StepKind::GateUp { gx, gy, kernel } => (&shared.pipelines.gate_up[kernel], gx, gy),
             StepKind::ResNorm { gx } => (&shared.pipelines.residual_rmsnorm, gx, 1),
-        }
+        })
     }
 
-    fn dispatch_step<'a>(pass: &mut wgpu::ComputePass<'a>, shared: &'a GpuShared, step: &'a Step) {
-        let (pipeline, gx, gy) = Self::resolve_step_pipeline(shared, step);
+    fn dispatch_step<'a>(
+        pass: &mut wgpu::ComputePass<'a>,
+        shared: &'a GpuShared,
+        step: &'a Step,
+        parts: u32,
+    ) {
+        let Some((pipeline, gx, gy)) = Self::resolve_step_pipeline(shared, step, parts) else {
+            return;
+        };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &step.bg, &[]);
         pass.dispatch_workgroups(gx.max(1), gy.max(1), 1);
     }
 
-    fn encode_step(encoder: &mut wgpu::CommandEncoder, shared: &GpuShared, step: &Step) {
-        let (pipeline, gx, gy) = Self::resolve_step_pipeline(shared, step);
+    fn encode_step(
+        encoder: &mut wgpu::CommandEncoder,
+        shared: &GpuShared,
+        step: &Step,
+        parts: u32,
+    ) {
+        let Some((pipeline, gx, gy)) = Self::resolve_step_pipeline(shared, step, parts) else {
+            return;
+        };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: None,
             timestamp_writes: None,
@@ -5840,18 +6132,19 @@ impl GpuRunner {
         Ok(())
     }
 
-    fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder, need_logits: bool) {
+    fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder, pos: usize, need_logits: bool) {
+        let parts = self.attention_parts(pos);
         for step in &self.pre_steps {
-            Self::encode_step(encoder, &self.shared, step);
+            Self::encode_step(encoder, &self.shared, step, parts);
         }
         for steps in &self.layer_steps {
             for step in steps {
-                Self::encode_step(encoder, &self.shared, step);
+                Self::encode_step(encoder, &self.shared, step, parts);
             }
         }
         if need_logits {
             for step in &self.out_steps {
-                Self::encode_step(encoder, &self.shared, step);
+                Self::encode_step(encoder, &self.shared, step, parts);
             }
             let bytes = (self.shared.cfg.n_vocab * 4) as u64;
             encoder.copy_buffer_to_buffer(
@@ -5959,6 +6252,8 @@ impl GpuRunner {
         token: Option<u32>,
         hidden: Option<&[f32]>,
     ) -> Result<(), EngineError> {
+        // The kernels for parts do not know pages.
+        let parts = 1;
         let shared = Arc::clone(&self.shared);
         let paged = shared
             .paged
@@ -5998,19 +6293,19 @@ impl GpuRunner {
                             label: Some("loki-paged-forward"),
                         });
                 if let Some(embed) = &self.embed_step {
-                    Self::encode_step(&mut encoder, &shared, embed);
+                    Self::encode_step(&mut encoder, &shared, embed, parts);
                 }
                 for step in &self.pre_steps {
-                    Self::encode_step(&mut encoder, &shared, step);
+                    Self::encode_step(&mut encoder, &shared, step, parts);
                 }
                 for steps in &self.layer_steps {
                     for step in steps {
-                        Self::encode_step(&mut encoder, &shared, step);
+                        Self::encode_step(&mut encoder, &shared, step, parts);
                     }
                 }
                 if need_logits {
                     for step in &self.out_steps {
-                        Self::encode_step(&mut encoder, &shared, step);
+                        Self::encode_step(&mut encoder, &shared, step, parts);
                     }
                     let bytes = (shared.cfg.n_vocab * 4) as u64;
                     encoder.copy_buffer_to_buffer(
@@ -6036,18 +6331,18 @@ impl GpuRunner {
                             });
                     if li == 0 {
                         if let Some(embed) = &self.embed_step {
-                            Self::encode_step(&mut encoder, &shared, embed);
+                            Self::encode_step(&mut encoder, &shared, embed, parts);
                         }
                         for step in &self.pre_steps {
-                            Self::encode_step(&mut encoder, &shared, step);
+                            Self::encode_step(&mut encoder, &shared, step, parts);
                         }
                     }
                     for step in steps {
-                        Self::encode_step(&mut encoder, &shared, step);
+                        Self::encode_step(&mut encoder, &shared, step, parts);
                     }
                     if li + 1 == layer_count && need_logits {
                         for step in &self.out_steps {
-                            Self::encode_step(&mut encoder, &shared, step);
+                            Self::encode_step(&mut encoder, &shared, step, parts);
                         }
                         let bytes = (shared.cfg.n_vocab * 4) as u64;
                         encoder.copy_buffer_to_buffer(
@@ -6092,14 +6387,15 @@ impl GpuRunner {
             ));
         }
         self.write_state(pos, token);
+        let parts = self.attention_parts(pos);
         let cb = if need_logits {
             match self.prefetch_cmd.take() {
-                Some(cb) => cb,
-                None => self.encode_decode_cb(true),
+                Some((prepared, cb)) if prepared == parts => cb,
+                _ => self.encode_decode_cb(parts, true),
             }
         } else {
             // Keep any prefetched logits command buffer for the next decode call.
-            self.encode_decode_cb(false)
+            self.encode_decode_cb(parts, false)
         };
         self.shared.queue.submit(Some(cb));
         if need_logits {
@@ -6107,10 +6403,12 @@ impl GpuRunner {
             // current one. The command buffer only binds buffers and static
             // params; the per-token position/token uniform is written by
             // `write_state` immediately before the next submit, so one
-            // pre-encoded buffer can run any decode position. It stays valid
+            // pre-encoded buffer can run any decode position with as many parts of
+            // the attention. It stays valid
             // across prefill/verify/reset because those only change buffer
             // contents (KV/state), not bind groups or static params.
-            self.prefetch_cmd = Some(self.encode_decode_cb(true));
+            let parts = self.attention_parts(pos + 1);
+            self.prefetch_cmd = Some((parts, self.encode_decode_cb(parts, true)));
         }
         self.pos = pos + 1;
         if need_logits {
@@ -6133,7 +6431,7 @@ impl GpuRunner {
     /// dispatch); this is not a WGSL/WebGPU language guarantee, so re-verify
     /// on wgpu upgrades or other backends. Paged KV keeps the per-step
     /// `encode_step` path.
-    fn encode_decode_cb(&self, need_logits: bool) -> wgpu::CommandBuffer {
+    fn encode_decode_cb(&self, parts: u32, need_logits: bool) -> wgpu::CommandBuffer {
         let mut encoder =
             self.shared
                 .device
@@ -6146,19 +6444,19 @@ impl GpuRunner {
                 timestamp_writes: None,
             });
             if let Some(embed) = &self.embed_step {
-                Self::dispatch_step(&mut pass, &self.shared, embed);
+                Self::dispatch_step(&mut pass, &self.shared, embed, parts);
             }
             for step in &self.pre_steps {
-                Self::dispatch_step(&mut pass, &self.shared, step);
+                Self::dispatch_step(&mut pass, &self.shared, step, parts);
             }
             for steps in &self.layer_steps {
                 for step in steps {
-                    Self::dispatch_step(&mut pass, &self.shared, step);
+                    Self::dispatch_step(&mut pass, &self.shared, step, parts);
                 }
             }
             if need_logits {
                 for step in &self.out_steps {
-                    Self::dispatch_step(&mut pass, &self.shared, step);
+                    Self::dispatch_step(&mut pass, &self.shared, step, parts);
                 }
             }
         }
@@ -6220,11 +6518,11 @@ impl GpuRunner {
                 )
             }
             BatchStepKind::Embed { gx } => (&pipes.embed, gx, tokens as u32, 1),
-            BatchStepKind::Matvec { gx, gy } => {
-                (&pipes.matvec, gx, gy, div_ceil(tokens, BATCH_TILE))
+            BatchStepKind::Matvec { gx, gy, kernel } => {
+                (&pipes.matvec[kernel], gx, gy, div_ceil(tokens, BATCH_TILE))
             }
-            BatchStepKind::GateUp { gx, gy } => {
-                (&pipes.gate_up, gx, gy, div_ceil(tokens, BATCH_TILE))
+            BatchStepKind::GateUp { gx, gy, kernel } => {
+                (&pipes.gate_up[kernel], gx, gy, div_ceil(tokens, BATCH_TILE))
             }
             BatchStepKind::RmsNorm { gx_per_token } => (
                 &pipes.rmsnorm,
@@ -6306,7 +6604,7 @@ impl GpuRunner {
                     Self::encode_batch_op(&mut encoder, &self.shared, op, batch, b);
                 }
                 for step in &self.out_steps {
-                    Self::encode_step(&mut encoder, &self.shared, step);
+                    Self::encode_step(&mut encoder, &self.shared, step, 1);
                 }
                 encoder.copy_buffer_to_buffer(
                     &self.act,
@@ -6380,7 +6678,7 @@ impl GpuRunner {
                     Self::encode_batch_op(encoder, &shared, op, batch, b);
                 }
                 for step in &self.out_steps {
-                    Self::encode_step(encoder, &shared, step);
+                    Self::encode_step(encoder, &shared, step, 1);
                 }
                 encoder.copy_buffer_to_buffer(
                     &self.act,
@@ -6472,6 +6770,54 @@ impl GpuRunner {
         Ok(())
     }
 
+    /// Prompt tokens that [`Self::prefill_tokens`] takes at once, at best.
+    pub(crate) fn prompt_chunk(&self) -> usize {
+        self.shared.long_prompt_tokens().unwrap_or(BATCH_MAX)
+    }
+
+    /// Run the first of `tokens` through the kernels for long prompts, and return how
+    /// many: `None` if there are too few, or the kernels cannot be used.
+    fn prefill_long(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        need_last_logits: bool,
+    ) -> Result<Option<usize>, EngineError> {
+        if tokens.len() < prompt::WORTH_TOKENS {
+            return Ok(None);
+        }
+        let shared = Arc::clone(&self.shared);
+        let Some((fewest, most)) = shared.long_prompt_range() else {
+            return Ok(None);
+        };
+        let kv = match (&self._kv_own, &shared.md) {
+            (Some(kv), _) => kv,
+            (None, Some(md)) => &md.kv,
+            (None, None) => return Ok(None),
+        };
+        let new = |tokens| shared.long_prompt(kv, &self.act, tokens);
+        let Some(long) = self.long_prompt.get(fewest, most, new) else {
+            return Ok(None);
+        };
+        let count = tokens.len().min(long.tokens);
+        let need_logits = need_last_logits && count == tokens.len();
+        let finish = |encoder: &mut wgpu::CommandEncoder| {
+            for step in &self.out_steps {
+                Self::encode_step(encoder, &shared, step, 1);
+            }
+            let from = shared.act_layout.logits as u64 * 4;
+            let bytes = (shared.cfg.n_vocab * 4) as u64;
+            encoder.copy_buffer_to_buffer(&self.act, from, &self.staging, 0, bytes);
+        };
+        let tokens = &tokens[..count];
+        long.run(&shared, tokens, pos, self.kv_slot_off, finish, need_logits);
+        self.pos = pos + count;
+        if need_logits {
+            self.read_logits()?;
+        }
+        Ok(Some(count))
+    }
+
     /// Batched prompt prefill for the full-GPU runner: process `tokens` in
     /// chunks of up to `BATCH_MAX`, reusing each weight read across tokens and
     /// returning the logits of the final token when `need_last_logits` is set.
@@ -6513,7 +6859,13 @@ impl GpuRunner {
         let mut pos = start_pos;
         let mut idx = 0usize;
         while idx < tokens.len() {
-            let b = (tokens.len() - idx).min(BATCH_MAX);
+            let rest = &tokens[idx..];
+            if let Some(b) = self.prefill_long(rest, pos, need_last_logits)? {
+                pos += b;
+                idx += b;
+                continue;
+            }
+            let b = rest.len().min(BATCH_MAX);
             let last_chunk = idx + b == tokens.len();
             self.prefill_chunk(&tokens[idx..idx + b], pos, need_last_logits && last_chunk)?;
             pos += b;
@@ -6573,7 +6925,7 @@ impl GpuRunner {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("loki-forward-hybrid"),
                 });
-        self.encode_layers(&mut encoder, need_logits);
+        self.encode_layers(&mut encoder, pos, need_logits);
         self.shared.queue.submit(Some(encoder.finish()));
         self.pos = pos + 1;
         if need_logits {
@@ -7495,16 +7847,34 @@ mod tests {
         )
     }
 
+    /// Halves may differ by the last bit, see [`assert_logits_eq`].
+    fn assert_snapshots_eq(a: &[u8], b: &[u8], kv_type: KvCacheType, what: &str) {
+        if kv_type != KvCacheType::F16 {
+            assert_eq!(a, b, "{what}");
+            return;
+        }
+        assert_eq!(a.len(), b.len(), "{what}");
+        let halves = |bytes: &[u8]| -> Vec<f32> {
+            let half = |b: &[u8]| half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+            bytes.chunks_exact(2).map(half).collect()
+        };
+        for (i, (x, y)) in halves(a).into_iter().zip(halves(b)).enumerate() {
+            let same = (x - y).abs() <= 2e-3 * y.abs().max(0.01);
+            assert!(same, "{what}: value {i} is {x} instead of {y}");
+        }
+    }
+
     fn assert_logits_eq(a: &[f32], b: &[f32], what: &str) {
         assert_eq!(a.len(), b.len(), "{what}: logits length mismatch");
+        // Kernels that share the work in another way add in another order, which also
+        // changes how some halves in the cache are rounded.
+        let size = b.iter().fold(0.0f32, |size, value| size.max(value.abs()));
         for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
-            if x.to_bits() != y.to_bits() {
-                panic!(
-                    "{what}: logit {i} differs: paged={x:?} ({:#010x}) ref={y:?} ({:#010x})",
-                    x.to_bits(),
-                    y.to_bits()
-                );
-            }
+            let difference = (x - y).abs();
+            assert!(
+                difference <= 2e-4 * size,
+                "{what}: logit {i} differs: {x} instead of {y}"
+            );
         }
     }
 
@@ -7525,6 +7895,9 @@ mod tests {
             None,
         );
         let mut runner = shared.create_runner(0).unwrap();
+        // The paged runners use the kernels for short batches, which add in another
+        // order.
+        runner.long_prompt = OnDemand::Failed;
         let prefill = runner.prefill_tokens(prompt, 0, true).unwrap().unwrap();
         let mut decode_logits = Vec::with_capacity(decode.len());
         for (i, &tok) in decode.iter().enumerate() {
@@ -7783,6 +8156,7 @@ mod tests {
             None,
         );
         let mut reference = ref_shared.create_runner(0).unwrap();
+        reference.long_prompt = OnDemand::Failed;
         let ref_prefill = reference.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
         let ref_verify = reference.verify_tokens(&verify_toks, 40).unwrap();
         reference.rewind(43);
@@ -7914,9 +8288,11 @@ mod tests {
                 snap_ref.len(),
                 "snapshot size {kv_type:?}"
             );
-            assert_eq!(
-                snap_paged, snap_ref,
-                "paged vs non-paged snapshot bytes {kv_type:?}"
+            assert_snapshots_eq(
+                &snap_paged,
+                &snap_ref,
+                kv_type,
+                "paged vs non-paged snapshot",
             );
 
             // paged snapshot -> non-paged restore -> continue
@@ -8175,9 +8551,11 @@ mod tests {
                 snap_ref.len(),
                 "asym {kv_type:?} snapshot size"
             );
-            assert_eq!(
-                snap_paged, snap_ref,
-                "asym {kv_type:?} partial-tail snapshot bytes"
+            assert_snapshots_eq(
+                &snap_paged,
+                &snap_ref,
+                kv_type,
+                "asym partial-tail snapshot",
             );
 
             // Restore the partial-tail snapshot into the paged runner and continue.
@@ -8259,7 +8637,7 @@ mod tests {
             let _ = paged.forward_token(tok, prompt.len() + i).unwrap();
         }
         let snap_paged = paged.snapshot_kv_prefix(total_rows).unwrap();
-        assert_eq!(snap_paged, snap_ref);
+        assert_snapshots_eq(&snap_paged, &snap_ref, KvCacheType::Int8, "snapshot");
 
         // Inject a container write failure on layer 1 (after layer 0's pages
         // were written): slot is fully invalidated, layer-0 bytes reached the

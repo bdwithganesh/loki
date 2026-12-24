@@ -24,6 +24,7 @@ use loki_gguf::{GgmlType, GgufFile, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{join_rotary_pairs, KvCacheType};
+use crate::gpu_attention::{self, AttendParams};
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_memory::WeightBuffer;
@@ -524,7 +525,12 @@ fn act_layout(
     let scores_len = cfg
         .n_head
         .checked_mul(score_stride)
-        .ok_or_else(|| gpu_err("attention score scratch overflow"))?;
+        .ok_or_else(|| gpu_err("attention score scratch overflow"))?
+        .max(gpu_attention::part_floats(
+            cfg.head_dim,
+            cfg.n_head,
+            score_stride,
+        ));
     let mut off: u64 = 0;
     let mut take = |len: usize, align: u64| -> Result<u32, EngineError> {
         let start = align_up_u64(off, align);
@@ -923,6 +929,8 @@ struct Pipelines {
     rope: wgpu::ComputePipeline,
     kv_store: wgpu::ComputePipeline,
     attn: wgpu::ComputePipeline,
+    /// `part` and `join` of `attention.wgsl`, if they fit the model.
+    split_attn: Option<[wgpu::ComputePipeline; 2]>,
     elem: wgpu::ComputePipeline,
 }
 
@@ -942,7 +950,25 @@ fn make_pipeline(
     })
 }
 
-fn build_pipelines(device: &wgpu::Device, layout: &wgpu::PipelineLayout) -> Pipelines {
+/// The attention kernels with the bindings of this module.
+pub(super) const ATTENTION_BINDINGS: gpu_attention::Bindings = gpu_attention::Bindings {
+    source: "
+@group(0) @binding(0) var<uniform> p: AttendParams;
+@group(0) @binding(1) var<storage, read_write> act: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> kv: array<vec2<u32>>;
+
+fn first_position() -> u32 { return p.start; }
+fn token_count() -> u32 { return p.tokens; }
+fn kv_offset() -> u32 { return 0u; }
+",
+    ring: true,
+};
+
+fn build_pipelines(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    cfg: &MuseGlimmerConfig,
+) -> Pipelines {
     let mk = |label: &str, src: &str| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
@@ -971,6 +997,12 @@ fn build_pipelines(device: &wgpu::Device, layout: &wgpu::PipelineLayout) -> Pipe
         rope: make_pipeline(device, layout, "muse-rope", &rope_mod, "main"),
         kv_store: make_pipeline(device, layout, "muse-kv-store", &kv_mod, "main"),
         attn: make_pipeline(device, layout, "muse-attn", &attn_mod, "main"),
+        split_attn: gpu_attention::fits(cfg.head_dim, cfg.n_head / cfg.n_head_kv).then(|| {
+            let group = cfg.n_head / cfg.n_head_kv;
+            let source = gpu_attention::source(cfg.head_dim, group, 1, ATTENTION_BINDINGS);
+            let module = mk("muse-split-attn", &source);
+            ["part", "join"].map(|entry| make_pipeline(device, layout, entry, &module, entry))
+        }),
         elem: make_pipeline(device, layout, "muse-elem", &elem_mod, "main"),
     }
 }
@@ -1439,7 +1471,7 @@ impl MuseGlimmerGpuShared {
                 bind_group_layouts: &[&layout],
                 push_constant_ranges: &[],
             });
-            let pipelines = build_pipelines(&device, &pl);
+            let pipelines = build_pipelines(&device, &pl, &cfg);
 
             let aux_layout = build_aux(&gguf, &cfg, layers)?;
             let aux_bytes = align_up_u64(aux_layout.values.len() as u64 * 4, 4);
@@ -2576,32 +2608,62 @@ impl MuseGlimmerGpuRunner {
                         } else {
                             0
                         };
-                        let attn_params = AttnParams {
-                            pos: pos as u32,
-                            start: start as u32,
-                            n_q_head: n_head as u32,
-                            n_kv_head: n_head_kv as u32,
-                            group: group as u32,
-                            head_dim: hd as u32,
-                            q_off: act.q,
-                            out_off: act.attn_out,
-                            scores_off: act.scores,
-                            score_stride: act.score_stride as u32,
-                            k_cache_off: 0,
-                            v_cache_off: kv_dim as u32,
-                            row_stride: row as u32,
-                            scale,
-                            is_ring: u32::from(lw.sliding),
-                            span: ring_len as u32,
-                            _p0: 0,
-                            _p1: 0,
-                            _p2: 0,
-                            _p3: 0,
-                        };
-                        let off = writer.push(&attn_params)?;
-                        pass.set_pipeline(&shared.pipelines.attn);
-                        pass.set_bind_group(0, kv_bg, &[off]);
-                        pass.dispatch_workgroups(n_head as u32, 1, 1);
+                        let parts = gpu_attention::parts(pos + 1 - start);
+                        if let Some([part, join]) =
+                            shared.pipelines.split_attn.as_ref().filter(|_| parts > 1)
+                        {
+                            let params = AttendParams {
+                                q: act.q / 4,
+                                out: act.attn_out / 4,
+                                keys: 0,
+                                values: (kv_dim / 4) as u32,
+                                kv_heads: n_head_kv as u32,
+                                kv_step: (kv_dim / 2) as u32,
+                                scale,
+                                parts: act.scores / 4,
+                                span: ring_len as u32,
+                                window: if lw.sliding {
+                                    cfg.sliding_window as u32
+                                } else {
+                                    u32::MAX
+                                },
+                                start: pos as u32,
+                                tokens: 1,
+                            };
+                            let off = writer.push(&params)?;
+                            pass.set_bind_group(0, kv_bg, &[off]);
+                            pass.set_pipeline(part);
+                            pass.dispatch_workgroups(n_head_kv as u32, parts, 1);
+                            pass.set_pipeline(join);
+                            pass.dispatch_workgroups(n_head as u32, 1, 1);
+                        } else {
+                            let attn_params = AttnParams {
+                                pos: pos as u32,
+                                start: start as u32,
+                                n_q_head: n_head as u32,
+                                n_kv_head: n_head_kv as u32,
+                                group: group as u32,
+                                head_dim: hd as u32,
+                                q_off: act.q,
+                                out_off: act.attn_out,
+                                scores_off: act.scores,
+                                score_stride: act.score_stride as u32,
+                                k_cache_off: 0,
+                                v_cache_off: kv_dim as u32,
+                                row_stride: row as u32,
+                                scale,
+                                is_ring: u32::from(lw.sliding),
+                                span: ring_len as u32,
+                                _p0: 0,
+                                _p1: 0,
+                                _p2: 0,
+                                _p3: 0,
+                            };
+                            let off = writer.push(&attn_params)?;
+                            pass.set_pipeline(&shared.pipelines.attn);
+                            pass.set_bind_group(0, kv_bg, &[off]);
+                            pass.dispatch_workgroups(n_head as u32, 1, 1);
+                        }
                         encode_elem(
                             &mut pass,
                             &shared,

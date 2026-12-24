@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::sync::Mutex;
 
 use half::f16;
+#[cfg(target_arch = "x86_64")]
 use loki_gguf::quant::{simd_backend, SimdBackend};
 
 use crate::forward::SendPtr;

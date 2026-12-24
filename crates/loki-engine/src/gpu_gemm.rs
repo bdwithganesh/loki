@@ -4,8 +4,12 @@
 //! decoding them. With many tokens that is done once for 16 of them, which makes
 //! a product several times cheaper per token.
 
-use loki_gguf::quant_tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID};
+use loki_gguf::quant_tables::{
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
+};
 use loki_gguf::GgmlType;
+
+pub(crate) use crate::planner::weight_kind as kind;
 
 /// Tokens and rows that a workgroup of these kernels handles.
 pub(crate) const GROUP_TOKENS: usize = 16;
@@ -15,25 +19,6 @@ pub(crate) const WORKGROUP_BYTES: u32 = 16_384;
 
 const WEIGHTS: &str = include_str!("shaders/weights.wgsl");
 const PRODUCT: &str = include_str!("shaders/gemm.wgsl");
-
-/// Name of a weight type in the shaders.
-pub(crate) fn kind(ty: GgmlType) -> Option<&'static str> {
-    Some(match ty {
-        GgmlType::F32 => "f32",
-        GgmlType::Q8_0 => "q8_0",
-        GgmlType::Q2_K => "q2k",
-        GgmlType::Q3_K => "q3k",
-        GgmlType::Q4_K => "q4k",
-        GgmlType::Q5_K => "q5k",
-        GgmlType::Q6_K => "q6k",
-        GgmlType::IQ4_XS => "iq4_xs",
-        GgmlType::IQ3_XXS => "iq3_xxs",
-        GgmlType::IQ2_XXS => "iq2_xxs",
-        GgmlType::IQ2_XS => "iq2_xs",
-        GgmlType::IQ1_M => "iq1_m",
-        _ => return None,
-    })
-}
 
 /// Whether the kernels can handle matrices of this shape.
 pub(crate) fn fits(ty: GgmlType, rows: usize, cols: usize, row_bytes: usize) -> bool {
@@ -48,7 +33,7 @@ pub(crate) fn experts([gate, up, down]: [&str; 3]) -> String {
         ("up", up, "expert"),
         ("down", down, "hidden"),
     ];
-    source(&products, include_str!("shaders/gemm_experts.wgsl"))
+    with_products(&products, include_str!("shaders/gemm_experts.wgsl"))
 }
 
 /// Parameters of the kernel [`dense`]. Offsets and steps count words and are
@@ -70,12 +55,36 @@ pub(crate) struct DenseParams {
     pub padding: [u32; 3],
 }
 
+/// The decoders of `weights.wgsl` for matrices in several buffers, each given as a
+/// prefix for its functions and the name of the buffer.
+pub(crate) fn weights_in(matrices: &[(String, String)]) -> String {
+    let (common, decoders) = WEIGHTS
+        .split_once("// ==== weights in B0 ====")
+        .expect("weights.wgsl has a section for the buffer");
+    let mut out = common.to_string();
+    for (prefix, buffer) in matrices {
+        let mut decoders = decoders.replace("B0[", &format!("{buffer}["));
+        for function in [
+            "word(",
+            "half(",
+            "half_float(",
+            "scale_min(",
+            "head_",
+            "four_",
+        ] {
+            decoders = decoders.replace(function, &format!("{prefix}{function}"));
+        }
+        out.push_str(&decoders);
+    }
+    out
+}
+
 /// Kernel `dense` for weights of `kind`. `bindings` declares `B0` (weights), `X`
 /// and `Y` (vectors) and `TABLES` ([`table_words`]) next to the parameters at
 /// binding 0.
 pub(crate) fn dense(kind: &str, bindings: &str) -> String {
     let entry = include_str!("shaders/gemm_dense.wgsl");
-    source(
+    with_products(
         &[("dense", kind, "vector")],
         &format!("{DENSE_PARAMS}{bindings}{entry}"),
     )
@@ -162,11 +171,12 @@ pub(crate) fn dense_grid(tokens: usize, rows: usize, heads: usize) -> (u32, u32,
 
 /// The kernels of `entries` with the functions `product_NAME`, given as name, kind
 /// of weights and name of the input.
-fn source(products: &[(&str, &str, &str)], entries: &str) -> String {
+pub(crate) fn with_products(products: &[(&str, &str, &str)], entries: &str) -> String {
     let (common, product) = PRODUCT
         .split_once("// ==== product ====")
         .expect("gemm.wgsl has a product section");
-    let mut out = format!("{WEIGHTS}\n{common}\n");
+    let weights = weights_in(&[(String::new(), "B0".to_string())]);
+    let mut out = format!("{weights}\n{common}\n");
     for (name, kind, input) in products {
         out.push_str(
             &product
@@ -188,13 +198,15 @@ pub(crate) fn table_words() -> Vec<u32> {
     words.extend(pairs(&IQ2XXS_GRID));
     words.extend(pairs(&IQ2XS_GRID));
     words.extend(pairs(&IQ1S_GRID));
+    words.extend(IQ3S_GRID);
+    words.extend(pairs(&IQ2S_GRID));
     words
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu_stream::tests::{blocks, noise, TYPES};
+    use crate::gpu_stream::tests::{blocks, noise, MORE_TYPES, TYPES};
     use wgpu::util::DeviceExt;
 
     const BINDINGS: &str = "
@@ -244,9 +256,12 @@ mod tests {
         let tables = buffer(bytemuck::cast_slice(&table_words()), none);
         const HEADS: usize = 2;
         const TOKENS: usize = 21;
-        let quantized = TYPES.iter().flat_map(|&ty| {
+        let types = TYPES.into_iter().chain(MORE_TYPES);
+        let quantized = types.flat_map(|ty| {
+            // Rows of blocks of 32 may end in the middle of a super-block.
+            let cols = if ty.block_size() == 32 { 832 } else { 768 };
             [
-                (ty, 100, 768, Division::Blocks),
+                (ty, 100, cols, Division::Blocks),
                 (ty, 64, 1024, Division::Blocks),
             ]
         });

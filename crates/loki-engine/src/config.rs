@@ -55,8 +55,12 @@ impl std::str::FromStr for Device {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GpuWeightFormat {
-    /// Packed f16 pairs in GPU memory (half the VRAM/bandwidth; f32 accumulation).
+    /// Every matrix in the format of the file, or as f16 if the GPU has no kernel for
+    /// that. Nothing is lost, and a quantized model needs no more video memory than its
+    /// file is large.
     #[default]
+    Auto,
+    /// Packed f16 pairs in GPU memory (half the VRAM/bandwidth; f32 accumulation).
     F16,
     /// Full f32 weights in GPU memory.
     F32,
@@ -66,8 +70,15 @@ pub enum GpuWeightFormat {
 }
 
 impl GpuWeightFormat {
+    /// Whether models with a runner of their own accept this. They use the weights of
+    /// the file, which older versions called f16.
+    pub(crate) fn allows_stored(self) -> bool {
+        matches!(self, GpuWeightFormat::Auto | GpuWeightFormat::F16)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
+            GpuWeightFormat::Auto => "auto",
             GpuWeightFormat::F16 => "f16",
             GpuWeightFormat::F32 => "f32",
             GpuWeightFormat::Q8_0 => "q8_0",
@@ -86,11 +97,12 @@ impl std::str::FromStr for GpuWeightFormat {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(GpuWeightFormat::Auto),
             "f16" | "fp16" | "half" => Ok(GpuWeightFormat::F16),
             "f32" | "fp32" | "float" => Ok(GpuWeightFormat::F32),
             "q8_0" | "q8" | "int8" | "q80" => Ok(GpuWeightFormat::Q8_0),
             other => Err(format!(
-                "invalid GPU weight format '{other}' (expected f16, f32 or q8_0)"
+                "invalid GPU weight format '{other}' (expected auto, f16, f32 or q8_0)"
             )),
         }
     }
@@ -884,7 +896,7 @@ mod tests {
             );
         }
         assert_eq!(GpuWeightFormat::Q8_0.to_string(), "q8_0");
-        assert_eq!(GpuWeightFormat::default(), GpuWeightFormat::F16);
+        assert_eq!(GpuWeightFormat::default(), GpuWeightFormat::Auto);
         assert!("q4_0".parse::<GpuWeightFormat>().is_err());
         assert_eq!(
             serde_json::to_string(&GpuWeightFormat::Q8_0).unwrap(),

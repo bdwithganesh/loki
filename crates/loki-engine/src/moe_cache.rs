@@ -312,7 +312,7 @@ impl ExpertSlotLayout {
                 let row_words = |cols: usize, what: &str| -> Result<u32, String> {
                     let words = match fmt {
                         GpuWeightFormat::F32 => cols,
-                        GpuWeightFormat::F16 => {
+                        GpuWeightFormat::Auto | GpuWeightFormat::F16 => {
                             if cols % 2 != 0 {
                                 return Err(format!(
                                     "GPU f16 weights require even matrix widths, but MoE expert {what} has {cols} columns; use --gpu-weights f32 or q8_0"
@@ -1410,7 +1410,7 @@ pub(crate) fn pack_q8_0_row(row: &[f32], out: &mut [u32]) -> Result<(), String> 
 /// Pack a row of `row.len()` f32 values into `fmt` GPU weight words.
 pub(crate) fn pack_row(row: &[f32], fmt: GpuWeightFormat, out: &mut [u32]) -> Result<(), String> {
     match fmt {
-        GpuWeightFormat::F16 => {
+        GpuWeightFormat::Auto | GpuWeightFormat::F16 => {
             if row.len() % 2 != 0 || out.len() != row.len() / 2 {
                 return Err(format!(
                     "GPU f16 row pack mismatch: {} values into {} words",

@@ -35,13 +35,14 @@ struct Cli {
         default_value = "auto"
     )]
     device: CliDevice,
-    /// Precision for model weights stored on the GPU (f16 default halves VRAM/bandwidth; q8_0 packs 9 bits/value; f32 max precision).
+    /// Format of the weights on the GPU: `auto` keeps the one of the file, so a quantized
+    /// model needs as much video memory as its file is large; f16, f32 and q8_0 convert.
     #[arg(
         long = "gpu-weights",
         global = true,
         env = "LOKI_GPU_WEIGHTS",
         value_enum,
-        default_value = "f16"
+        default_value = "auto"
     )]
     gpu_weights: CliGpuWeights,
     /// GPU layer offload: N layers on the GPU (standard dense models: last N + head; muse-glimmer: GPU prefix 0..N + CPU tail); 0 = CPU only. MiniMax-M3 keeps all dense weights on the GPU or, with 0, none. Omit for all layers on standard models; on muse-glimmer omitted/'all'/'auto' all run the VRAM planner (full GPU when it fits, else the largest prefix fitting --vram-budget-mib). 'auto' picks the most layers fitting --vram-budget-mib.
@@ -681,6 +682,7 @@ fn resolve_spec(
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
 enum CliGpuWeights {
     #[default]
+    Auto,
     F16,
     F32,
     #[value(name = "q8_0")]
@@ -690,6 +692,7 @@ enum CliGpuWeights {
 impl From<CliGpuWeights> for GpuWeightFormat {
     fn from(value: CliGpuWeights) -> Self {
         match value {
+            CliGpuWeights::Auto => GpuWeightFormat::Auto,
             CliGpuWeights::F16 => GpuWeightFormat::F16,
             CliGpuWeights::F32 => GpuWeightFormat::F32,
             CliGpuWeights::Q8_0 => GpuWeightFormat::Q8_0,
@@ -870,9 +873,11 @@ struct ServeArgs {
     /// Public model id (defaults to general.name in the GGUF).
     #[arg(long = "model-id", alias = "alias")]
     model_alias: Option<String>,
-    /// Concurrent request slots (each owns a KV cache and prompt cache).
-    #[arg(long, alias = "slots", default_value_t = 6)]
-    max_concurrency: usize,
+    /// Concurrent request slots; each keeps a conversation in a KV cache of its own.
+    /// Without it, as many as leave every layer on the GPU, up to 6; 2 for models with
+    /// experts, whose cache would shrink.
+    #[arg(long, alias = "slots")]
+    max_concurrency: Option<usize>,
     /// Directory for automatic persistent per-slot prompt KV caches across server restarts.
     #[arg(long = "prompt-cache-dir", env = "LOKI_PROMPT_CACHE_DIR")]
     prompt_cache_dir: Option<PathBuf>,
@@ -1419,7 +1424,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         model_alias: args.model_alias,
         context_size: args.ctx_size,
         api_key: args.api_key,
-        max_concurrency: args.max_concurrency.max(1),
+        max_concurrency: args.max_concurrency.map_or(0, |slots| slots.max(1)),
         device: rt.device,
         gpu_weights: rt.gpu_weights,
         gpu_layers: rt.gpu_layers,

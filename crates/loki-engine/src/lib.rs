@@ -19,6 +19,8 @@ pub mod glm5_next;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "gpu")]
+mod gpu_attention;
+#[cfg(feature = "gpu")]
 mod gpu_awake;
 #[cfg(feature = "gpu")]
 mod gpu_checkpoint;
