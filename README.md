@@ -9,7 +9,6 @@
 
 One program, written in Rust. No Python, no CUDA toolkit, no cloud.
 
-[![CI](https://img.shields.io/github/actions/workflow/status/bdwithganesh/loki/ci.yml?branch=master&style=flat-square&label=tests)](https://github.com/bdwithganesh/loki/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bdwithganesh/loki?style=flat-square&label=download)](https://github.com/bdwithganesh/loki/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange?style=flat-square)](Cargo.toml)
@@ -156,8 +155,8 @@ Loki talks to the card through Vulkan or Metal, whoever made it; standard models
 Direct3D 12. Without a suitable card it uses the processor. `loki doctor` tells you which of
 your models fit where.
 
-Loki is developed on Windows 11 with an NVIDIA card. The test suite also runs on Linux
-(x64 and ARM64, on the processor) and on macOS (Apple silicon, on its GPU) for every change.
+Loki is developed on Windows 11 with an NVIDIA card. The test suite has also passed on Linux
+(x64 and ARM64, on the processor) and on macOS (Apple silicon, on its GPU).
 Reports from [other hardware](https://github.com/bdwithganesh/loki/issues/new/choose) are very
 welcome.
 

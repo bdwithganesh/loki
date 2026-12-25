@@ -1,18 +1,11 @@
 name: Release
 
-# A tag `v*` builds Loki for every platform, lets each binary answer a question with a
-# real model, and publishes the files. Started by hand or by a pull request that changes
-# how releases are made, it does all of that except for publishing.
+# Only runs when it is started by hand: `gh workflow run release.yml --ref v1.2.3`. It builds
+# Loki for every platform and lets each binary answer a question with a real model. Started
+# for a tag it publishes the files, for a branch it does not.
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - ".github/workflows/release.yml"
-      - "packaging/**"
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: read

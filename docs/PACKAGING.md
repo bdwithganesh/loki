@@ -243,7 +243,8 @@ Behavior:
 
 ## Releases
 
-A tag `vX.Y.Z` that equals the version in `Cargo.toml` starts `.github/workflows/release.yml`. It
+Nothing runs on GitHub by itself. After a tag `vX.Y.Z` that equals the version in `Cargo.toml` was
+pushed, `gh workflow run release.yml --ref vX.Y.Z` starts `.github/workflows/release.yml`. It
 builds these files, installs or unpacks each, lets it answer a question with SmolLM2-135M, and
 publishes them with the matching part of `CHANGELOG.md` and a file of checksums:
 

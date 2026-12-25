@@ -13,8 +13,8 @@ Loki is developed on Windows 11 with an NVIDIA card (Vulkan).
 | Windows x64, NVIDIA, Vulkan | everything, with real models of every family |
 | Windows x64, Direct3D 12 | Llama and Qwen3 with real models. The six models with an engine of their own (below) need Vulkan or Metal, because the Direct3D shader compiler rejects some of their kernels |
 | AMD integrated GPU, Vulkan | the kernels and three small models |
-| macOS on Apple silicon, Metal | the test suite, GPU tests included, for every change. The GPU of the test computer is a virtual and very slow one: speed on a real Mac is unknown. No large models |
-| Linux x64 and ARM64 | the test suite without a GPU for every change; no GPU, no large models |
+| macOS on Apple silicon, Metal | the test suite, GPU tests included, last on 24 December 2026; since then the compiler's type check. The GPU of the test computer was a virtual and very slow one: speed on a real Mac is unknown. No large models |
+| Linux x64 and ARM64 | the test suite without a GPU, last on 24 December 2026; since then the compiler's type check, on x64. No GPU, no large models |
 
 There are kernels for AVX-512, AVX2 and ARM (NEON, faster with the dot products that most
 processors since 2018 have). Others use plain Rust code, which is correct and slower. Two
