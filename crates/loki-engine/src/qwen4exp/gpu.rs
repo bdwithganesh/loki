@@ -36,6 +36,7 @@ use wgpu::util::DeviceExt;
 use crate::gpu::{create_gpu_device, QUANT_SEGMENTS_WGSL};
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_errors::ErrorScope;
 use crate::keeps::{InVram, Marks, Rows};
 use crate::lookahead::{Draft, Speculation, SpeculativeRunner};
 use crate::prompt_images::PromptImages;
@@ -70,8 +71,8 @@ const CHUNK_TARGET_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ATTENDED: usize = 2056;
 const GEMV_UNIFORM_WORDS: usize = 24;
 const OPS_UNIFORM_WORDS: usize = 32;
-/// Uniform slots reserved per `Batch` (each slot is `shared.uniform_stride`
-/// bytes; 256 slots cover the largest per-layer batch with headroom).
+/// Uniform slots reserved per `Batch`, each of `shared.uniform_stride` bytes. A batch
+/// with more dispatches takes several submissions.
 const BATCH_UNIFORM_SLOTS: usize = 256;
 /// Maximum prompt tokens processed per batched prefill chunk.
 pub const PREFILL_CHUNK_TOKENS: usize = 8;
@@ -251,16 +252,14 @@ fn host_copy(device: &wgpu::Device, bytes: &[u8]) -> Option<wgpu::Buffer> {
     {
         return None;
     }
-    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let scope = ErrorScope::new(device);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("loki-qwen4-host-copy"),
         size: bytes.len().next_multiple_of(16) as u64,
         usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::STORAGE,
         mapped_at_creation: true,
     });
-    if pollster::block_on(device.pop_error_scope()).is_some() {
-        return None;
-    }
+    scope.finish().ok()?;
     buffer.slice(..).get_mapped_range_mut()[..bytes.len()]
         .par_chunks_mut(PART)
         .zip(bytes.par_chunks(PART))
@@ -1109,7 +1108,7 @@ impl GpuExperts {
         for (index, layer) in layers.iter().enumerate() {
             let moe = &layer.moe;
             let stride = moe.slot_stride();
-            device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let scope = ErrorScope::new(device);
             let vram = storage_buffer(device, "loki-qwen4-expert-slots", (slots * stride) as u64);
             let experts = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("loki-qwen4-host-experts"),
@@ -1119,7 +1118,7 @@ impl GpuExperts {
                     | wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: true,
             });
-            if pollster::block_on(device.pop_error_scope()).is_some() {
+            if scope.finish().is_err() {
                 return Ok(None);
             }
             let parts = [
@@ -1453,14 +1452,11 @@ impl<'a> Batch<'a> {
             return;
         }
         let stride = self.shared.uniform_stride as usize;
-        let slot = self.uniform.len();
-        if slot + stride > BATCH_UNIFORM_SLOTS * stride {
-            self.error = Some(format!(
-                "qwen4exp gpu: batch dispatch budget exceeded at '{entry}' ({} dispatches; max {BATCH_UNIFORM_SLOTS})",
-                self.records.len()
-            ));
-            return;
+        // How much the draft block has to do depends on how far it is behind.
+        if self.records.len() == BATCH_UNIFORM_SLOTS {
+            self.send();
         }
+        let slot = self.uniform.len();
         self.uniform
             .extend_from_slice(bytemuck::cast_slice(uniform));
         self.uniform.resize(slot + stride, 0);
@@ -1788,6 +1784,16 @@ impl<'a> Batch<'a> {
             self.base = self.shared.reserve_uniform_region();
             return Err(EngineError::Inference(error));
         }
+        self.encode();
+        for &(src, src_off, dst, dst_off, size) in copies {
+            self.copy_buffer(src, src_off, dst, dst_off, size);
+        }
+        self.send();
+        Ok(())
+    }
+
+    /// Write the recorded dispatches into the command encoder, after its copies.
+    fn encode(&mut self) {
         if !self.records.is_empty() {
             self.shared
                 .queue
@@ -1811,9 +1817,11 @@ impl<'a> Batch<'a> {
             self.records.clear();
             self.uniform.clear();
         }
-        for &(src, src_off, dst, dst_off, size) in copies {
-            self.copy_buffer(src, src_off, dst, dst_off, size);
-        }
+    }
+
+    /// Submit what there is so far.
+    fn send(&mut self) {
+        self.encode();
         let next = self
             .shared
             .device
@@ -1823,7 +1831,6 @@ impl<'a> Batch<'a> {
         let finished = std::mem::replace(&mut self.encoder, next).finish();
         self.submitted = Some(self.shared.queue.submit(Some(finished)));
         self.base = self.shared.reserve_uniform_region();
-        Ok(())
     }
 }
 
@@ -2381,8 +2388,7 @@ impl Qwen4ExpGpuShared {
         // Catch wgpu validation/OOM errors as clean EngineErrors instead of
         // letting the uncaptured-error handler panic (e.g. VRAM exhaustion on
         // a card smaller than the requested expert cache).
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let scope = ErrorScope::new(&device);
         let hidden = cfg.n_embd;
         let width = cfg.hc_width();
         let hd = cfg.gdn_head_dim;
@@ -3126,18 +3132,14 @@ impl Qwen4ExpGpuShared {
         // buffer creation/shader compilation become clean EngineErrors here
         // instead of hitting the uncaptured-error panic handler.
         let _ = device.poll(wgpu::Maintain::Wait);
-        let oom_error = pollster::block_on(device.pop_error_scope());
-        let validation_error = pollster::block_on(device.pop_error_scope());
-        if let Some(error) = validation_error {
-            return Err(EngineError::Inference(format!(
+        scope.finish().map_err(|error| match error.validation {
+            Some(error) => EngineError::Inference(format!(
                 "qwen4exp gpu: wgpu validation error while preparing the model: {error}"
-            )));
-        }
-        if let Some(error) = oom_error {
-            return Err(EngineError::UnsupportedFeature(format!(
+            )),
+            None => EngineError::UnsupportedFeature(format!(
                 "qwen4exp gpu: GPU VRAM allocation failed while uploading weights/expert cache ({error}); lower --moe-expert-cache-mib/--vram-budget-mib, lower --ctx-size, or use --device cpu"
-            )));
-        }
+            )),
+        })?;
 
         let layout_info = Qwen4ExpGpuLayout {
                 backend: "wgpu hybrid".to_string(),
@@ -3725,8 +3727,7 @@ impl Qwen4ExpGpuRunner {
             validate_gpu_capacity(&cfg, capacity, draft, max_buffer_bytes, max_binding_bytes)?
                 .state;
         let so = build_scratch(&cfg, draft)?;
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let scope = ErrorScope::new(device);
         let scratch = storage_buffer(
             device,
             "loki-qwen4-scratch",
@@ -3752,18 +3753,14 @@ impl Qwen4ExpGpuRunner {
         );
         let results_rb = readback_buffer(device, "loki-qwen4-results-rb", readback_words(&cfg));
         let _ = device.poll(wgpu::Maintain::Wait);
-        let oom_error = pollster::block_on(device.pop_error_scope());
-        let validation_error = pollster::block_on(device.pop_error_scope());
-        if let Some(error) = validation_error {
-            return Err(EngineError::Inference(format!(
+        scope.finish().map_err(|error| match error.validation {
+            Some(error) => EngineError::Inference(format!(
                 "qwen4exp gpu: wgpu validation error while allocating runner state: {error}"
-            )));
-        }
-        if let Some(error) = oom_error {
-            return Err(EngineError::UnsupportedFeature(format!(
+            )),
+            None => EngineError::UnsupportedFeature(format!(
                 "qwen4exp gpu: GPU VRAM allocation failed while creating runner state ({error}); lower --ctx-size / slots or use --device cpu"
-            )));
-        }
+            )),
+        })?;
         let logits = vec![0.0f32; cfg.n_vocab];
         let mut runner = Self {
             gpu_id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
@@ -3944,11 +3941,6 @@ impl Qwen4ExpGpuRunner {
         embeds: &[(usize, &[f32])],
         positions: &[[u32; 3]],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.pos != 0 {
-            return Err(EngineError::Inference(
-                "qwen4exp images need a prompt that starts at position 0".into(),
-            ));
-        }
         self.set_images(PromptImages::new(
             embeds,
             positions,

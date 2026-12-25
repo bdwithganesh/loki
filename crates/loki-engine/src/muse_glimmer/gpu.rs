@@ -27,6 +27,7 @@ use crate::config::{join_rotary_pairs, KvCacheType};
 use crate::gpu_attention::{self, AttendParams};
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_errors::{ErrorScope, GpuErrors};
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::OnDemand;
 use crate::keeps::{Both, InVram, Keeps, Marks, Memory, Rows, Vram};
@@ -131,15 +132,8 @@ impl Drop for UploadQueue<'_> {
     }
 }
 
-/// Captured wgpu error-scope results (`pop_error_scope` blocks until the
-/// validation/out-of-memory scope completes).
-struct GpuScopeErrors {
-    oom: Option<wgpu::Error>,
-    validation: Option<wgpu::Error>,
-}
-
 fn scope_failure(
-    errors: GpuScopeErrors,
+    errors: GpuErrors,
     oom: impl FnOnce(&wgpu::Error) -> String,
     validation: impl FnOnce(&wgpu::Error) -> String,
 ) -> EngineError {
@@ -149,48 +143,6 @@ fn scope_failure(
         gpu_err(validation(&err))
     } else {
         gpu_err("unknown GPU error")
-    }
-}
-
-/// RAII validation + out-of-memory error scopes: errors raised while the guard
-/// is open are captured instead of hitting wgpu's uncaptured-error handler
-/// (which panics). `finish` pops both scopes and returns them; dropping an
-/// unfinished guard closes the scopes so they never leak onto the device.
-struct DeviceErrorScopes<'a> {
-    device: &'a wgpu::Device,
-    open: bool,
-}
-
-impl<'a> DeviceErrorScopes<'a> {
-    fn new(device: &'a wgpu::Device) -> Self {
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        Self { device, open: true }
-    }
-
-    fn pop(&mut self) -> (Option<wgpu::Error>, Option<wgpu::Error>) {
-        if !self.open {
-            return (None, None);
-        }
-        self.open = false;
-        let oom = pollster::block_on(self.device.pop_error_scope());
-        let validation = pollster::block_on(self.device.pop_error_scope());
-        (oom, validation)
-    }
-
-    fn finish(mut self) -> Result<(), GpuScopeErrors> {
-        let (oom, validation) = self.pop();
-        if oom.is_none() && validation.is_none() {
-            Ok(())
-        } else {
-            Err(GpuScopeErrors { oom, validation })
-        }
-    }
-}
-
-impl Drop for DeviceErrorScopes<'_> {
-    fn drop(&mut self) {
-        let _ = self.pop();
     }
 }
 
@@ -1465,7 +1417,7 @@ impl MuseGlimmerGpuShared {
         let build_cfg = cfg.clone();
         let build_adapter = adapter_label.clone();
         let build_api = api.clone();
-        let scopes = DeviceErrorScopes::new(&device);
+        let scopes = ErrorScope::new(&device);
         let build = || -> Result<Self, EngineError> {
             let cfg = build_cfg;
             let device = build_device;
@@ -1765,7 +1717,7 @@ impl MuseGlimmerGpuShared {
         // Per-slot allocations and bind-group creation can also hit wgpu
         // validation/OOM; keep them in error scopes so VRAM exhaustion is a
         // clean EngineError instead of an uncaptured-error panic.
-        let scopes = DeviceErrorScopes::new(&self.device);
+        let scopes = ErrorScope::new(&self.device);
         let result = (|| -> Result<MuseGlimmerGpuRunner, EngineError> {
             let limits = self.device.limits();
             let max_buffer = limits.max_buffer_size;
@@ -2417,11 +2369,6 @@ impl MuseGlimmerGpuRunner {
         need_last_logits: bool,
         embeds: &[(usize, &[f32])],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.pos != 0 {
-            return Err(EngineError::Inference(
-                "muse-glimmer images need a prompt that starts at position 0".into(),
-            ));
-        }
         self.images = PromptImages::new(embeds, &[], self.shared.cfg.n_embd)?;
         self.prefill_batch(tokens, start_pos, need_last_logits)
     }
@@ -2527,7 +2474,7 @@ impl MuseGlimmerGpuRunner {
             shared.queue.write_buffer(&self.uniform, 0, &writer.data);
             Ok(())
         };
-        let scopes = DeviceErrorScopes::new(&shared.device);
+        let scopes = ErrorScope::new(&shared.device);
         let result = pass.run(&shared, caches, self.capacity, &x, pos, finish);
         let scopes = scopes.finish();
         // Some layers may already have overwritten old positions.
@@ -2695,7 +2642,7 @@ impl MuseGlimmerGpuRunner {
         let need_hidden_readback = !full;
         // Capture validation/OOM errors from encoding, uniform upload and queue
         // submission as clean EngineErrors (state only advances after success).
-        let scopes = DeviceErrorScopes::new(&shared.device);
+        let scopes = ErrorScope::new(&shared.device);
         let mut submitted = None;
         let mut encode_result = Ok(());
         let mut uniforms_sent = 0usize;
@@ -3268,11 +3215,6 @@ impl MuseGlimmerHybridRunner {
         need_last_logits: bool,
         embeds: &[(usize, &[f32])],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.position() != 0 {
-            return Err(EngineError::Inference(
-                "muse-glimmer images need a prompt that starts at position 0".into(),
-            ));
-        }
         self.gpu.images = PromptImages::new(embeds, &[], self.gpu.config().n_embd)?;
         self.prefill_batch(tokens, start_pos, need_last_logits)
     }
@@ -3450,7 +3392,7 @@ mod tests {
             return;
         };
         let (device, queue) = (Arc::new(gpu.device), gpu.queue);
-        let scopes = DeviceErrorScopes::new(&device);
+        let scopes = ErrorScope::new(&device);
         let src = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("muse-test-src"),
             size: 4,
@@ -3479,7 +3421,7 @@ mod tests {
         .to_string();
         assert!(message.contains("validation:"), "{message}");
 
-        let scopes = DeviceErrorScopes::new(&device);
+        let scopes = ErrorScope::new(&device);
         let _small = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("muse-test-small"),
             size: 4,

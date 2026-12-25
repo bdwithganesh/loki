@@ -4556,11 +4556,6 @@ impl Mimo2GpuRunner {
         need_last_logits: bool,
         embeds: &[(usize, &[f32])],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.pos != 0 {
-            return Err(EngineError::Inference(
-                "mimo2 images need a prompt that starts at position 0".into(),
-            ));
-        }
         self.images = PromptImages::new(embeds, &[], self.shared.cfg.n_embd)?;
         self.prefill_batch(tokens, start_pos, need_last_logits)
     }
@@ -6981,11 +6976,6 @@ impl Mimo2HybridRunner {
         need_last_logits: bool,
         embeds: &[(usize, &[f32])],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.position() != 0 {
-            return Err(EngineError::Inference(
-                "mimo2 images need a prompt that starts at position 0".into(),
-            ));
-        }
         self.gpu.images = PromptImages::new(embeds, &[], self.gpu.config().n_embd)?;
         self.prefill_batch(tokens, start_pos, need_last_logits)
     }

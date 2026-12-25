@@ -611,11 +611,6 @@ impl DeepSeekV41Runner {
         embeds: &[(usize, &[f32])],
         router_bias: &[f32],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.pos != 0 {
-            return Err(EngineError::Inference(
-                "deepseek_v41 images need a prompt that starts at position 0".into(),
-            ));
-        }
         let cfg = &self.cfg;
         self.images = PromptImages::new(embeds, &[], cfg.n_embd)?.with_router_bias(
             router_bias,

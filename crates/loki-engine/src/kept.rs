@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use crate::generate::common_prefix_len;
 use crate::keeps::Keeps;
+use crate::vision::IMAGE_NAME;
 use crate::EngineError;
 
 /// Tokens of a block.
@@ -109,6 +110,8 @@ pub(crate) struct Kept {
     limit: usize,
     /// Whether the model has a state, see [`Keeps::has_state`].
     state: bool,
+    /// What the model takes for a token that is named after its image.
+    image_token: Option<u32>,
     pieces: Mutex<Pieces>,
     disk: Option<Disk>,
 }
@@ -122,9 +125,17 @@ impl Kept {
         Self {
             limit,
             state,
+            image_token: None,
             pieces: Mutex::new(pieces),
             disk,
         }
+    }
+
+    /// For a model that sees images: their tokens are kept under names of their own, see
+    /// [`crate::vision::PreparedVisionBatch::named`].
+    pub(crate) fn with_image_token(mut self, token: Option<u32>) -> Self {
+        self.image_token = token;
+        self
     }
 
     fn pieces(&self) -> MutexGuard<'_, Pieces> {
@@ -194,7 +205,11 @@ impl Kept {
                 state = rest;
             }
         }
-        slot.resume(&prompt[..place.tokens], known.min(place.tokens), state)
+        let mut tokens = prompt[..place.tokens].to_vec();
+        for token in tokens.iter_mut().filter(|token| **token & IMAGE_NAME != 0) {
+            *token = self.image_token.unwrap_or_default();
+        }
+        slot.resume(&tokens, known.min(place.tokens), state)
     }
 
     /// Where `prompt` can go on. A model without a state can stop anywhere in a

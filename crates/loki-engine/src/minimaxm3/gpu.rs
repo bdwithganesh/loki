@@ -21,6 +21,7 @@ use crate::gpu::{
     GEMV4_LANES,
 };
 use crate::gpu_awake::{Awake, GpuKeepAwake};
+use crate::gpu_errors::ErrorScope;
 use crate::gpu_gemm::{self, DenseParams, Groups};
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::{ExpertStream, OnDemand};
@@ -417,37 +418,6 @@ fn copy_parallel(src: &[u8], dst: &mut [u8]) {
     });
 }
 
-/// Captures wgpu errors, which would otherwise abort the process.
-struct ErrorScope<'a>(Option<&'a wgpu::Device>);
-
-impl<'a> ErrorScope<'a> {
-    fn new(device: &'a wgpu::Device) -> Self {
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        Self(Some(device))
-    }
-
-    fn close(&mut self) -> Option<wgpu::Error> {
-        let device = self.0.take()?;
-        let memory = pollster::block_on(device.pop_error_scope());
-        let validation = pollster::block_on(device.pop_error_scope());
-        memory.or(validation)
-    }
-
-    fn finish(mut self) -> Result<(), EngineError> {
-        match self.close() {
-            Some(error) => Err(gpu_err(error)),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for ErrorScope<'_> {
-    fn drop(&mut self) {
-        let _ = self.close();
-    }
-}
-
 fn default_budget_mib() -> u64 {
     crate::gpu_memory::default_vram_budget_mib(DEFAULT_VRAM_BUDGET_MIB, false)
 }
@@ -523,7 +493,7 @@ impl DenseGpu {
             let scope = ErrorScope::new(&device);
             let name = adapter.name.clone();
             let gpu = Self::load(gguf, cfg, name, &device, &queue, chunk_now, budget);
-            match scope.finish().and(gpu) {
+            match scope.finish().map_err(gpu_err).and(gpu) {
                 // Other programs may use a part of the budget.
                 Err(_) if chunk_now > PREFILL_CHUNK => chunk = chunk_now / 4,
                 done => return done,
@@ -1267,6 +1237,6 @@ impl DensePass<'_> {
         if let Some(OnDemand::Ready(stream)) = self.stream.as_deref_mut() {
             stream.shrink();
         }
-        self.scope.finish()
+        self.scope.finish().map_err(gpu_err)
     }
 }

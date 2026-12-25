@@ -1532,6 +1532,7 @@ name = "loki-agent"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
+ "fancy-regex",
  "futures-util",
  "reqwest",
  "rustls",
@@ -1568,6 +1569,7 @@ dependencies = [
  "loki-io",
  "loki-tokenizer",
  "minijinja",
+ "parking_lot",
  "pollster",
  "rayon",
  "serde",

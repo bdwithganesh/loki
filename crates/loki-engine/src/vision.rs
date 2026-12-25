@@ -1108,9 +1108,36 @@ pub struct PreparedVisionBatch {
     pub grids: Vec<(usize, usize)>,
     /// See [`VisionTower::router_bias`].
     pub router_bias: Vec<f32>,
+    /// For each input image a number that stands for what the model sees of it.
+    pub names: Vec<u64>,
+}
+
+/// An image token that a cache knows by its image has this bit. No vocabulary is that large.
+pub(crate) const IMAGE_NAME: u32 = 1 << 31;
+
+/// A number for the rows of an image. Other rows have another one, by all odds.
+fn name_of(rows: &[f32]) -> u64 {
+    rows.iter().fold(rows.len() as u64, |name, value| {
+        let mixed = (name ^ u64::from(value.to_bits())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        mixed ^ (mixed >> 29)
+    })
 }
 
 impl PreparedVisionBatch {
+    /// The prompt for a cache. All image tokens are the same to the tokenizer, but what the
+    /// model makes of them depends on the image, so here each one is named after its image
+    /// and its place in it. `images` are the positions of the image tokens.
+    pub(crate) fn named(&self, prompt_ids: &[u32], images: &[usize]) -> Vec<u32> {
+        let mut ids = prompt_ids.to_vec();
+        let places = self.token_counts.iter().zip(&self.names);
+        let places = places.flat_map(|(&count, &name)| (0..count as u64).map(move |at| (name, at)));
+        for (&position, (name, at)) in images.iter().zip(places) {
+            let mixed = (name ^ at).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+            ids[position] = IMAGE_NAME | (mixed >> 33) as u32;
+        }
+        ids
+    }
+
     /// Map prompt token ids to the sorted absolute positions of image tokens
     /// and validate the marker/feature counts.
     pub fn image_positions(&self, prompt_ids: &[u32]) -> Result<Vec<usize>, EngineError> {
@@ -1201,6 +1228,8 @@ struct EncodedImage {
     grid: (usize, usize),
     tokens: usize,
     embeddings: Vec<f32>,
+    /// See [`PreparedVisionBatch::names`].
+    name: u64,
 }
 
 /// The images encoded last, newest at the end. A chat sends its images again
@@ -1366,6 +1395,7 @@ impl VisionRuntime {
         let encoded = Arc::new(EncodedImage {
             grid: (prepared.grid_thw.1 / merge, prepared.grid_thw.2 / merge),
             tokens: prepared.merged_tokens,
+            name: name_of(&embeddings),
             embeddings,
         });
         recent().insert(bytes, Arc::clone(&encoded));
@@ -1382,6 +1412,7 @@ impl VisionRuntime {
         let text_hidden = self.tower.layout().text_hidden_size;
         let mut token_counts = Vec::with_capacity(images.len());
         let mut grids = Vec::with_capacity(images.len());
+        let mut names = Vec::with_capacity(images.len());
         let mut rows = 0usize;
         let mut embeddings = Vec::new();
         for (idx, bytes) in images.iter().enumerate() {
@@ -1393,6 +1424,7 @@ impl VisionRuntime {
                 .map_err(|e| EngineError::Inference(format!("vision image {}: {e}", idx + 1)))?;
             token_counts.push(encoded.tokens);
             grids.push(encoded.grid);
+            names.push(encoded.name);
             rows = rows
                 .checked_add(encoded.tokens)
                 .ok_or_else(|| inference("vision: merged token count overflow"))?;
@@ -1407,6 +1439,7 @@ impl VisionRuntime {
             token_counts,
             grids,
             router_bias: self.tower.router_bias().to_vec(),
+            names,
         }))
     }
 }
@@ -1422,6 +1455,7 @@ mod tests {
                 grid: (1, 1),
                 tokens: 1,
                 embeddings: vec![0.0; (mib << 20) / 4],
+                name: 0,
             })
         };
         let mut recent = RecentImages::default();
@@ -1433,6 +1467,39 @@ mod tests {
         assert!(recent.get(b"a").is_some() && recent.get(b"c").is_some());
         recent.insert(b"d", image(300));
         assert!(recent.0.is_empty(), "too large to keep");
+    }
+
+    #[test]
+    fn a_cache_tells_images_apart() {
+        let batch = |values: &[f32]| PreparedVisionBatch {
+            image_token_id: 7,
+            around_token_ids: None,
+            text_hidden: 1,
+            rows: 3,
+            embeddings: Vec::new(),
+            token_counts: vec![1, 2],
+            grids: vec![(1, 1), (1, 2)],
+            router_bias: Vec::new(),
+            names: values.iter().map(|value| name_of(&[*value, 1.0])).collect(),
+        };
+        let prompt = [1, 7, 2, 7, 7, 3];
+        let named = |values: &[f32]| batch(values).named(&prompt, &[1, 3, 4]);
+        let ids = named(&[0.5, 0.25]);
+        assert_eq!([ids[0], ids[2], ids[5]], [1, 2, 3]);
+        assert!([ids[1], ids[3], ids[4]]
+            .iter()
+            .all(|id| id & IMAGE_NAME != 0));
+        assert_ne!(ids[3], ids[4]);
+        assert_eq!(
+            named(&[0.5, 0.25]),
+            ids,
+            "the same images have the same names"
+        );
+        let other = named(&[0.5, 0.75]);
+        assert_eq!(other[..3], ids[..3]);
+        assert!(other[3] != ids[3] && other[4] != ids[4]);
+        assert_ne!(name_of(&[1.0, 2.0]), name_of(&[2.0, 1.0]));
+        assert_ne!(name_of(&[0.0]), name_of(&[0.0, 0.0]));
     }
 
     #[test]
@@ -1464,6 +1531,7 @@ mod tests {
             token_counts: vec![3],
             grids: vec![(1, 1)],
             router_bias: Vec::new(),
+            names: vec![name_of(&[1.0, 2.0, 3.0])],
         };
         assert_eq!(batch.image_positions(&[1, 7, 7, 7, 2]).unwrap(), [1, 2, 3]);
         assert!(batch.image_positions(&[1, 7, 7, 2]).is_err());

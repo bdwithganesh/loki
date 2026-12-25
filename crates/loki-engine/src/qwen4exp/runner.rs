@@ -937,11 +937,6 @@ impl Qwen4ExpRunner {
         embeds: &[(usize, &[f32])],
         positions: &[[u32; 3]],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.pos != 0 {
-            return Err(EngineError::Inference(
-                "qwen4exp images need a prompt that starts at position 0".into(),
-            ));
-        }
         self.images = PromptImages::new(embeds, positions, self.cfg.n_embd)?;
         self.prefill_batch(tokens, start_pos, need_last_logits)
     }

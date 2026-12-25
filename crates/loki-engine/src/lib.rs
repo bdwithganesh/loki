@@ -32,6 +32,8 @@ pub mod gpu_choice;
 #[cfg(feature = "gpu")]
 mod gpu_context;
 #[cfg(feature = "gpu")]
+mod gpu_errors;
+#[cfg(feature = "gpu")]
 mod gpu_gemm;
 #[cfg(feature = "gpu")]
 pub mod gpu_headless;

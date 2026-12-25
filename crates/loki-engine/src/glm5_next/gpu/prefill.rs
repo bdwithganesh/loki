@@ -172,7 +172,7 @@ impl Glm5NextGpuRunner {
         let mut logits = None;
         for chunk in tokens.chunks(long.tokens) {
             let next = self.pos + chunk.len();
-            let scopes = DeviceErrorScopes::new(&shared.device);
+            let scopes = ErrorScope::new(&shared.device);
             let result = self.run_chunk(&shared, host, long, chunk, want_logits && next == end);
             let scoped = scopes.finish();
             let outcome = result?;

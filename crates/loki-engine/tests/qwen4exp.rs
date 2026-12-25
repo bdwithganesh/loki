@@ -1297,6 +1297,46 @@ fn qwen4exp_synthetic_gpu_speculation_matches_sequential_decode() {
     }
 }
 
+/// The draft block can have so much to do after a pass that it takes several submissions.
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_long_draft_chains_fit() {
+    use loki_engine::qwen4exp::Qwen4ExpGpuRunner;
+    const CAPACITY: usize = 40;
+    let test = "qwen4exp_synthetic_gpu_long_draft_chains_fit";
+    let Some(shared) = drafting_shared(test, CAPACITY) else {
+        return;
+    };
+    let new = || Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), CAPACITY).unwrap();
+    let text: Vec<u32> = (0..CAPACITY as u32).map(|i| (i * 23 + 5) % 61).collect();
+    let run = |chain: usize| {
+        let mut runner = new();
+        let mut all = Vec::new();
+        for start in (0..24).step_by(8) {
+            let ahead = runner
+                .speculate(&text[start..start + 8], start, chain, true)
+                .unwrap();
+            let done = ahead.greedy.len();
+            let rows = runner.logit_rows().to_vec();
+            if done < 8 {
+                runner
+                    .prefill_batch(&text[start + done..start + 8], start + done, false)
+                    .unwrap();
+            }
+            all.push((ahead, rows));
+        }
+        all
+    };
+    let (short, long) = (run(1), run(8));
+    assert!(long.iter().any(|(ahead, _)| ahead.chain.len() == 8));
+    for ((short, short_rows), (long, long_rows)) in short.iter().zip(&long) {
+        assert_eq!(short_rows, long_rows);
+        assert_eq!(short.greedy, long.greedy);
+        let first = short.chain.first().map(|draft| draft.token);
+        assert_eq!(first, long.chain.first().map(|draft| draft.token));
+    }
+}
+
 /// A sequence that outgrows the reserved context continues in larger buffers with
 /// the logits of a runner that had the room from the start.
 #[cfg(feature = "gpu")]
@@ -2683,4 +2723,22 @@ fn image_rows_and_positions_match_between_cpu_and_gpu() {
     gpu.forward_token(4, 6).unwrap();
     let got = gpu.forward_token(5, 7).unwrap().to_vec();
     assert!(far(&got, &want) < 2e-3, "{}", far(&got, &want));
+    // A cache has the text before the image, a part of it, or the image and more.
+    for known in [1, 3, 5, 6] {
+        let (begin, rest) = prompt.split_at(known);
+        cpu.reset();
+        cpu.prefill_with_images(begin, 0, false, &rows, &positions[..known])
+            .unwrap();
+        cpu.prefill_with_images(rest, known, true, &rows, &positions)
+            .unwrap();
+        let got = cpu.forward_token(5, 7).unwrap().to_vec();
+        assert!(far(&got, &want) < 1e-4, "cpu {known}: {}", far(&got, &want));
+        gpu.reset();
+        gpu.prefill_with_images(begin, 0, false, &rows, &positions[..known])
+            .unwrap();
+        gpu.prefill_with_images(rest, known, true, &rows, &positions)
+            .unwrap();
+        let got = gpu.forward_token(5, 7).unwrap().to_vec();
+        assert!(far(&got, &want) < 2e-3, "gpu {known}: {}", far(&got, &want));
+    }
 }

@@ -39,6 +39,7 @@ use crate::gpu::{fits_gemv4, gemv4_width, quant_gemv4_source};
 use crate::gpu_awake::GpuKeepAwake;
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_errors::ErrorScope;
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::OnDemand;
 use crate::host_experts::{
@@ -1495,62 +1496,6 @@ fn test_shared_device() -> Result<
     SHARED.get_or_init(crate::gpu::create_gpu_device).clone()
 }
 
-#[cfg(test)]
-fn test_scope_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-struct ScopeErrors {
-    validation: Option<wgpu::Error>,
-    oom: Option<wgpu::Error>,
-}
-
-/// RAII guard for a paired wgpu Validation + OutOfMemory error-scope pair.
-/// `finish()` polls and returns both errors; `Drop` pops any still-active
-/// scopes so an early `?` can never leak scopes on a shared/test device.
-/// wgpu's error-scope stack is device-global, so unit tests sharing a device
-/// hold a process-wide test lock for the whole scope.
-struct ErrorScopeGuard<'a> {
-    device: &'a wgpu::Device,
-    active: bool,
-    #[cfg(test)]
-    _scope_lock: std::sync::MutexGuard<'static, ()>,
-}
-
-impl<'a> ErrorScopeGuard<'a> {
-    fn new(device: &'a wgpu::Device) -> Self {
-        #[cfg(test)]
-        let scope_lock = test_scope_lock();
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        Self {
-            device,
-            active: true,
-            #[cfg(test)]
-            _scope_lock: scope_lock,
-        }
-    }
-
-    fn finish(mut self) -> ScopeErrors {
-        self.active = false;
-        let _ = self.device.poll(wgpu::Maintain::Wait);
-        let oom = pollster::block_on(self.device.pop_error_scope());
-        let validation = pollster::block_on(self.device.pop_error_scope());
-        ScopeErrors { validation, oom }
-    }
-}
-
-impl Drop for ErrorScopeGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self.device.poll(wgpu::Maintain::Wait);
-            let _ = pollster::block_on(self.device.pop_error_scope());
-            let _ = pollster::block_on(self.device.pop_error_scope());
-        }
-    }
-}
-
 pub struct DeepSeekV41GpuShared {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -1779,7 +1724,7 @@ impl DeepSeekV41GpuShared {
             )));
         }
 
-        let scope = ErrorScopeGuard::new(&device);
+        let scope = ErrorScope::new(&device);
 
         let std_bgl = std_bind_group_layout(&device);
         let std_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1928,17 +1873,15 @@ impl DeepSeekV41GpuShared {
             .as_ref()
             .and_then(|_| GpuKeepAwake::new(&device, &queue));
 
-        let scope_errors = scope.finish();
-        if let Some(error) = scope_errors.validation {
-            return Err(gpu_err(format!(
+        let _ = device.poll(wgpu::Maintain::Wait);
+        scope.finish().map_err(|error| match error.validation {
+            Some(error) => gpu_err(format!(
                 "wgpu validation error while preparing the model: {error}"
-            )));
-        }
-        if let Some(error) = scope_errors.oom {
-            return Err(unsupported(format!(
+            )),
+            None => unsupported(format!(
                 "GPU VRAM allocation failed while uploading weights ({error}); lower --ctx-size/--max-slots or use --device cpu"
-            )));
-        }
+            )),
+        })?;
 
         let host_slots = host.as_ref().map_or(0, |host| host.capacity() as u32);
         let host_bytes = host.as_ref().map_or(0, HostExperts::budget_bytes);
@@ -3435,7 +3378,7 @@ impl DeepSeekV41GpuRunner {
             }
         }
         let device = &shared.device;
-        let scope = ErrorScopeGuard::new(device);
+        let scope = ErrorScope::new(device);
         #[cfg(test)]
         if FAIL_NEXT_RUNNER_ALLOC.with(|flag| flag.replace(false)) {
             // Deterministic validation error captured by the runner error
@@ -3511,17 +3454,15 @@ impl DeepSeekV41GpuRunner {
             ROUTE_WORD_OFF as u64 * 4,
             bytemuck::cast_slice(&route_ids),
         );
-        let scope_errors = scope.finish();
-        if let Some(error) = scope_errors.validation {
-            return Err(gpu_err(format!(
+        let _ = device.poll(wgpu::Maintain::Wait);
+        scope.finish().map_err(|error| match error.validation {
+            Some(error) => gpu_err(format!(
                 "wgpu validation error while allocating runner buffers: {error}"
-            )));
-        }
-        if let Some(error) = scope_errors.oom {
-            return Err(gpu_err(format!(
+            )),
+            None => gpu_err(format!(
                 "GPU VRAM allocation failed while allocating runner buffers ({error}); lower --ctx-size/--max-slots or use --device cpu"
-            )));
-        }
+            )),
+        })?;
         let logits = vec![0.0f32; cfg.n_vocab];
         let host_emb = vec![0.0f32; cfg.n_embd];
         let hash_cols = cfg.engram_hash_cols();
@@ -3739,11 +3680,6 @@ impl DeepSeekV41GpuRunner {
         embeds: &[(usize, &[f32])],
         router_bias: &[f32],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.pos != 0 {
-            return Err(EngineError::Inference(
-                "deepseek_v41 images need a prompt that starts at position 0".into(),
-            ));
-        }
         let cfg = &self.shared.cfg;
         self.images = PromptImages::new(embeds, &[], cfg.n_embd)?.with_router_bias(
             router_bias,

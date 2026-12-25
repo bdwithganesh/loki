@@ -742,6 +742,14 @@ fn real_image_embeddings_match_reference_env_gated() {
     assert!(mean > 0.99 && worst > 0.95, "mean {mean}, worst {worst}");
 }
 
+/// 8 x 8 red pixels.
+const RED_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0,
+    0, 0, 75, 109, 41, 220, 0, 0, 0, 17, 73, 68, 65, 84, 120, 218, 99, 56, 33, 167, 129, 21, 49,
+    12, 45, 9, 0, 136, 78, 67, 129, 185, 39, 131, 170, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+    130,
+];
+
 const TINY_PNG: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0,
     0, 0, 75, 109, 41, 220, 0, 0, 0, 108, 73, 68, 65, 84, 120, 218, 13, 201, 65, 1, 0, 48, 8, 3,
@@ -941,12 +949,23 @@ fn tiny_vision_text_end_to_end_chat_matches_manual_injection() {
     let second = argmax(&logits2);
     assert_eq!(out.tokens[1], second);
 
-    // A text request on the same engine after a vision request must not reuse
-    // image-conditioned KV state (prompt cache disabled for image slots).
-    let text_req =
-        loki_engine::GenerateRequest::new("hello", loki_engine::SamplingParams::greedy(1));
+    // The same image is not read again, another one is, although its tokens are the same.
+    let again = engine
+        .generate_text_with_images(&req, &[TINY_PNG.to_vec()])
+        .unwrap();
+    assert_eq!(again.tokens, out.tokens);
+    assert_eq!(again.stats.cached_prompt_tokens, ids.len() - 1);
+    let other = engine
+        .generate_text_with_images(&req, &[RED_PNG.to_vec()])
+        .unwrap();
+    assert!(other.stats.cached_prompt_tokens <= img_pos);
+    // Nor does a text with the token of an image go on from one.
+    let mut text_req =
+        loki_engine::GenerateRequest::new("", loki_engine::SamplingParams::greedy(1));
+    text_req.prompt_tokens = Some(ids.clone());
     let text_out = engine.generate_text(&text_req).unwrap();
     assert_eq!(text_out.tokens.len(), 1);
+    assert!(text_out.stats.cached_prompt_tokens <= img_pos);
 
     let _ = std::fs::remove_file(&text_path);
     let _ = std::fs::remove_file(&mmproj_path);

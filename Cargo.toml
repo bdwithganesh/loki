@@ -46,6 +46,7 @@ zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
 wgpu = "0.20"
 ash = { version = "0.37.3", default-features = false }
 pollster = "0.3"
+parking_lot = "0.12"
 bytemuck = { version = "1", features = ["derive"] }
 fancy-regex = "0.16"
 unicode-normalization = "0.1"

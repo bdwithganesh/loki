@@ -453,11 +453,6 @@ impl Mimo2Runner {
         need_last_logits: bool,
         embeds: &[(usize, &[f32])],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.pos != 0 {
-            return Err(EngineError::Inference(
-                "mimo2 images need a prompt that starts at position 0".into(),
-            ));
-        }
         self.images = PromptImages::new(embeds, &[], self.cfg.n_embd)?;
         self.prefill_batch(tokens, start_pos, need_last_logits)
     }

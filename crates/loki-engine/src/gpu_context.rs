@@ -7,13 +7,10 @@
 //! PCIe, and gives them back when the next conversation starts.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
 
 use crate::context::{gib, require_host_memory};
+use crate::gpu_errors::{turn, ErrorScope, Turn};
 use crate::EngineError;
-
-/// Error scopes belong to the device, not to a thread: one runner at a time.
-static RESIZING: Mutex<()> = Mutex::new(());
 
 /// The command buffers of a pass over many layers that wait in the queue of the GPU.
 ///
@@ -48,7 +45,7 @@ pub(crate) enum Placement {
 pub(crate) struct Resize<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
-    _turn: MutexGuard<'static, ()>,
+    _turn: Turn,
 }
 
 impl<'a> Resize<'a> {
@@ -56,9 +53,7 @@ impl<'a> Resize<'a> {
         Self {
             device,
             queue,
-            _turn: RESIZING
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            _turn: turn(),
         }
     }
 
@@ -118,22 +113,19 @@ impl<'a> Resize<'a> {
         bytes: u64,
         usage: wgpu::BufferUsages,
     ) -> Result<wgpu::Buffer, EngineError> {
-        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let scope = ErrorScope::new(self.device);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: bytes,
             usage,
             mapped_at_creation: false,
         });
-        let out_of_memory = pollster::block_on(self.device.pop_error_scope());
-        let invalid = pollster::block_on(self.device.pop_error_scope());
-        match out_of_memory.or(invalid) {
-            Some(error) => Err(EngineError::ContextMemory(format!(
+        match scope.finish() {
+            Ok(()) => Ok(buffer),
+            Err(error) => Err(EngineError::ContextMemory(format!(
                 "the GPU driver refused {}: {error}",
                 gib(bytes)
             ))),
-            None => Ok(buffer),
         }
     }
 

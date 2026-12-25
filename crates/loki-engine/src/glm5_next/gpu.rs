@@ -45,6 +45,7 @@ use crate::gpu::{
 use crate::gpu_awake::GpuKeepAwake;
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_errors::{ErrorScope, GpuErrors};
 use crate::gpu_gemm::{self, DenseParams, Groups};
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::OnDemand;
@@ -93,12 +94,7 @@ fn mib(v: u64) -> u64 {
     v.saturating_mul(1024 * 1024)
 }
 
-struct GpuScopeErrors {
-    oom: Option<wgpu::Error>,
-    validation: Option<wgpu::Error>,
-}
-
-fn scope_failure(errors: GpuScopeErrors, context: &str) -> EngineError {
+fn scope_failure(errors: GpuErrors, context: &str) -> EngineError {
     if let Some(err) = errors.oom {
         return EngineError::Inference(format!(
             "glm5-next gpu: {context}: wgpu out of memory: {err}"
@@ -110,52 +106,6 @@ fn scope_failure(errors: GpuScopeErrors, context: &str) -> EngineError {
         ));
     }
     EngineError::Inference(format!("glm5-next gpu: {context}: unknown GPU error"))
-}
-
-/// RAII validation + out-of-memory error scopes: errors raised while the guard
-/// is open are captured instead of hitting wgpu's uncaptured-error handler
-/// (which panics). `finish` pops both scopes and returns them; dropping an
-/// unfinished guard closes the scopes so they never leak onto the device.
-struct DeviceErrorScopes<'a> {
-    device: &'a wgpu::Device,
-    open: bool,
-}
-
-impl<'a> DeviceErrorScopes<'a> {
-    fn new(device: &'a wgpu::Device) -> Self {
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        Self { device, open: true }
-    }
-
-    fn pop(&mut self) -> (Option<wgpu::Error>, Option<wgpu::Error>) {
-        if !self.open {
-            return (None, None);
-        }
-        self.open = false;
-        let oom = pollster::block_on(self.device.pop_error_scope());
-        let validation = pollster::block_on(self.device.pop_error_scope());
-        (oom, validation)
-    }
-
-    fn check(&mut self) -> Result<(), GpuScopeErrors> {
-        let (oom, validation) = self.pop();
-        if oom.is_none() && validation.is_none() {
-            Ok(())
-        } else {
-            Err(GpuScopeErrors { oom, validation })
-        }
-    }
-
-    fn finish(mut self) -> Result<(), GpuScopeErrors> {
-        self.check()
-    }
-}
-
-impl Drop for DeviceErrorScopes<'_> {
-    fn drop(&mut self) {
-        let _ = self.pop();
-    }
 }
 
 fn align4(n: usize) -> usize {
@@ -3357,7 +3307,7 @@ impl Glm5NextGpuShared {
         // ---- upload dense weights / aux tables / build pipelines ----
         // RAII scopes avoid leaking on an early `?` return; `check()` below
         // maps wgpu errors to clean EngineErrors.
-        let mut scopes = DeviceErrorScopes::new(&device);
+        let scopes = ErrorScope::new(&device);
         let hidden = cfg.n_embd;
         let qkv = cfg.kda.qkv_dim;
         let hd = cfg.kda.head_dim;
@@ -3782,7 +3732,7 @@ impl Glm5NextGpuShared {
             pipes.insert(entry, make_pipe(&device, &layout, &ops_module, entry));
         }
         let _ = device.poll(wgpu::Maintain::Wait);
-        if let Err(errors) = scopes.check() {
+        if let Err(errors) = scopes.finish() {
             if errors.oom.is_some() {
                 return Err(EngineError::UnsupportedFeature(format!(
                     "glm5-next gpu: GPU VRAM allocation failed while uploading weights/expert cache ({}); lower --moe-expert-cache-mib/--vram-budget-mib, lower --ctx-size, or use --device cpu",
@@ -4037,7 +3987,7 @@ fn map_read_u32(
     bytes: u64,
 ) -> Result<Vec<u32>, EngineError> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let scopes = DeviceErrorScopes::new(device);
+    let scopes = ErrorScope::new(device);
     rb.slice(0..bytes)
         .map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -4107,7 +4057,7 @@ fn read_regions(
             )));
         }
     }
-    let scopes = DeviceErrorScopes::new(device);
+    let scopes = ErrorScope::new(device);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("loki-glm5-readback"),
     });
@@ -4618,7 +4568,7 @@ impl Glm5NextGpuRunner {
         }
         let top_k = cfg.moe.used.max(1);
         let width = cfg.hc_width();
-        let mut scopes = DeviceErrorScopes::new(device);
+        let scopes = ErrorScope::new(device);
         let scratch = storage_rw(device, "loki-glm5-scratch", scratch_bytes);
         let state = storage_rw(device, "loki-glm5-state", state_words * 4);
         let bytes = PositionBytes::new(&cfg, capacity, shared.gpu_layers);
@@ -4640,7 +4590,7 @@ impl Glm5NextGpuRunner {
             },
         );
         let _ = device.poll(wgpu::Maintain::Wait);
-        if let Err(errors) = scopes.check() {
+        if let Err(errors) = scopes.finish() {
             if errors.oom.is_some() {
                 return Err(EngineError::UnsupportedFeature(format!(
                     "glm5-next gpu: GPU VRAM allocation failed while creating runner state ({}); lower --ctx-size / slots or use --device cpu",
@@ -4649,7 +4599,6 @@ impl Glm5NextGpuRunner {
             }
             return Err(scope_failure(errors, "allocating runner state"));
         }
-        drop(scopes);
         // Only the streaming path packs experts into the staging arena.
         let staging =
             if shared.host.is_none() && shared.layout_info.active_expert_bytes_per_slot > 0 {
@@ -4712,7 +4661,7 @@ impl Glm5NextGpuRunner {
             .device_op_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let scopes = DeviceErrorScopes::new(&shared.device);
+        let scopes = ErrorScope::new(&shared.device);
         let result = (|| -> Result<(), EngineError> {
             let mut batch = Batch::new(&shared, self.gpu_id, &self.scratch);
             let words = shared.state_words;
@@ -4891,11 +4840,6 @@ impl Glm5NextGpuRunner {
         need_last_logits: bool,
         embeds: &[(usize, &[f32])],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.pos != 0 {
-            return Err(EngineError::Inference(
-                "glm5-next images need a prompt that starts at position 0".into(),
-            ));
-        }
         self.images = PromptImages::new(embeds, &[], self.shared.cfg.n_embd)?;
         self.prefill_batch(tokens, start_pos, need_last_logits)
     }
@@ -5043,7 +4987,7 @@ impl Glm5NextGpuRunner {
             .device_op_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let scopes = DeviceErrorScopes::new(&shared.device);
+        let scopes = ErrorScope::new(&shared.device);
         let result = self.forward_inner_unscoped(token, pos, need_logits, want_stack);
         let scope_result = scopes.finish();
         drop(op_guard);
@@ -5399,11 +5343,6 @@ impl Glm5NextHybridRunner {
         need_last_logits: bool,
         embeds: &[(usize, &[f32])],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if start_pos != 0 || self.pos != 0 {
-            return Err(EngineError::Inference(
-                "glm5-next images need a prompt that starts at position 0".into(),
-            ));
-        }
         self.gpu.images = PromptImages::new(embeds, &[], self.shared.cfg.n_embd)?;
         self.prefill_batch(tokens, start_pos, need_last_logits)
     }

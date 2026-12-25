@@ -7,11 +7,14 @@ use std::time::Duration;
 
 use loki_engine::{
     fixtures, DeepSeekLoadExtras, Device, DiskCache, Engine, EngineOptions, GenerateRequest,
-    GpuLayers, LogprobsConfig, SamplingParams,
+    GenerationOutput, GpuLayers, LogprobsConfig, SamplingParams,
 };
 
+#[derive(Default)]
 struct Subject {
     model: PathBuf,
+    /// The part of the model that sees.
+    mmproj: Option<PathBuf>,
     device: Device,
     gpu_layers: GpuLayers,
     context: usize,
@@ -59,6 +62,7 @@ impl Subject {
             device: self.device,
             max_slots: 1,
             gpu_layers: self.gpu_layers,
+            mmproj: self.mmproj.clone(),
             prompt_cache: disk.is_some(),
             parking_mib: Some(2048),
             disk_cache: disk.map(|folder| DiskCache {
@@ -82,7 +86,18 @@ fn ask(engine: &Engine, prompt: &[u32]) -> Answer {
     let mut request = GenerateRequest::new("", SamplingParams::greedy(6));
     request.prompt_tokens = Some(prompt.to_vec());
     request.logprobs = Some(LogprobsConfig { top: 3 });
-    let done = engine.generate_text(&request).unwrap();
+    answer(engine.generate_text(&request).unwrap())
+}
+
+/// The answer to a prompt with images.
+fn look(engine: &Engine, prompt: &str, images: &[&[u8]]) -> Answer {
+    let mut request = GenerateRequest::new(prompt, SamplingParams::greedy(12));
+    request.logprobs = Some(LogprobsConfig { top: 3 });
+    let images: Vec<Vec<u8>> = images.iter().map(|image| image.to_vec()).collect();
+    answer(engine.generate_text_with_images(&request, &images).unwrap())
+}
+
+fn answer(done: GenerationOutput) -> Answer {
     let likely = done.token_logprobs.iter().map(|entry| {
         let top = entry.top.iter().map(|top| (top.token_id, top.logprob));
         top.collect()
@@ -183,6 +198,7 @@ fn tiny_models_read_once(device: Device, kinds: &[&str]) {
             },
             context: 4096,
             no_engram: true,
+            mmproj: None,
         };
         let about = subject.load(None);
         let (most, words) = (about.info().context_capacity, about.info().n_vocab as u32);
@@ -238,7 +254,7 @@ fn a_real_model_reads_once() {
         device: Device::Auto,
         gpu_layers: GpuLayers::All,
         context: 16_384,
-        no_engram: false,
+        ..Subject::default()
     };
     let folder = new_folder("real");
     let about = subject.load(None);
@@ -253,5 +269,81 @@ fn a_real_model_reads_once() {
     };
     let equal = std::env::var("LOKI_KEPT_EQUAL").map_or(0.1, |equal| equal.parse().unwrap());
     talks.are_read_once("real", &subject, &folder, equal);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// A conversation about images goes on, is asked about another image, and goes on after a
+/// restart. `LOKI_KEPT_MMPROJ` names the part of `LOKI_KEPT_MODEL` that sees.
+#[test]
+fn a_real_model_sees_images_once() {
+    let var = std::env::var_os;
+    let (Some(model), Some(mmproj)) = (var("LOKI_KEPT_MODEL"), var("LOKI_KEPT_MMPROJ")) else {
+        return;
+    };
+    let subject = Subject {
+        model: model.into(),
+        mmproj: Some(mmproj.into()),
+        device: Device::Auto,
+        gpu_layers: GpuLayers::All,
+        context: 16_384,
+        ..Subject::default()
+    };
+    let images: [&[u8]; 2] = [
+        include_bytes!("../../../assets/chat-dark.png"),
+        include_bytes!("../../../assets/chat-light.png"),
+    ];
+    let [one, other] = images;
+    let text = &include_str!("../../../docs/REFERENCE.md")[..4000];
+    let first = format!("{text}\n\nA picture:\n\u{fffc}\nWhat it shows, in one sentence:");
+    let folder = new_folder("images");
+    // How many tokens stand in front of the image.
+    let before = std::cell::Cell::new(0);
+    let ask_all = |cache: Option<&Path>, given: Option<&[Answer]>| {
+        let mut engine = subject.load(cache);
+        println!("{}: {}", engine.info().name, engine.info().backend);
+        let (text, _) = first.split_once('\u{fffc}').unwrap();
+        before.set(engine.tokenizer().encode_raw(text).len() + 2);
+        let mut answers = vec![look(&engine, &first, &[one])];
+        let said = |answers: &[Answer], engine: &Engine| {
+            let tokens = &given.unwrap_or(answers)[0].tokens;
+            engine.tokenizer().decode(tokens, true)
+        };
+        let next = format!("{first}{}\nAnd its colors:", said(&answers, &engine));
+        answers.push(look(&engine, &next, &[one]));
+        answers.push(look(&engine, &first, &[other]));
+        let both = format!("{next} dark.\nThe next picture:\n\u{fffc}\nIt differs in");
+        if cache.is_some() {
+            drop(engine);
+            engine = subject.load(cache);
+        }
+        answers.push(look(&engine, &both, &[one, other]));
+        // The same tokens, but the images have changed places.
+        answers.push(look(&engine, &both, &[other, one]));
+        answers
+    };
+    let plain = ask_all(None, None);
+    let kept = ask_all(Some(&folder), Some(&plain));
+    let equal = std::env::var("LOKI_KEPT_EQUAL").map_or(0.1, |equal| equal.parse().unwrap());
+    for (at, what) in [
+        "new",
+        "goes on",
+        "another image",
+        "after a restart",
+        "changed places",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("{what}:\n    {:?}\n    {:?}", plain[at], kept[at]);
+    }
+    let cached: Vec<usize> = kept.iter().map(|answer| answer.cached).collect();
+    let whole = cached[1];
+    assert!(cached[0] == 0 && whole > 1000, "{cached:?}");
+    assert!(cached[2] <= before.get(), "not its image: {cached:?}");
+    // The last place to go on from is a little before the end.
+    assert!(cached[3] + 64 > whole, "after a restart: {cached:?}");
+    for (plain, kept) in plain.iter().zip(&kept) {
+        assert!(plain.is_like(kept, equal));
+    }
     std::fs::remove_dir_all(folder).unwrap();
 }

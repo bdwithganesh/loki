@@ -100,6 +100,7 @@ use crate::speculative::{
     is_strong_acceptance, prompt_lookup, round_is_profitable, verify_greedy, DraftGate,
     SpeculativeMode, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
 };
+use crate::vision::IMAGE_NAME;
 use crate::EngineError;
 /// Default KV-cache capacity when `context_size` is not given explicitly.
 pub const DEFAULT_CONTEXT_CAP: usize = 8192;
@@ -1504,7 +1505,7 @@ impl RunnerBackend {
             }
             let piece = &tokens[pos - start_pos..next - start_pos];
             let run = || -> Result<Option<Vec<f32>>, EngineError> {
-                if embeds.is_empty() {
+                if embeds.is_empty() && positions.is_empty() {
                     self.prefill_tokens(piece, pos, next == end)
                 } else if matches!(self, RunnerBackend::MinimaxM3(_)) {
                     // Takes the rows of the tokens at hand; the other backends keep
@@ -1550,7 +1551,7 @@ impl RunnerBackend {
         positions: &[[u32; 3]],
         router_bias: &[f32],
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if embeds.is_empty() {
+        if embeds.is_empty() && positions.is_empty() {
             return self.prefill_tokens(tokens, start_pos, need_last_logits);
         }
         match self {
@@ -5669,9 +5670,9 @@ struct SlotGuard<'a> {
     runner: Option<MutexGuard<'a, RunnerBackend>>,
     cached: Vec<u32>,
     kv_tokens: Vec<u32>,
-    /// Image-conditioned KV state must never be reused by token-id prefix
-    /// matching; its slot cache entry is cleared on release.
-    uncacheable: bool,
+    /// The prompt as caches know it, if it has images: what the model keeps depends on them,
+    /// not just on the token ids. See [`crate::vision::PreparedVisionBatch::named`].
+    named: Option<Vec<u32>>,
     /// Set once the request has run to its end. A request that fails or panics
     /// midway can leave recurrent state that no longer matches `kv_tokens`, so
     /// its slot is not offered as a cached prefix.
@@ -5728,10 +5729,16 @@ impl<'a> SlotGuard<'a> {
 
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        let tokens = if self.uncacheable || !self.finished {
+        // The files of `--prompt-cache-dir` have no room for the names of images.
+        let lost = self.named.is_some() && self.inner.prompt_cache_dir.is_some();
+        let tokens = if lost || !self.finished {
             Vec::new()
         } else {
-            std::mem::take(&mut self.kv_tokens)
+            let mut tokens = std::mem::take(&mut self.kv_tokens);
+            for (token, name) in tokens.iter_mut().zip(self.named.iter().flatten()) {
+                *token = *name;
+            }
+            tokens
         };
         let mut runner = self.runner.take();
         let mut async_queued = false;
@@ -5903,6 +5910,11 @@ fn write_slot_snapshot(
     if tokens.is_empty() {
         return Err(EngineError::InvalidSnapshot(
             "cannot save an empty slot cache".into(),
+        ));
+    }
+    if tokens.iter().any(|token| token & IMAGE_NAME != 0) {
+        return Err(EngineError::UnsupportedFeature(
+            "a conversation with images cannot be saved to a file".into(),
         ));
     }
     let position = runner.position();
@@ -6559,7 +6571,7 @@ fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
                 runner: Some(runner),
                 cached,
                 kv_tokens: Vec::new(),
-                uncacheable: false,
+                named: None,
                 finished: false,
             };
         }
@@ -7790,7 +7802,8 @@ impl Engine {
         };
         let (kept, kept_warning) =
             open_kept(&options, &mut runners[0], fingerprint, &HostMemory::query());
-        let parking = Arc::new(Parking::new(kept));
+        let image_token = vision_runtime.as_ref().map(|v| v.image_token_id());
+        let parking = Arc::new(Parking::new(kept.with_image_token(image_token)));
         let slots: Vec<Arc<Mutex<RunnerBackend>>> = runners
             .into_iter()
             .map(|runner| Arc::new(Mutex::new(runner)))
@@ -8670,6 +8683,12 @@ impl Engine {
         let expanded = runtime.expand_prompt(&req.prompt, &batch.token_counts)?;
         let mut expanded_req = req.clone();
         expanded_req.prompt = expanded;
+        for end in &mut expanded_req.beginnings {
+            let beginning = req.prompt.get(..*end).unwrap_or_default();
+            let images = beginning.matches(crate::vision::IMAGE_PLACEHOLDER).count();
+            let counts = &batch.token_counts[..images];
+            *end = runtime.expand_prompt(beginning, counts)?.len();
+        }
         self.generate_impl(&expanded_req, Some(&batch), cancel, on_event)
     }
 
@@ -8761,22 +8780,19 @@ impl Engine {
             && req.logprobs.is_none()
             && is_plain_greedy(&req.params);
 
-        let mut slot = acquire_slot(inner, &prompt_ids);
+        // The prompt as the caches know it.
+        let images = vision.zip(vision_positions.as_ref());
+        let named = images.map(|(batch, positions)| batch.named(&prompt_ids, positions));
+        let named_ids: &[u32] = named.as_ref().unwrap_or(&prompt_ids);
+        let mut slot = acquire_slot(inner, named_ids);
+        slot.named.clone_from(&named);
         let mut reading = None;
         let mut stops_at = Vec::new();
-        if vision.is_some() {
-            // Image-conditioned KV state depends on the embeddings, not just
-            // the token ids: never reuse or advertise it for prefix caching.
-            slot.uncacheable = true;
-            if inner.parking.kept.is_on() {
-                let tokens = std::mem::take(&mut slot.cached);
-                let _ = keep_conversation(&inner.parking.kept, slot.runner_mut(), &tokens);
-            }
-        } else if inner.parking.kept.is_on() {
-            let have = common_prefix_len(&slot.cached, &prompt_ids);
+        if inner.parking.kept.is_on() {
+            let have = common_prefix_len(&slot.cached, named_ids);
             let cancelled = || cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed));
-            reading = Some(inner.parking.read(&prompt_ids, have, cancelled));
-            stops_at.extend(change_conversation(&mut slot, &prompt_ids));
+            reading = Some(inner.parking.read(named_ids, have, cancelled));
+            stops_at.extend(change_conversation(&mut slot, named_ids));
         }
         let mut look = (inner.speculative != SpeculativeMode::Off
             && slot.runner_mut().supports_lookahead())
@@ -8789,12 +8805,8 @@ impl Engine {
         };
         let runner_pos = slot.runner_mut().position();
         let mut reused = 0usize;
-        if inner.prompt_cache
-            && vision.is_none()
-            && !slot.cached.is_empty()
-            && slot.cached.len() == runner_pos
-        {
-            let lcp = common_prefix_len(&slot.cached, &prompt_ids);
+        if inner.prompt_cache && !slot.cached.is_empty() && slot.cached.len() == runner_pos {
+            let lcp = common_prefix_len(&slot.cached, named_ids);
             reused = lcp.min(prompt_ids.len().saturating_sub(1));
         }
         if reused > 0 {
@@ -8827,20 +8839,15 @@ impl Engine {
             let tail = &prompt_ids[reused..];
             let mut embed_pairs: Vec<(usize, &[f32])> = Vec::new();
             let mut rope_positions = Vec::new();
-            if let (Some(batch), Some(positions)) = (vision, vision_positions.as_ref()) {
+            if let Some((batch, positions)) = images {
                 if batch.text_hidden != inner.config.n_embd {
                     return Err(EngineError::Inference(format!(
                         "vision: embedding width {} does not match text hidden size {}",
                         batch.text_hidden, inner.config.n_embd
                     )));
                 }
+                // Those that are read already as well: a model may have to go back to them.
                 for (row, &pos) in positions.iter().enumerate() {
-                    if pos < reused || pos >= prompt_ids.len() {
-                        return Err(EngineError::Inference(format!(
-                            "vision: image token position {pos} outside prefill tail {reused}..{}",
-                            prompt_ids.len()
-                        )));
-                    }
                     let start = row * batch.text_hidden;
                     embed_pairs.push((pos, &batch.embeddings[start..start + batch.text_hidden]));
                 }
@@ -8860,7 +8867,7 @@ impl Engine {
                 }
             }
             stops_at.retain(|&at| {
-                let new = || kept.find(&prompt_ids[..at]).tokens < at;
+                let new = || kept.find(&named_ids[..at]).tokens < at;
                 at >= reused.max(FEWEST_TOKENS) && at < prompt_ids.len() && new()
             });
             stops_at.sort_unstable();
@@ -8881,7 +8888,7 @@ impl Engine {
                 arrived: &mut |runner, at| {
                     let shared = shared.borrow().contains(&at);
                     // Without it, others read these tokens themselves.
-                    let _ = runner.keeps(|slot| kept.keep(slot, &prompt_ids[..at], &[at], shared));
+                    let _ = runner.keeps(|slot| kept.keep(slot, &named_ids[..at], &[at], shared));
                 },
             };
             let last = slot.runner_mut().prefill_unless(
@@ -8909,7 +8916,7 @@ impl Engine {
             // Others wait for the beginning of this prompt.
             let wanted = reading.as_ref().and_then(crate::parking::Reading::wanted);
             if let Some(count) = wanted.filter(|&count| count <= done && !state) {
-                let beginning = &prompt_ids[..count];
+                let beginning = &named_ids[..count];
                 let keep = |slot: &mut dyn Keeps| kept.keep(slot, beginning, &[count], true);
                 let _ = slot.runner_mut().keeps(keep);
             }
