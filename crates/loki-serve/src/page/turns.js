@@ -240,6 +240,22 @@ function showMade(chat, place, { made, sources }) {
       ...sources.flatMap((url, i) => [i ? ", " : "", link(url, siteOf(url), url)])) : "");
 }
 
+/** What an edit takes away and adds, with one line around it that stays. */
+function changedLines(before, after) {
+  const most = Math.min(before.length, after.length);
+  let first = 0;
+  while (first < most && before[first] === after[first]) first += 1;
+  let last = 0;
+  while (last < most - first && before.at(-1 - last) === after.at(-1 - last)) last += 1;
+  const stays = (lines) => lines.map((line) => `  ${line}`);
+  return [
+    ...stays(before.slice(Math.max(0, first - 1), first)),
+    ...before.slice(first, before.length - last).map((line) => `- ${line}`),
+    ...after.slice(first, after.length - last).map((line) => `+ ${line}`),
+    ...stays(before.slice(before.length - last).slice(0, 1)),
+  ];
+}
+
 /** Ask the user before a command or a change of their files. */
 function showAsking(place, asking) {
   place.hidden = !asking;
@@ -248,7 +264,7 @@ function showAsking(place, asking) {
   const { name, arguments: given } = asking.call;
   const command = name === "run_command";
   const content = command ? given.command : name === "edit_file"
-    ? [...String(given.old).split("\n").map((line) => `- ${line}`), ...String(given.new).split("\n").map((line) => `+ ${line}`)].join("\n")
+    ? changedLines(String(given.old).split("\n"), String(given.new).split("\n")).join("\n")
     : given.content;
   place.replaceChildren(
     el("p", {}, command ? "The model wants to run this command:" : `The model wants to ${name === "edit_file" ? "change" : "write"} ${given.path}:`),

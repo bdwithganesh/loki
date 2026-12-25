@@ -221,6 +221,8 @@ fn evidence(messages: &[Value]) -> Evidence {
     let mut request = String::new();
     let mut earlier = String::new();
     let mut names = std::collections::HashMap::new();
+    // What the model has put into files says nothing, until a program was content with it.
+    let mut written = String::new();
     for message in messages {
         match message["role"].as_str() {
             Some("user") if message.get("note").is_none() => {
@@ -240,6 +242,14 @@ fn evidence(messages: &[Value]) -> Evidence {
                 for call in message["tool_calls"].as_array().into_iter().flatten() {
                     let name = call["function"]["name"].as_str().unwrap_or_default();
                     names.insert(call["id"].as_str().unwrap_or_default(), name);
+                    if matches!(name, "write_file" | "edit_file") {
+                        let given = call["function"]["arguments"].as_str().unwrap_or_default();
+                        let given: Value = serde_json::from_str(given).unwrap_or_default();
+                        for part in ["content", "new"] {
+                            written.push_str(given[part].as_str().unwrap_or_default());
+                            written.push('\n');
+                        }
+                    }
                 }
             }
             Some("tool") => {
@@ -248,6 +258,9 @@ fn evidence(messages: &[Value]) -> Evidence {
                     .and_then(|id| names.get(id));
                 if message["failed"].as_bool() != Some(true) {
                     used.extend(name.map(|name| (*name).to_owned()));
+                    if name == Some(&"run_command") {
+                        text.push_str(&std::mem::take(&mut written));
+                    }
                 }
                 text.push_str(&text_of(message));
             }
@@ -484,6 +497,31 @@ mod tests {
         // Without data or numbers to compare with, nothing can be said.
         assert!(check("How high is Mount Everest?", None, "8,849 metres").is_empty());
         assert!(check(request, tool, "```js\nlet a = 99999;\n```").is_empty());
+    }
+
+    #[test]
+    fn what_the_tests_have_confirmed_needs_no_other_support() {
+        let call = |id: &str, name: &str, given: Value| {
+            let function = json!({"name": name, "arguments": given.to_string()});
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "function": function}]})
+        };
+        let result =
+            |id: &str, text: &str| json!({"role": "tool", "tool_call_id": id, "content": text});
+        let edit =
+            json!({"path": "a.js", "old": "x", "new": "assert.equal(net(19.99, 8.25), 18.47)"});
+        let mut messages = vec![
+            json!({"role": "user", "content": "Write a test for 19.99 and 8.25 percent."}),
+            call("1", "edit_file", edit),
+            result("1", "Changed a.js"),
+            call("2", "run_command", json!({"command": "npm test"})),
+            result("2", "1 passed"),
+        ];
+        let tools = Toolbox::new(Sandbox::Here);
+        let answer = "The net of 19.99 is 18.47.";
+        assert_eq!(doubts(&messages, answer, &tools), Vec::<String>::new());
+        messages[4]["failed"] = true.into();
+        assert_eq!(doubts(&messages, answer, &tools).len(), 1);
+        assert_eq!(doubts(&messages[..3], answer, &tools).len(), 1);
     }
 
     #[test]

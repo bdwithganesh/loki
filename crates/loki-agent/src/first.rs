@@ -7,6 +7,7 @@ use crate::check::numbers;
 use crate::model::Call;
 use crate::prompt::text_of;
 use crate::recipes;
+use crate::tools::shorten;
 use crate::tools::table::Table;
 use crate::tools::Toolbox;
 
@@ -65,7 +66,7 @@ pub(crate) fn looks(tools: &Toolbox, request: &Value, longest: usize, id: usize)
         calls.push(("run_code", json!({"code": code})));
     }
     if long {
-        let mut query = text_of(request);
+        let mut query = question(&text_of(request));
         query.truncate(
             query
                 .char_indices()
@@ -75,6 +76,36 @@ pub(crate) fn looks(tools: &Toolbox, request: &Value, longest: usize, id: usize)
         calls.push(("search_files", json!({"query": query})));
     }
     calls.into_iter().enumerate().map(call).collect()
+}
+
+/// What a long message asks for, without the text that the user has pasted into it. That
+/// stands before or after it, and its words say nothing about what is wanted.
+pub(crate) fn question(text: &str) -> String {
+    const LONG: usize = 1500;
+    const MOST: usize = 600;
+    if text.len() <= LONG {
+        return text.to_owned();
+    }
+    let parts = |by: &'static str| {
+        let parts = text.split(by).map(str::trim);
+        parts.filter(|part| !part.is_empty()).collect::<Vec<_>>()
+    };
+    let mut parts = [parts("\n\n"), parts("\n")]
+        .into_iter()
+        .find(|parts| parts.len() > 1)
+        .unwrap_or_default();
+    if let [first, .., last] = parts[..] {
+        let asks = |part: &str| part.contains(['?', '？', '؟']) || part.ends_with(':');
+        parts = match (asks(first), asks(last)) {
+            (true, false) => vec![first],
+            (false, true) => vec![last],
+            _ => vec![first, last],
+        };
+    } else {
+        parts = vec![text];
+    }
+    let parts = parts.into_iter().map(|part| shorten(part, MOST));
+    parts.collect::<Vec<_>>().join("\n\n")
 }
 
 /// How the ids of calls begin that the model has not made.
@@ -119,7 +150,7 @@ pub(crate) fn is_about_all(request: &Value) -> bool {
         "wie viele",
         "insgesamt",
     ];
-    let text = text_of(request).to_lowercase();
+    let text = question(&text_of(request)).to_lowercase();
     request["files"].is_array() && SIGNS.iter().any(|sign| text.contains(sign))
 }
 
@@ -217,6 +248,21 @@ mod tests {
     use super::*;
     use crate::tools::code::Sandbox;
     use crate::tools::files::tests::Temporary;
+
+    #[test]
+    fn pasted_text_is_not_the_question() {
+        let long = "The rate is 12.5 % = 1/8. Here are 7 of them today.\n\n".repeat(60);
+        let end = format!("{long}What is this about? One sentence.");
+        assert_eq!(question(&end), "What is this about? One sentence.");
+        assert_eq!(
+            question(&format!("Put this into simple words:\n\n{long}")),
+            "Put this into simple words:"
+        );
+        let both = question(&format!("Translate this.\n{}", long.replace("\n\n", "\n")));
+        assert!(both.starts_with("Translate this.\n\nThe rate") && both.len() < 200);
+        assert_eq!(question("Short\n\nas it is"), "Short\n\nas it is");
+        assert!(question(&"word ".repeat(1000)).len() < 700);
+    }
 
     #[test]
     fn new_files_are_looked_at() {

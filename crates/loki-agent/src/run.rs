@@ -145,7 +145,7 @@ pub fn run(
         && messages
             .iter()
             .filter(|message| is_request(message))
-            .any(|request| helpers::may_help(request, &text_of(request)));
+            .any(|request| helpers::may_help(request, &first::question(&text_of(request))));
     let system = if options.plain {
         tools.only = Some(Vec::new());
         own
@@ -154,7 +154,7 @@ pub fn run(
         let any = !needed.is_empty();
         tools.only = Some(needed);
         let request = request(messages).map(text_of).unwrap_or_default();
-        if any || first::is_about_today(&request) {
+        if any || first::is_about_today(&first::question(&request)) {
             short_instructions(&tools, &options.today, &own)
         } else {
             own
@@ -200,7 +200,7 @@ pub fn run(
         work.make_room(messages, last, user)?;
         let mut reply = work.reply(messages, last, user)?;
         let wants_program = !last && !options.plain && wants_program(tools, messages);
-        if reply.calls.is_empty() && wants_program {
+        if reply.calls.is_empty() && (wants_program || !last && is_for_loki(tools, &reply.text)) {
             if let Some((before, code)) = first::program_in(&reply.text) {
                 reply.text = before;
                 reply.calls.push(Call {
@@ -283,7 +283,7 @@ pub fn run(
                     doubts.push("The result was not calculated by a program".to_owned());
                 }
                 let request = request(before).map(text_of).unwrap_or_default();
-                mistakes = form::mistakes(&request, &text);
+                mistakes = form::mistakes(&first::question(&request), &text);
             }
             let left = if doubts.is_empty() {
                 &mut forms
@@ -489,7 +489,8 @@ impl Work<'_> {
             && !self.model.is_small()
             && self.model.context() >= ROOM_FOR_ALL;
         // Greetings and thanks are about nothing in the project.
-        if !fits || new.is_none_or(|request| crate::rank::topic(&text_of(request)).len() < 3) {
+        let topic = |request: &Value| crate::rank::topic(&first::question(&text_of(request))).len();
+        if !fits || new.is_none_or(|request| topic(request) < 3) {
             return Ok(());
         }
         let mut asked = self.compose(messages, false).0;
@@ -515,7 +516,7 @@ impl Work<'_> {
         };
         // The words of the user are searched for as well, and the best of both are shown.
         let asked = request(messages).map(text_of).unwrap_or_default();
-        let mut searches = crate::rank::questions(&asked, 3);
+        let mut searches = crate::rank::questions(&first::question(&asked), 3);
         searches.push(terms);
         let query = searches.join(" | ");
         let call = Call {
@@ -691,7 +692,10 @@ impl Work<'_> {
         let facts = fold::facts(&messages[..cut], context / 2);
         let mut notes = String::new();
         if !self.model.is_small() {
-            asked = self.compose(&messages[..cut], false).0;
+            // What the harness wants for one reply is no wish of the user.
+            let own = |message: &&Value| message["program"] != true && message["anew"] != true;
+            let older: Vec<Value> = messages[..cut].iter().filter(own).cloned().collect();
+            asked = self.compose(&older, false).0;
             asked.push(json!({"role": "user", "content": fold::ASK}));
             let ask = Ask {
                 messages: &asked,
@@ -938,6 +942,16 @@ fn without_failures(messages: &[Value]) -> (Vec<Value>, u64) {
     (kept, count)
 }
 
+/// The reply is a program that shows its result with the function of the sandbox, and nothing
+/// else. No user wants to see that.
+fn is_for_loki(tools: &Toolbox, text: &str) -> bool {
+    tools.has("run_code")
+        && first::program_in(text)
+            .is_some_and(|(before, code)| before.is_empty() && code.contains("print("))
+        && text.trim_end().ends_with("```")
+        && !text.contains("function print")
+}
+
 /// The request needs a program, and none has run yet.
 fn wants_program(tools: &Toolbox, messages: &[Value]) -> bool {
     let Some(request) = request(messages) else {
@@ -1080,7 +1094,7 @@ fn brief(model: &dyn Model, tools: &Toolbox, messages: &mut [Value], user: &mut 
     if !first {
         return;
     }
-    let text = text_of(request);
+    let text = first::question(&text_of(request));
     let small = model.is_small() || model.context() < 2 * ROOM_FOR_ALL;
     if let Some(notes) = tools
         .notes
@@ -1141,7 +1155,11 @@ fn pick_skill(tools: &Toolbox, messages: &mut [Value], user: &mut dyn User) {
     } else {
         None
     };
-    let skill = by_files.or_else(|| tools.skills.pick(&text_of(message), pictures));
+    let skill = by_files.or_else(|| {
+        tools
+            .skills
+            .pick(&first::question(&text_of(message)), pictures)
+    });
     if let Some(skill) = skill {
         message["skill"] = skill.name.clone().into();
         user.on(Event::Skill(&skill.name));
@@ -1428,6 +1446,7 @@ fn needed_tools(tools: &Toolbox, messages: &[Value]) -> Vec<String> {
         }
     }
     let text = request(messages).map(text_of).unwrap_or_default();
+    let text = first::question(&text);
     let lower = text.to_lowercase();
     let words = [" file", "folder", "save ", "datei", "फ़ाइल"];
     if words.iter().any(|word| lower.contains(word)) || !check::file_names(&text).is_empty() {
