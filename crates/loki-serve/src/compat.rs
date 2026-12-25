@@ -1634,6 +1634,7 @@ mod slot_tests {
                     "scratch_vram_bytes_per_slot": 11,
                     "active_expert_bytes": 12,
                     "batch_active_expert_bytes": 13,
+                    "prompt_vram_bytes": 18,
                     "configured_capacity": 64,
                     "gpu_ops": ["gemv"],
                     "cpu_ops": ["ple"]

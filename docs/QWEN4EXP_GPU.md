@@ -19,8 +19,9 @@ time. Compute shaders (`qwen4_expert_cache.wgsl`) then look up the routes, fetch
 missing experts over PCIe and choose the victims, so a token needs one submission and
 no router readback. The descriptions of index readback, CPU staging and LRU slots below
 apply to the CPU-managed path, which is used otherwise. The Q8_0/K-quant decoders were
-also rewritten to unpack whole words (`qwen4_quant.wgsl`), and the default VRAM budget
-is 15,360 MiB: 6,355 expert slots / 12.04 GiB next to 2.38 GiB of dense weights.
+also rewritten to unpack whole words (`qwen4_quant.wgsl`). On a card with 16 GB the
+default budget is 14,580 MiB: 5,904 expert slots / 11.18 GiB next to 2.38 GiB of dense
+weights and the buffers of long passes.
 
 - **Start:** the cache is filled at load time with the experts whose router rows are
   longest, which are chosen most often.
@@ -29,6 +30,28 @@ is 15,360 MiB: 6,355 expert slots / 12.04 GiB next to 2.38 GiB of dense weights.
   an expert that several tokens want is copied once before (`expert_fetch`).
 - **Replacement** is least recently used per layer. Frequency-based policies were
   simulated on recorded routes and were not better.
+
+**Long passes for prompts (default).** From 16 tokens on, a prompt is read in passes of up
+to 512 tokens (`qwen4exp/gpu/many.rs`):
+
+- `qwen4_many.wgsl` multiplies dense matrices with 128 lanes that share the unpacked
+  blocks and add up in the memory the vectors were staged in.
+- `qwen4_expert_places.wgsl` sorts the tokens by expert and gives each expert a place. If
+  a layer wants more experts than there are places, it takes several rounds. The experts
+  that the most tokens want come last, so they are still there for the next pass.
+- `qwen4_experts_many.wgsl` computes one expert for all of its tokens at once.
+- `qwen4_attention.wgsl` lets the eight query heads of a key head share what they load.
+  Short passes split the positions among workgroups and join them afterwards.
+
+Every layer and every round is a submission of its own, so none comes near the two seconds
+after which Windows resets a driver. Short passes give the same bits however many tokens
+they have. Long ones differ from them by rounding, as other batch sizes do elsewhere.
+
+**Room for the driver.** The default budget leaves 700 MiB of what the driver offers. Loki
+allocates nothing after loading, but some 5 to 30 seconds into the work the NVIDIA driver
+compiles the kernels again and then holds 400 MiB more, for a moment 494. A plan that took
+all memory ended 280 MiB above the budget. Windows then moved buffers into main memory,
+layers took 100 to 300 times as long, and twice the driver was reset.
 
 **Next-token prediction (default).** Block 40 of the checkpoint predicts the token after
 next. `Qwen4ExpGpuRunner::speculate` forwards the last token and the guess in one pass,

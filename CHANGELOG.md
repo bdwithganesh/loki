@@ -40,6 +40,10 @@
 - The page lets the server read the instructions of the agent when it is opened. With Qwen4-35B the
   first step of a first chat took 5.9 s instead of 13.1 s.
 - Twenty conversations with an 8B model get 437 tokens per second together, instead of 107 for one.
+- Qwen4-35B reads prompts 3.4 times as fast: 1,157 instead of 336 tokens per second for 1,500 tokens,
+  and a text of 103,694 tokens in 90 s. A new picture of 1280×720 is answered after about 2 s.
+- Kernels that read prompts share more of what they unpack. Muse-Glimmer reads 331 instead of 281
+  tokens per second.
 
 ### Corrected
 
@@ -52,6 +56,8 @@
   after an earlier answer had been cut off.
 - An answer ended after 512 tokens if the client named no limit. Now it may have 32,768.
 - Errors while an answer is streamed are written into the log of the server.
+- Qwen4-35B planned all video memory for itself and ended above the budget, because the driver takes
+  up to 650 MiB more while it works. Windows then moved parts of the model to main memory.
 - If the GPU refused memory to one conversation while another one was getting some, the other one
   could be told of the error, and the first went on without its memory.
 - The list of models on the page did not say that DeepSeek sees images, and how long its context is.

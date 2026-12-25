@@ -14,7 +14,7 @@ pub(crate) use crate::planner::weight_kind as kind;
 /// Tokens that a workgroup of these kernels handles.
 pub(crate) const GROUP_TOKENS: usize = 16;
 /// Workgroup memory that they need at most.
-pub(crate) const WORKGROUP_BYTES: u32 = 12_288;
+pub(crate) const WORKGROUP_BYTES: u32 = 16_384;
 /// Buffers with weights must have a multiple of this size: the kernels load units of
 /// it, and one that is not complete would read as another.
 pub(crate) const UNIT_BYTES: usize = 16;
@@ -22,10 +22,10 @@ pub(crate) const UNIT_BYTES: usize = 16;
 /// The rows that a workgroup takes, and how its invocations divide them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Groups {
-    /// 64 rows and two blocks of columns, so that small matrices give work to more of
+    /// 128 rows and four blocks of columns, so that small matrices give work to more of
     /// the GPU.
     Small,
-    /// 256 rows. Saves adding up the blocks, and stages the activations less often.
+    /// 512 rows. Saves adding up the blocks, and stages the activations less often.
     Large,
 }
 
@@ -45,8 +45,8 @@ impl Groups {
     /// Invocations of a workgroup, and blocks of columns.
     fn shape(self) -> (usize, usize) {
         match self {
-            Self::Small => (32, 2),
-            Self::Large => (64, 1),
+            Self::Small => (128, 4),
+            Self::Large => (128, 1),
         }
     }
 
@@ -63,21 +63,25 @@ impl Groups {
     /// For matrices whose weights come in chunks of up to `span` segments.
     fn constants(self, span: usize) -> String {
         let (lanes, blocks) = self.shape();
-        let quads = lanes / blocks;
+        let (quads, chunks) = (lanes / blocks, blocks.div_ceil(2));
+        let staged = 8 * span * chunks * GROUP_TOKENS;
+        // Not more than fit where the activations were.
+        let wave = (8 * chunks * GROUP_TOKENS / lanes).min(GROUP_TOKENS);
+        let halves = blocks / chunks;
         format!(
             "const LANES: u32 = {lanes}u;\n\
              const BLOCKS: u32 = {blocks}u;\n\
              const QUADS: u32 = {quads}u;\n\
-             const STAGED: u32 = {}u;\n\
-             const PARTS: u32 = {}u;\n",
-            8 * span * GROUP_TOKENS,
-            ((blocks - 1) * quads * GROUP_TOKENS).max(1),
+             const CHUNKS: u32 = {chunks}u;\n\
+             const HALVES: u32 = {halves}u;\n\
+             const STAGED: u32 = {staged}u;\n\
+             const WAVE: u32 = {wave}u;\n",
         )
     }
 }
 
 /// Results with which [`Groups::Large`] gives work to all of a large GPU.
-const LARGE_FROM: usize = 1 << 19;
+const LARGE_FROM: usize = 1 << 20;
 
 const WEIGHTS: &str = include_str!("shaders/weights.wgsl");
 const PRODUCT: &str = include_str!("shaders/gemm.wgsl");
@@ -208,6 +212,9 @@ fn dense_few(kind: &str, tokens: usize, bindings: &str) -> String {
 /// divided by columns.
 const FEW_ROWS: usize = 512;
 
+/// Rows that a workgroup of [`Division::Single`] takes.
+const SINGLE_GROUP_ROWS: usize = 64;
+
 /// How a kernel divides the work on a matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Division {
@@ -291,7 +298,11 @@ impl Division {
                 tokens.div_ceil(most) as u32,
                 heads as u32,
             ),
-            Self::Single => Groups::Small.grid(tokens, rows, heads),
+            Self::Single => (
+                tokens.div_ceil(GROUP_TOKENS) as u32,
+                rows.div_ceil(SINGLE_GROUP_ROWS) as u32,
+                heads as u32,
+            ),
         }
     }
 }

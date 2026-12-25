@@ -5,9 +5,16 @@
 // rows. `gpu_gemm.rs` adds the constants, which divide the work:
 //
 //   LANES   invocations.
-//   BLOCKS  1, or 2 if each one of two invocations with the same rows takes half of
-//           the columns. They add up their results at the end.
+//   BLOCKS  how many of them have the same rows, each with a part of the columns. They
+//           add up their results at the end.
 //   QUADS   LANES / BLOCKS, groups of four rows.
+//   CHUNKS  chunks of columns that are staged at a time.
+//   HALVES  BLOCKS / CHUNKS, 1 or 2 invocations that share one.
+//   WAVE    tokens for which the results of the blocks are added up at a time.
+//
+// How many workgroups run at a time depends on the memory that they take, and with few of
+// them a GPU mostly waits for loads. So many invocations share the staged activations,
+// and the sums take the same memory.
 //
 // It also replaces NAME, KIND and SOURCE in the part after the marker, once for
 // each matrix. The kernels define `input_SOURCE(t)`, the index in `X` of the first
@@ -16,8 +23,7 @@
 
 const TOKENS: u32 = 16u;
 
-var<workgroup> xs: array<vec4<f32>, STAGED>;  // 8 * SPAN_KIND * TOKENS
-var<workgroup> parts: array<vec4<f32>, PARTS>;  // results of the second block
+var<workgroup> xs: array<vec4<f32>, STAGED>;  // 8 * SPAN_KIND * CHUNKS * TOKENS
 
 // The product of the last matrix with token `t` in invocations below QUADS.
 var<private> total: array<vec4<f32>, TOKENS>;
@@ -35,31 +41,43 @@ fn product_NAME(lane: u32, first_quad: u32, first_token: u32, at: u32, cols: u32
     for (var t: u32 = 0u; t < TOKENS; t = t + 1u) {
         starts[t] = input_SOURCE(min(first_token + t, P.tokens - 1u));
     }
-    let steps = 2u * SPAN_KIND / BLOCKS;
+    // Vec4s of columns that are staged at a time.
+    let columns = 8u * SPAN_KIND * CHUNKS;
+    let steps = 2u * SPAN_KIND / HALVES;
+    let first = block % HALVES * steps;
     // In `total`, drivers would keep the sums in memory.
     var sums: array<vec4<f32>, TOKENS>;
-    for (var s: u32 = 0u; s < cols / 32u; s = s + SPAN_KIND) {
-        for (var i: u32 = lane; i < 8u * SPAN_KIND * TOKENS; i = i + LANES) {
-            xs[i] = X[starts[i % TOKENS] + s * 8u + i / TOKENS];
+    for (var s: u32 = 0u; s < cols / 32u; s = s + SPAN_KIND * CHUNKS) {
+        // Neighbours load neighbouring columns, so a load touches few cache lines.
+        for (var i: u32 = lane; i < columns * TOKENS; i = i + LANES) {
+            let c = i % columns;
+            if (s * 8u + c < cols / 4u) {
+                xs[c * TOKENS + i / columns] = X[starts[i / columns] + s * 8u + c];
+            }
         }
         workgroupBarrier();
-        var h0 = head_KIND(rb.x, s, block * steps);
-        var h1 = head_KIND(rb.y, s, block * steps);
-        var h2 = head_KIND(rb.z, s, block * steps);
-        var h3 = head_KIND(rb.w, s, block * steps);
-        for (var i: u32 = 0u; i < steps; i = i + 1u) {
-            let step = block * steps + i;
-            load_KIND(&h0, step);
-            load_KIND(&h1, step);
-            load_KIND(&h2, step);
-            load_KIND(&h3, step);
-            for (var c: u32 = 0u; c < 4u; c = c + 1u) {
-                let columns = transpose(mat4x4<f32>(
-                    four_KIND(h0, c), four_KIND(h1, c), four_KIND(h2, c), four_KIND(h3, c)));
-                for (var t: u32 = 0u; t < TOKENS; t = t + 1u) {
-                    let x = xs[(part_KIND(step) * 4u + c) * TOKENS + t];
-                    sums[t] = fma(columns[3], x.wwww, fma(columns[2], x.zzzz,
-                        fma(columns[1], x.yyyy, fma(columns[0], x.xxxx, sums[t]))));
+        let chunk = block / HALVES;
+        let own = s + chunk * SPAN_KIND;
+        if (own < cols / 32u) {
+            var h0 = head_KIND(rb.x, own, first);
+            var h1 = head_KIND(rb.y, own, first);
+            var h2 = head_KIND(rb.z, own, first);
+            var h3 = head_KIND(rb.w, own, first);
+            for (var i: u32 = 0u; i < steps; i = i + 1u) {
+                let step = first + i;
+                load_KIND(&h0, step);
+                load_KIND(&h1, step);
+                load_KIND(&h2, step);
+                load_KIND(&h3, step);
+                let staged = (chunk * 2u * SPAN_KIND + part_KIND(step)) * 4u;
+                for (var c: u32 = 0u; c < 4u; c = c + 1u) {
+                    let four = transpose(mat4x4<f32>(
+                        four_KIND(h0, c), four_KIND(h1, c), four_KIND(h2, c), four_KIND(h3, c)));
+                    for (var t: u32 = 0u; t < TOKENS; t = t + 1u) {
+                        let x = xs[(staged + c) * TOKENS + t];
+                        sums[t] = fma(four[3], x.wwww, fma(four[2], x.zzzz,
+                            fma(four[1], x.yyyy, fma(four[0], x.xxxx, sums[t]))));
+                    }
                 }
             }
         }
@@ -69,16 +87,18 @@ fn product_NAME(lane: u32, first_quad: u32, first_token: u32, at: u32, cols: u32
     if (BLOCKS == 1u) {
         return;
     }
-    if (block == 1u) {
-        for (var t: u32 = 0u; t < TOKENS; t = t + 1u) {
-            parts[(lane - QUADS) * TOKENS + t] = sums[t];
+    for (var t: u32 = 0u; t < TOKENS; t = t + WAVE) {
+        for (var i: u32 = 0u; i < WAVE; i = i + 1u) {
+            xs[i * LANES + lane] = total[t + i];
         }
-    }
-    workgroupBarrier();
-    if (block == 0u) {
-        for (var t: u32 = 0u; t < TOKENS; t = t + 1u) {
-            total[t] += parts[lane * TOKENS + t];
+        workgroupBarrier();
+        if (lane < QUADS) {
+            for (var i: u32 = 0u; i < WAVE; i = i + 1u) {
+                for (var b: u32 = 1u; b < BLOCKS; b = b + 1u) {
+                    total[t + i] += xs[i * LANES + b * QUADS + lane];
+                }
+            }
         }
+        workgroupBarrier();
     }
-    workgroupBarrier();
 }

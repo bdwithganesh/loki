@@ -59,8 +59,17 @@ struct OpsParams {
 @group(0) @binding(6) var<storage, read_write> V5: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> V6: array<vec4<f32>>;
 // Four half floats per element.
+@group(0) @binding(2) var<storage, read_write> H1: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> H2: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read_write> H3: array<vec2<u32>>;
+
+fn fp(v: u32) -> f32 { return bitcast<f32>(v); }
+fn halves(v: vec2<u32>) -> vec4<f32> {
+    return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
+}
+
+// ==== kernels ====
+// `qwen4_attention.wgsl` uses what is above this line.
 
 var<workgroup> sh_g: array<f32, 256>;
 var<workgroup> sh_f: array<f32, 2056>;
@@ -92,10 +101,6 @@ fn w5(i: u32, v: f32) { B5[i] = bitcast<u32>(v); }
 fn w6(i: u32, v: f32) { B6[i] = bitcast<u32>(v); }
 fn w7(i: u32, v: f32) { B7[i] = bitcast<u32>(v); }
 
-fn fp(v: u32) -> f32 { return bitcast<f32>(v); }
-fn halves(v: vec2<u32>) -> vec4<f32> {
-    return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
-}
 fn sigmoid(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
 fn silu(x: f32) -> f32 { return x * sigmoid(x); }
 fn softplus(x: f32) -> f32 {
@@ -521,6 +526,63 @@ fn hc_write_norm(
     }
 }
 
+// ---- Steps that the kernels for few tokens have built in ----
+// Mixes the normalized streams of every token (y): the mean of
+// sigmoid(up) * xnorm. B0 = up [streams, hidden], B1 = xnorm, B2 = mixed.
+// P.n = hidden, P.groups = streams, P.off0..2. Grid x = hidden / 256.
+@compute @workgroup_size(64)
+fn hc_mix(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let n4 = P.n >> 2u;
+    let i = wg.x * 64u + tid;
+    if (i >= n4) {
+        return;
+    }
+    let td = wg.y * P.h;
+    let up = ((P.off0 + td) >> 2u) + i;
+    let xnorm = ((P.off1 + td) >> 2u) + i;
+    var acc = vec4<f32>(0.0);
+    for (var s: u32 = 0u; s < P.groups; s = s + 1u) {
+        acc = acc + V1[xnorm + s * n4] / (vec4<f32>(1.0) + exp(-V0[up + s * n4]));
+    }
+    V2[((P.off2 + td) >> 2u) + i] = acc / f32(P.groups);
+}
+
+// silu(gate) * up of the shared expert for every token (y). B0 = gate, then up,
+// B1 = out. P.n = values of each, P.off0..1. Grid x = P.n / 256.
+@compute @workgroup_size(64)
+fn gated_product(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let n4 = P.n >> 2u;
+    let i = wg.x * 64u + tid;
+    if (i >= n4) {
+        return;
+    }
+    let td = wg.y * P.h;
+    let gate = V0[((P.off0 + td) >> 2u) + i];
+    let up = V0[((P.off0 + td) >> 2u) + n4 + i];
+    V1[((P.off1 + td) >> 2u) + i] = gate / (vec4<f32>(1.0) + exp(-gate)) * up;
+}
+
+// Copies the embedding of every token (y) to all of its streams (x).
+// B0 = embeddings [tokens, hidden], B1 = stack. P.n = hidden, P.off0..1.
+@compute @workgroup_size(64)
+fn embed_streams(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let n4 = P.n >> 2u;
+    let row = (P.off0 >> 2u) + wg.y * n4;
+    let to = ((P.off1 + wg.y * P.h) >> 2u) + wg.x * n4;
+    for (var i: u32 = tid; i < n4; i = i + 64u) {
+        V1[to + i] = V0[row + i];
+    }
+}
+
 // ---- PLE (CPU table lookup, GPU projections / conv / injection) ----
 // B0 = key, B1 = norm_key, B2 = stack, B3 = norm_query, B4 = out gate.
 // P.n = hidden, P.groups = streams, P.off0..4, P.f0 = eps,
@@ -741,9 +803,11 @@ fn indexer_q_norm_rope(
 
 // B0 = ik_raw, B1 = ring of raw keys [P.e positions, idim], B2 = index_k_norm,
 // B3 = rotary table, B4 = pooled (half floats). P.k = idim, P.a = rope_dim,
-// P.b = first position, P.d = compress ratio, P.off0..2, P.f0 = eps. One workgroup per token (y): the
-// token's key enters the ring, and the last token of a block writes the
-// normalized mean key of the block.
+// P.b = first position, P.d = compress ratio, P.off0..2, P.f0 = eps. One workgroup
+// per token (y): the token's key enters the ring, and the last token of a block
+// writes the normalized mean key of the block. The tokens of a pass that is longer
+// than the ring would overwrite keys that others still read: it does the second for
+// P.g tokens first (P.f = 1), then the first (P.f = 2).
 @compute @workgroup_size(256)
 fn indexer_pool(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -752,10 +816,13 @@ fn indexer_pool(
     let k = P.k;
     let ratio = P.d;
     let pos = P.b + wg.y;
-    if (tid < k) {
+    if (P.f == 2u && wg.y + P.e < P.g) {
+        return;
+    }
+    if (tid < k && P.f != 1u) {
         w1(P.off1 + (pos % P.e) * k + tid, r0(P.off0 + wg.y * P.h + tid));
     }
-    if ((pos + 1u) % ratio != 0u) {
+    if ((pos + 1u) % ratio != 0u || P.f == 2u) {
         return;
     }
     let start = pos + 1u - ratio;
@@ -783,195 +850,6 @@ fn indexer_pool(
             rope_from_shared(tid, k, P.a, start),
             rope_from_shared(tid + 1u, k, P.a, start),
         ));
-    }
-}
-
-// B0 = iq, B1 = pooled (half floats), B2 = scores [tokens, P.c]. P.k = idim,
-// P.a = iheads, P.b = first position, P.d = compress ratio, P.g = tokens, P.off0,
-// P.f0 = 1/sqrt(idim). One workgroup per block and token: the x axis holds up to
-// `SCORE_ROW` blocks, further blocks follow after the P.g tokens of the y axis. A
-// token scores the blocks that are complete at its position.
-const SCORE_ROW: u32 = 32768u;
-@compute @workgroup_size(256)
-fn indexer_scores(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) tid: u32,
-) {
-    let token = wg.y % P.g;
-    let b = wg.x + (wg.y / P.g) * SCORE_ROW;
-    if (b >= (P.b + token + 1u) / P.d) {
-        return;
-    }
-    let td = token * P.h;
-    let k = P.k;
-    if (tid == 0u) {
-        sh_s = 0.0;
-    }
-    workgroupBarrier();
-    for (var h: u32 = 0u; h < P.a; h = h + 1u) {
-        var part: f32 = 0.0;
-        if (tid < k) {
-            let at = b * k + tid;
-            let key = unpack2x16float(B1[at >> 1u])[at & 1u];
-            part = r0(P.off0 + td + h * k + tid) * key;
-        }
-        let dot = reduce_sum_256(part, tid);
-        if (tid == 0u) {
-            sh_s = sh_s + max(dot, 0.0);
-        }
-        workgroupBarrier();
-    }
-    if (tid == 0u) {
-        w2(token * P.c + b, sh_s * fp(P.f0));
-    }
-}
-
-// Sum over 16 vec4s from `part` of query (in `sh_v`) times key. All loads are in
-// flight together: their latency dominates.
-fn attention_score(key: u32, part: u32) -> f32 {
-    let k0 = halves(H2[key + 0u]);
-    let k1 = halves(H2[key + 1u]);
-    let k2 = halves(H2[key + 2u]);
-    let k3 = halves(H2[key + 3u]);
-    let k4 = halves(H2[key + 4u]);
-    let k5 = halves(H2[key + 5u]);
-    let k6 = halves(H2[key + 6u]);
-    let k7 = halves(H2[key + 7u]);
-    let k8 = halves(H2[key + 8u]);
-    let k9 = halves(H2[key + 9u]);
-    let k10 = halves(H2[key + 10u]);
-    let k11 = halves(H2[key + 11u]);
-    let k12 = halves(H2[key + 12u]);
-    let k13 = halves(H2[key + 13u]);
-    let k14 = halves(H2[key + 14u]);
-    let k15 = halves(H2[key + 15u]);
-    return 0.0
-        + dot(k0, sh_v[part + 0u]) + dot(k1, sh_v[part + 1u])
-        + dot(k2, sh_v[part + 2u]) + dot(k3, sh_v[part + 3u])
-        + dot(k4, sh_v[part + 4u]) + dot(k5, sh_v[part + 5u])
-        + dot(k6, sh_v[part + 6u]) + dot(k7, sh_v[part + 7u])
-        + dot(k8, sh_v[part + 8u]) + dot(k9, sh_v[part + 9u])
-        + dot(k10, sh_v[part + 10u]) + dot(k11, sh_v[part + 11u])
-        + dot(k12, sh_v[part + 12u]) + dot(k13, sh_v[part + 13u])
-        + dot(k14, sh_v[part + 14u]) + dot(k15, sh_v[part + 15u]);
-}
-
-// Position and weight of the attended entry `j`; entries past `natt` weigh nothing.
-fn attended(j: u32, natt: u32, positions: u32, indirect: bool) -> vec2<u32> {
-    let at = min(j, natt - 1u);
-    var pos = at;
-    if (indirect) {
-        pos = B4[positions + at];
-    }
-    return vec2<u32>(pos, bitcast<u32>(select(0.0, sh_f[at], j < natt)));
-}
-
-// Weighted sum of the values of eight attended entries `j`, `j + 4`, ...
-fn attention_values(j: u32, natt: u32, positions: u32, indirect: bool, value: u32) -> vec4<f32> {
-    let stride = P.c >> 2u;
-    let a0 = attended(j + 0u, natt, positions, indirect);
-    let a1 = attended(j + 4u, natt, positions, indirect);
-    let a2 = attended(j + 8u, natt, positions, indirect);
-    let a3 = attended(j + 12u, natt, positions, indirect);
-    let a4 = attended(j + 16u, natt, positions, indirect);
-    let a5 = attended(j + 20u, natt, positions, indirect);
-    let a6 = attended(j + 24u, natt, positions, indirect);
-    let a7 = attended(j + 28u, natt, positions, indirect);
-    let v0 = halves(H3[value + a0.x * stride]);
-    let v1 = halves(H3[value + a1.x * stride]);
-    let v2 = halves(H3[value + a2.x * stride]);
-    let v3 = halves(H3[value + a3.x * stride]);
-    let v4 = halves(H3[value + a4.x * stride]);
-    let v5 = halves(H3[value + a5.x * stride]);
-    let v6 = halves(H3[value + a6.x * stride]);
-    let v7 = halves(H3[value + a7.x * stride]);
-    return v0 * bitcast<f32>(a0.y)
-        + v1 * bitcast<f32>(a1.y)
-        + v2 * bitcast<f32>(a2.y)
-        + v3 * bitcast<f32>(a3.y)
-        + v4 * bitcast<f32>(a4.y)
-        + v5 * bitcast<f32>(a5.y)
-        + v6 * bitcast<f32>(a6.y)
-        + v7 * bitcast<f32>(a7.y);
-}
-
-// B0 = q, B1 = gate_sig, B2 = kv_k, B3 = kv_v (half floats), B4 = attended
-// positions u32, B5 = out attn_out. P.k = hd, P.a = n_head, P.b = n_head_kv,
-// P.c = kvdim, P.e = first position, P.off0, 1, 4, 5, P.f0 = 1/sqrt(hd). With P.d == 0 a token
-// attends to every position up to its own; otherwise to the positions in B4:
-// P.n of selected blocks and those after the last complete block of P.d tokens.
-// One workgroup per query head (x) and token (y); hd <= 256 and a multiple of
-// four, at most 2056 attended positions.
-@compute @workgroup_size(256)
-fn qsa_attention(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) tid: u32,
-) {
-    let h = wg.x;
-    if (h >= P.a) {
-        return;
-    }
-    let hd = P.k;
-    let vecs = hd >> 2u;
-    let td = wg.y * P.h;
-    let pos_end = P.e + wg.y + 1u;
-    let indirect = P.d != 0u;
-    var natt = pos_end;
-    if (indirect) {
-        natt = P.n + pos_end % P.d;
-    }
-    let positions = P.off4 + td;
-    let kvh = h / (P.a / P.b);
-    let head = td + h * hd;
-    // Phase 1: one score per lane and turn.
-    if (tid < 64u) {
-        var q = vec4<f32>(0.0);
-        if (tid < vecs) {
-            q = V0[((P.off0 + head) >> 2u) + tid];
-        }
-        sh_v[tid] = q;
-    }
-    workgroupBarrier();
-    var greatest = -1.0e30;
-    for (var j: u32 = tid; j < natt; j = j + 256u) {
-        var pos = j;
-        if (indirect) {
-            pos = B4[positions + j];
-        }
-        let key = (kvh * hd + pos * P.c) >> 2u;
-        var score: f32 = 0.0;
-        for (var part: u32 = 0u; part < vecs; part = part + 16u) {
-            score = score + attention_score(key + part, part);
-        }
-        score = score * fp(P.f0);
-        greatest = max(greatest, score);
-        sh_f[j] = score;
-    }
-    // Phase 2: softmax over scores.
-    let maxv = reduce_max_256(greatest, tid);
-    var local_sum: f32 = 0.0;
-    for (var j: u32 = tid; j < natt; j = j + 256u) {
-        let e = exp(sh_f[j] - maxv);
-        sh_f[j] = e;
-        local_sum = local_sum + e;
-    }
-    let sumv = reduce_sum_256(local_sum, tid);
-    let inv_sum = select(0.0, 1.0 / sumv, sumv > 0.0);
-    // Phase 3: weighted sum of the values, gated. Every fourth entry per lane.
-    let i = tid & 63u;
-    var acc = vec4<f32>(0.0);
-    if (i < vecs) {
-        let value = ((kvh * hd) >> 2u) + i;
-        for (var j: u32 = tid >> 6u; j < natt; j = j + 32u) {
-            acc = acc + attention_values(j, natt, positions, indirect, value);
-        }
-    }
-    sh_v[tid] = acc;
-    workgroupBarrier();
-    if (tid < vecs) {
-        let sum = sh_v[tid] + sh_v[tid + 64u] + sh_v[tid + 128u] + sh_v[tid + 192u];
-        V5[((P.off5 + head) >> 2u) + tid] =
-            sum * inv_sum * V1[((P.off1 + head) >> 2u) + tid];
     }
 }
 
@@ -1246,7 +1124,8 @@ fn indexer_select_attended(
 // P.f0 = eps. One workgroup per stream (x) and token (y) writes the normalized
 // embedding of the token followed by a normalized residual stream: the one the
 // target left at the previous position (zero before the first), or at P.a - 1
-// for positions after P.a, which the target has not reached.
+// for positions after P.a, which the target has not reached. If P.f = 1, the tokens
+// are at P.off5 of B3, and the residual streams of the pass in the slots at P.off6.
 @compute @workgroup_size(256)
 fn mtp_input(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -1254,8 +1133,16 @@ fn mtp_input(
 ) {
     let n = P.n;
     let pos = P.b + wg.y;
-    let row = B1[P.off0 + pos % P.c] * P.d;
+    var token = 0u;
+    if (P.f == 1u) {
+        token = B3[P.off5 + wg.y];
+    } else {
+        token = B1[P.off0 + pos % P.c];
+    }
+    let row = token * P.d;
     let stream = wg.x * n;
+    let in_slot = P.f == 1u && wg.y > 0u;
+    let slot = P.off6 + (wg.y - 1u) * P.h + stream;
     let residual = P.off1 + ((min(pos, P.a) + P.e - 1u) % P.e) * n * P.groups + stream;
     let out = P.off4 + wg.y * P.h + 2u * stream;
     var se: f32 = 0.0;
@@ -1263,7 +1150,12 @@ fn mtp_input(
     for (var i: u32 = tid; i < n; i = i + 256u) {
         let block = row + (i / 32u) * 34u;
         let e = b0_f16(0u, block) * f32(b0_i8(b0_byte(0u, block + 2u + i % 32u)));
-        let x = select(0.0, r1(residual + i), pos != 0u);
+        var x = 0.0;
+        if (in_slot) {
+            x = r3(slot + i);
+        } else if (pos != 0u) {
+            x = r1(residual + i);
+        }
         w3(out + i, e);
         w3(out + n + i, x);
         se = se + e * e;

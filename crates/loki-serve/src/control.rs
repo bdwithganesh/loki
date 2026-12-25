@@ -544,6 +544,8 @@ pub async fn about(
 ) -> Response {
     let locked = refuse(&state, &rid).is_some();
     let work = move || {
+        // First, so that what follows is of the new model if this says that it is there.
+        let changing = state.control().changing();
         let config = state.config();
         let kept = Kept::read(config.settings_file.as_deref());
         let models: Vec<Installed> = installed(&state)
@@ -577,7 +579,7 @@ pub async fn about(
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "locked": locked,
-            "changing": state.control().changing(),
+            "changing": changing,
             "problem": state.control().problem(),
             "ready": state.is_ready(),
             "model": current,

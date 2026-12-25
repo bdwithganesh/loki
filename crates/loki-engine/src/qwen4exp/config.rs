@@ -271,6 +271,8 @@ pub struct Qwen4ExpGpuLayout {
     /// Batched-prefill active-expert staging buffer bytes per runner slot
     /// (`PREFILL_CHUNK_TOKENS * top-k` slots).
     pub batch_active_expert_bytes: u64,
+    /// Activations of long prompt passes, which all slots share (zero if there are none).
+    pub prompt_vram_bytes: u64,
     /// Context capacity these per-slot sizes were validated for.
     pub configured_capacity: usize,
     /// Implementation-defined GPU kernels / data placement.

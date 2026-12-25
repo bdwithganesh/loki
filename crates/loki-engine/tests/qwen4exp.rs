@@ -1200,6 +1200,78 @@ fn qwen4exp_synthetic_gpu_managed_experts_match_staged_experts() {
     }
 }
 
+/// A prompt read in long passes leaves the state of one read in short passes: the
+/// same logits up to rounding, the same drafts, and the same text afterwards.
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_long_passes_match_short_ones() {
+    use loki_engine::qwen4exp::gpu::PREFILL_CHUNK_TOKENS;
+    use loki_engine::qwen4exp::{Qwen4ExpGpuRunner, Qwen4ExpGpuShared};
+    const CAPACITY: usize = 420;
+    if !gpu_available() {
+        eprintln!("skipping qwen4exp_synthetic_gpu_long_passes_match_short_ones: no GPU adapter");
+        return;
+    }
+    // All experts in video memory, or slots for some; attention to few positions, or
+    // to all of the first ones.
+    for (experts, cache_mib, budget) in [(4, 12, 4), (24, 20, 4), (60, 22, 300)] {
+        let gguf = Arc::new(quant_tiny_gguf_with(true, experts as u64));
+        let cfg = Qwen4ExpConfig {
+            n_expert: experts,
+            indexer_budget: budget,
+            context_length: 512,
+            ..quant_tiny_config()
+        };
+        let cache = Some(cache_mib);
+        let shared = Qwen4ExpGpuShared::new(gguf, cfg, CAPACITY, 1, None, cache, true).unwrap();
+        let layout = shared.layout();
+        if !layout.gpu_managed_experts {
+            eprintln!("skipping: adapter cannot map storage buffers");
+            return;
+        }
+        assert!(layout.prompt_vram_bytes > 0, "no long passes");
+        let slots = layout.expert_cache_slots / 3;
+        let text: Vec<u32> = (0..CAPACITY as u32)
+            .map(|i| (i * i * 7 + i * 23) % 61)
+            .collect();
+        // Tokens before the prompt, whose state the first pass has to complete.
+        for (before, prompt) in [(0, 256), (3, 300), (21, 397)] {
+            let read = |step: usize| {
+                let mut runner = Qwen4ExpGpuRunner::from_shared(shared.clone(), CAPACITY).unwrap();
+                while runner.position() < before {
+                    let start = runner.position();
+                    let some = &text[start..before.min(start + 3)];
+                    runner.speculate(some, start, 0, false).unwrap();
+                }
+                let mut logits = Vec::new();
+                for start in (before..prompt).step_by(step) {
+                    let part = &text[start..(start + step).min(prompt)];
+                    logits = runner.prefill_batch(part, start, true).unwrap().unwrap();
+                }
+                let mut rows = vec![logits];
+                let mut drafts = Vec::new();
+                for _ in 0..10 {
+                    let next = argmax(&rows[rows.len() - 1]);
+                    drafts.push(runner.draft(next, 1).unwrap()[0].token);
+                    let row = runner.forward_token(next, runner.position()).unwrap();
+                    rows.push(row.to_vec());
+                }
+                (rows, drafts)
+            };
+            let (short, short_drafts) = read(PREFILL_CHUNK_TOKENS);
+            let (long, long_drafts) = read(CAPACITY);
+            let case = format!("{experts} experts, {slots} slots, {before}..{prompt}");
+            for (i, (a, b)) in short.iter().zip(&long).enumerate() {
+                let size = a.iter().fold(0.0f32, |most, v| most.max(v.abs()));
+                let error = max_abs_diff(a, b) / size;
+                eprintln!("{case}, row {i}: {error:.1e}");
+                assert!(error < 1e-3, "{case}, row {i}: {error}");
+            }
+            assert_eq!(short_drafts, long_drafts, "{case}");
+        }
+    }
+}
+
 /// Runners on the tiny model with a draft block.
 #[cfg(feature = "gpu")]
 fn drafting_shared(
@@ -1220,6 +1292,19 @@ fn drafting_shared(
         return None;
     }
     Some(shared)
+}
+
+/// Forward `tokens` from position `start` on in passes of a few tokens. Only between
+/// these are results equal to the last bit: a long pass uses other kernels.
+#[cfg(feature = "gpu")]
+fn forward_in_short_passes(
+    runner: &mut loki_engine::qwen4exp::Qwen4ExpGpuRunner,
+    tokens: &[u32],
+    start: usize,
+) {
+    for (i, part) in tokens.chunks(8).enumerate() {
+        runner.prefill_batch(part, start + i * 8, false).unwrap();
+    }
 }
 
 /// Every row of a speculative pass equals forwarding its tokens one by one, for
@@ -1278,6 +1363,10 @@ fn qwen4exp_synthetic_gpu_speculation_matches_sequential_decode() {
             }
             done
         };
+        let back_to = |runner: &mut Qwen4ExpGpuRunner, pos: usize| {
+            let reached = runner.wind_back(pos).unwrap();
+            forward_in_short_passes(runner, &text[reached..pos], reached);
+        };
         let mut runner = new();
         for start in 0..CAPACITY {
             for count in [1, 2, 3, 8] {
@@ -1285,9 +1374,9 @@ fn qwen4exp_synthetic_gpu_speculation_matches_sequential_decode() {
                 // Tokens the text does not contain, then back to the text.
                 let wrong: Vec<u32> = (0..count as u32).map(|i| 61 - i).collect();
                 runner.speculate(&wrong, start, 0, false).unwrap();
-                runner.rewind(start).unwrap();
+                back_to(&mut runner, start);
                 check(&mut runner, start, count);
-                runner.rewind(start).unwrap();
+                back_to(&mut runner, start);
             }
             // Keep one token more.
             assert_eq!(check(&mut runner, start, 1), 1);
@@ -1362,9 +1451,7 @@ fn qwen4exp_synthetic_gpu_context_grows_with_the_sequence() {
             runner.resize(capacity).unwrap();
             assert_eq!(runner.capacity(), capacity);
             assert_eq!(runner.position(), start);
-            runner
-                .prefill_batch(&text[start..end - 1], start, false)
-                .unwrap();
+            forward_in_short_passes(&mut runner, &text[start..end - 1], start);
             let row = runner.forward_token(text[end - 1], end - 1).unwrap();
             assert_eq!(row, rows[end - 1], "round {round}, position {end}");
             // Smaller than the sequence is not possible.

@@ -45,15 +45,23 @@ use crate::qwen4exp::ngram::{lookup_rows, NgramError};
 use crate::qwen4exp::ops::rope_inv_freq;
 use crate::EngineError;
 
+mod many;
+
 /// Default routed-expert VRAM cache budget (MiB) when neither
 /// `--moe-expert-cache-mib` nor `--vram-budget-mib` is given.
 pub const DEFAULT_QWEN4_EXPERT_CACHE_MIB: u64 = 8192;
-/// Default total VRAM budget (MiB) used when `--vram-budget-mib` is not given.
-/// It covers dense weights, per-slot state/scratch/readback/active-expert
+/// Default total VRAM budget (MiB) used when `--vram-budget-mib` is not given, less
+/// [`DRIVER_MIB`]. It covers dense weights, per-slot state/scratch/readback/active-expert
 /// buffers, the 32 MiB uniform arena and the routed-expert cache. Machines
 /// with less VRAM pass a smaller `--vram-budget-mib`; allocation failures are
 /// reported as clean `EngineError`s (never wgpu panics).
 pub const DEFAULT_QWEN4_VRAM_BUDGET_MIB: u64 = 15_360;
+/// What the driver takes for itself beside the plan. Measured on an RTX 4080: 160 MiB for
+/// kernels and transfers, and 494 MiB more once it has compiled the kernels again in the
+/// background, some 5 to 30 seconds into the work. Beyond the budget of the process, Windows
+/// moves whole buffers to main memory. A layer whose experts are there takes over a second
+/// for a long pass, and after two seconds the driver gives up the device.
+const DRIVER_MIB: u64 = 700;
 pub const MAX_QWEN4_EXPERT_CACHE_MIB: u64 = crate::qwen4exp::config::MAX_QWEN4_EXPERT_CACHE_MIB;
 /// True when at least one non-CPU wgpu adapter matches the optional
 /// `LOKI_GPU_ADAPTER` substring filter (same rule `pick_adapter` uses).
@@ -72,7 +80,7 @@ const MAX_ATTENDED: usize = 2056;
 const GEMV_UNIFORM_WORDS: usize = 24;
 const OPS_UNIFORM_WORDS: usize = 32;
 /// Uniform slots reserved per `Batch`, each of `shared.uniform_stride` bytes. A batch
-/// with more dispatches takes several submissions.
+/// with more dispatches gets another region, and a submission can take a part of one.
 const BATCH_UNIFORM_SLOTS: usize = 256;
 /// Maximum prompt tokens processed per batched prefill chunk.
 pub const PREFILL_CHUNK_TOKENS: usize = 8;
@@ -174,8 +182,14 @@ const EXPERT_STAT_WORDS: usize = 5;
 /// Logits per workgroup of the greedy choice (see `select_spans`), which
 /// combines at most 256 of them.
 const SELECT_SPAN: usize = 4096;
-/// Blocks per row of the `indexer_scores` grid.
-const SCORE_ROW: u32 = 32768;
+/// Kernels for the index scores in short and in long passes, and the tokens that their
+/// workgroups take.
+const INDEX_SCORES: [(&str, usize); 2] = [("indexer_scores", 4), ("indexer_scores_many", 16)];
+/// Workgroups of a short pass that share the positions for a token and a head of keys: one
+/// for each 256 of `MAX_ATTENDED` positions.
+const ATTENTION_SPLITS: usize = MAX_ATTENDED.div_ceil(256);
+/// Blocks that they score.
+const SCORE_GROUP_BLOCKS: u32 = 256;
 /// Token ids follow merge order, so low ones cover most text in Latin script and
 /// code. Drafts consider only the ids below `DRAFT_COMMON_VOCAB` unless
 /// `DRAFT_RARE_LIMIT` of the last `DRAFT_RARE_WINDOW` tokens lie above: a rare
@@ -1312,6 +1326,7 @@ pub struct Qwen4ExpGpuShared {
     ple: Option<PleW>,
     mtp: Option<MtpW>,
     experts: ExpertStore,
+    long: Option<many::LongPasses>,
     layout_info: Qwen4ExpGpuLayout,
     dense_bytes: u64,
     uniform_arena: wgpu::Buffer,
@@ -1410,7 +1425,9 @@ struct ExpertSlots<'a> {
 struct Batch<'a> {
     shared: &'a Qwen4ExpGpuShared,
     gpu_id: u64,
+    /// Where the uniforms of the next submission go, and how many fit there.
     base: u64,
+    room: usize,
     uniform: Vec<u8>,
     records: Vec<DispatchRec>,
     encoder: wgpu::CommandEncoder,
@@ -1426,6 +1443,7 @@ impl<'a> Batch<'a> {
             shared,
             gpu_id,
             base,
+            room: BATCH_UNIFORM_SLOTS,
             uniform: Vec::new(),
             records: Vec::new(),
             encoder: shared
@@ -1453,7 +1471,7 @@ impl<'a> Batch<'a> {
         }
         let stride = self.shared.uniform_stride as usize;
         // How much the draft block has to do depends on how far it is behind.
-        if self.records.len() == BATCH_UNIFORM_SLOTS {
+        if self.records.len() == self.room {
             self.send();
         }
         let slot = self.uniform.len();
@@ -1518,7 +1536,7 @@ impl<'a> Batch<'a> {
         self.gemm_epi(weight, buf, x_off, y_off, token_stride, tokens, (0, 0.0, 0));
     }
 
-    /// `gemm` with an epilogue: its number, scale and number of rows.
+    /// `gemm` with an epilogue.
     #[allow(clippy::too_many_arguments)]
     fn gemm_epi(
         &mut self,
@@ -1528,7 +1546,7 @@ impl<'a> Batch<'a> {
         y_off: u32,
         token_stride: u32,
         tokens: usize,
-        (epilogue, scale, epilogue_rows): (u32, f32, u32),
+        (epilogue, scale, epilogue_rows): Epilogue,
     ) {
         let mut p = [0u32; GEMV_UNIFORM_WORDS];
         p[3] = x_off;
@@ -1781,7 +1799,6 @@ impl<'a> Batch<'a> {
             // records/uniform words must not be encoded with a later submit.
             self.records.clear();
             self.uniform.clear();
-            self.base = self.shared.reserve_uniform_region();
             return Err(EngineError::Inference(error));
         }
         self.encode();
@@ -1814,6 +1831,8 @@ impl<'a> Batch<'a> {
                     pass.dispatch_workgroups(rec.grid.0, rec.grid.1, 1);
                 }
             }
+            self.room -= self.records.len();
+            self.base += self.uniform.len() as u64;
             self.records.clear();
             self.uniform.clear();
         }
@@ -1830,7 +1849,10 @@ impl<'a> Batch<'a> {
             });
         let finished = std::mem::replace(&mut self.encoder, next).finish();
         self.submitted = Some(self.shared.queue.submit(Some(finished)));
-        self.base = self.shared.reserve_uniform_region();
+        if self.room == 0 {
+            self.base = self.shared.reserve_uniform_region();
+            self.room = BATCH_UNIFORM_SLOTS;
+        }
     }
 }
 
@@ -1924,6 +1946,26 @@ fn quant_shader_source() -> String {
 
 fn non_finite_router() -> EngineError {
     EngineError::Inference("qwen4exp gpu: non-finite router logits".into())
+}
+
+/// The kernels of `qwen4_attention.wgsl`, with `score_tokens` per workgroup of
+/// `indexer_scores`.
+fn attention_source(cfg: &Qwen4ExpConfig, score_tokens: usize) -> String {
+    let declarations = include_str!("../shaders/qwen4_ops.wgsl")
+        .split_once("// ==== kernels ====")
+        .expect("qwen4_ops.wgsl has a kernels section")
+        .0;
+    let head = cfg.head_dim / 4;
+    let wave = 1 << head.trailing_zeros().min(4);
+    let queries = cfg.n_head / cfg.n_head_kv;
+    let (index_heads, index) = (cfg.indexer_heads, cfg.indexer_head_dim / 4);
+    format!(
+        "const HD4: u32 = {head}u;\nconst QUERIES: u32 = {queries}u;\n\
+         const KEY_WAVE: u32 = {wave}u;\nconst INDEX_HEADS: u32 = {index_heads}u;\n\
+         const INDEX_VEC4S: u32 = {index}u;\nconst SCORE_TOKENS: u32 = {score_tokens}u;\n\
+         {declarations}{}",
+        include_str!("../shaders/qwen4_attention.wgsl"),
+    )
 }
 
 fn make_pipe(
@@ -2875,7 +2917,9 @@ impl Qwen4ExpGpuShared {
             .checked_mul(slot_bytes as u64)
             .ok_or_else(|| EngineError::Inference("minimum expert cache size overflow".into()))?;
         let effective_budget_mib = vram_budget_mib.unwrap_or_else(|| {
-            crate::gpu_memory::default_vram_budget_mib(DEFAULT_QWEN4_VRAM_BUDGET_MIB, false)
+            let budget =
+                crate::gpu_memory::default_vram_budget_mib(DEFAULT_QWEN4_VRAM_BUDGET_MIB, false);
+            budget - DRIVER_MIB.min(budget / 16)
         });
         if effective_budget_mib == 0 {
             return Err(EngineError::UnsupportedFeature(
@@ -2958,14 +3002,23 @@ impl Qwen4ExpGpuShared {
                 budget - shared_fixed - slots_u64 * (per_slot - active_bytes - batch_active_bytes)
             }
         };
-        let managed = match GpuExperts::plan_slots(
-            &device,
-            &cfg,
-            &layers,
-            managed_bytes,
-            max_binding_bytes,
-        ) {
-            Some(slots) => GpuExperts::new(&device, &queue, &gguf, &cfg, &layers, slots)?,
+        let room =
+            budget - shared_fixed - slots_u64 * (per_slot - active_bytes - batch_active_bytes);
+        let plan_slots =
+            |bytes| GpuExperts::plan_slots(&device, &cfg, &layers, bytes, max_binding_bytes);
+        // Long passes take the place of a few experts, if there is any to spare.
+        let with_long = many::Plan::new(&limits, &cfg, &layers, &pool, output, mtp.is_some())
+            .and_then(|plan| {
+                let bytes = managed_bytes.min(room.checked_sub(plan.bytes())?);
+                Some((plan_slots(bytes)?, Some(plan)))
+            });
+        let planned = with_long.or_else(|| Some((plan_slots(managed_bytes)?, None)));
+        let mut long_plan = None;
+        let managed = match planned {
+            Some((slots, long)) => {
+                long_plan = long;
+                GpuExperts::new(&device, &queue, &gguf, &cfg, &layers, slots)?
+            }
             None => None,
         };
         let (experts, total_slots, cache_alloc, host_expert_bytes) = match managed {
@@ -3003,6 +3056,7 @@ impl Qwen4ExpGpuShared {
         if !is_managed {
             // Drafting chains passes on the GPU, which has to find its experts.
             mtp = None;
+            long_plan = None;
         }
         // Per-slot staging buffers exist only when the CPU stages experts.
         let (active_bytes, batch_active_bytes) = if is_managed {
@@ -3115,18 +3169,36 @@ impl Qwen4ExpGpuShared {
             "qsa_k_norm_rope_store",
             "indexer_q_norm_rope",
             "indexer_pool",
-            "indexer_scores",
             "indexer_select_attended",
-            "qsa_attention",
             "moe_route_select",
             "moe_combine_hc_norm",
             "mtp_input",
             "mtp_save_residual",
+            "hc_mix",
+            "gated_product",
+            "embed_streams",
             "select_spans",
             "select_greedy",
         ] {
             pipes.insert(entry, make_pipe(&device, &layout, &ops_module, entry));
         }
+        for (scores, tokens) in INDEX_SCORES {
+            let source = attention_source(&cfg, tokens)
+                .replace("fn indexer_scores(", &format!("fn {scores}("));
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("loki-qwen4-attention"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            for entry in ["qsa_attention", "qsa_attention_join", scores] {
+                pipes
+                    .entry(entry)
+                    .or_insert_with(|| make_pipe(&device, &layout, &module, entry));
+            }
+        }
+        let long = long_plan.map(|plan| {
+            plan.add_pipelines(&device, &layout, &mut pipes);
+            plan.allocate(&device)
+        });
 
         // Resolve the allocation/validation error scopes: wgpu errors during
         // buffer creation/shader compilation become clean EngineErrors here
@@ -3160,6 +3232,7 @@ impl Qwen4ExpGpuShared {
                 scratch_vram_bytes_per_slot: scratch_bytes,
                 active_expert_bytes: active_bytes,
                 batch_active_expert_bytes: batch_active_bytes,
+                prompt_vram_bytes: long.as_ref().map_or(0, many::LongPasses::bytes),
                 gpu_ops: vec![
                     "dense Q8_0/F32/BF16 GEMV with fused epilogues plus batched dense GEMM (embedding, hyper-connection, GDN/QSA/PLE projections, shared expert, router logits, output head)".into(),
                     "GPU router softmax, top-k selection and weight renormalization".into(),
@@ -3211,6 +3284,7 @@ impl Qwen4ExpGpuShared {
             ple,
             mtp,
             experts,
+            long,
             layout_info,
             dense_bytes,
             uniform_arena,
@@ -3367,6 +3441,8 @@ struct ScratchOffsets {
     ik_raw: u32,
     positions: u32,
     attn_out: u32,
+    /// What the `ATTENTION_SPLITS` workgroups for a head of keys have found.
+    attn_partial: u32,
     router_logits: u32,
     sh_h: u32,
     sh_down: u32,
@@ -3422,6 +3498,7 @@ impl ScratchOffsets {
             ik_raw: self.ik_raw + delta,
             positions: self.positions + delta,
             attn_out: self.attn_out + delta,
+            attn_partial: self.attn_partial + delta,
             router_logits: self.router_logits + delta,
             sh_h: self.sh_h + delta,
             sh_down: self.sh_down + delta,
@@ -3445,6 +3522,29 @@ impl ScratchOffsets {
             expert_fetch: self.expert_fetch + delta,
             expert_stats: self.expert_stats + delta,
             total_words: self.total_words,
+        }
+    }
+}
+
+/// The activations of a pass: a slot of `so.total_words` words for every token.
+#[derive(Clone, Copy)]
+struct Work<'a> {
+    scratch: &'a wgpu::Buffer,
+    so: ScratchOffsets,
+    /// Set for a pass that takes the kernels for many tokens.
+    long: Option<&'a many::LongPasses>,
+}
+
+/// What a product does with its results: nothing (0), SiLU after a multiplication (1),
+/// a sigmoid (2) or 1 for only the first rows (3); the factor and these rows.
+type Epilogue = (u32, f32, u32);
+
+impl Work<'_> {
+    /// The slots from the one of another token on.
+    fn token(&self, slot: usize) -> Self {
+        Self {
+            so: self.so.token(slot),
+            ..*self
         }
     }
 }
@@ -3508,9 +3608,12 @@ fn build_scratch(cfg: &Qwen4ExpConfig, draft: bool) -> Result<ScratchOffsets, En
     let gate_sig = alloc4!(qdim);
     let iq_raw = alloc4!(iqdim);
     let ik_raw = alloc!(idim);
-    let iq = alloc!(iqdim);
+    let iq = alloc4!(iqdim);
     let positions = alloc!(MAX_ATTENDED);
     let attn_out = alloc4!(qdim);
+    // Results for up to three more queries than there are, then two values for each.
+    let partial = (cfg.n_head / cfg.n_head_kv).next_multiple_of(4) * (cfg.head_dim + 2);
+    let attn_partial = alloc4!(cfg.n_head_kv * ATTENTION_SPLITS * partial);
     // The router matrix may carry the shared-expert score as its last row.
     let router_logits = alloc!(cfg.n_expert);
     let dot = alloc!(1);
@@ -3561,6 +3664,7 @@ fn build_scratch(cfg: &Qwen4ExpConfig, draft: bool) -> Result<ScratchOffsets, En
         ik_raw,
         positions,
         attn_out,
+        attn_partial,
         router_logits,
         sh_h,
         sh_down,
@@ -3794,6 +3898,15 @@ impl Qwen4ExpGpuRunner {
         runner.write_rope_table();
         runner.reset_state_gpu()?;
         Ok(runner)
+    }
+
+    /// The activations of passes of a few tokens.
+    fn work(&self) -> Work<'_> {
+        Work {
+            scratch: &self.scratch,
+            so: self.so,
+            long: None,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -4057,6 +4170,20 @@ impl Qwen4ExpGpuRunner {
         self.check_position(start_pos, tokens.len())?;
         let mut rest = tokens;
         while !rest.is_empty() {
+            let final_tokens = keep.saturating_sub(self.pos).min(rest.len());
+            if let (Some(len), true) = (
+                self.long_pass_len(final_tokens),
+                matches!(want, LogitRows::None | LogitRows::Last),
+            ) {
+                let (pass, after) = rest.split_at(len);
+                let last = want == LogitRows::Last && after.is_empty();
+                if let Err(error) = self.forward_long(pass, last) {
+                    self.reset();
+                    return Err(error);
+                }
+                rest = after;
+                continue;
+            }
             let (pass, after) = rest.split_at(self.pass_len(self.pos, rest.len()));
             let rows = match want {
                 LogitRows::Last if !after.is_empty() => LogitRows::None,
@@ -4335,27 +4462,37 @@ impl Qwen4ExpGpuRunner {
         Ok(rings)
     }
 
+    /// The embedding of `token` at position `pos`, or the image row there.
+    fn embedding(&self, pos: usize, token: u32, out: &mut [f32]) -> Result<(), EngineError> {
+        if let Some(row) = self.images.row(pos) {
+            out.copy_from_slice(row);
+            return Ok(());
+        }
+        lookup_rows(&self.shared.gguf, EMBEDDING, &[token as u64], out)
+            .map_err(|e| EngineError::Inference(format!("qwen4exp embedding: {e}")))
+    }
+
     /// Dequantize the embedding row of each token on the host and write it to
     /// every hyper-connection stream of the token's scratch slot.
-    fn write_embeddings(&self, start: usize, tokens: &[u32]) -> Result<(), EngineError> {
+    fn write_embeddings(
+        &self,
+        work: &Work<'_>,
+        start: usize,
+        tokens: &[u32],
+    ) -> Result<(), EngineError> {
         let cfg = &self.shared.cfg;
         let hidden = cfg.n_embd;
         let mut stack = vec![0.0f32; cfg.hc_width()];
         for (t, &token) in tokens.iter().enumerate() {
             let (first, rest) = stack.split_at_mut(hidden);
-            if let Some(row) = self.images.row(start + t) {
-                first.copy_from_slice(row);
-            } else {
-                lookup_rows(&self.shared.gguf, EMBEDDING, &[token as u64], first)
-                    .map_err(|e| EngineError::Inference(format!("qwen4exp embedding: {e}")))?;
-            }
+            self.embedding(start + t, token, first)?;
             for stream in rest.chunks_exact_mut(hidden) {
                 stream.copy_from_slice(first);
             }
-            let offset = t as u64 * self.so.total_words as u64 + self.so.stack as u64;
+            let offset = t as u64 * work.so.total_words as u64 + work.so.stack as u64;
             self.shared
                 .queue
-                .write_buffer(&self.scratch, offset * 4, bytemuck::cast_slice(&stack));
+                .write_buffer(work.scratch, offset * 4, bytemuck::cast_slice(&stack));
         }
         Ok(())
     }
@@ -4376,11 +4513,11 @@ impl Qwen4ExpGpuRunner {
     /// Record the parts of the shared expert that no other dispatch covers: its
     /// score unless it is a router row, and its projections unless they run as
     /// an extra rank of the routed kernels.
-    fn shared_expert(&self, batch: &mut Batch<'_>, so: &ScratchOffsets, layer: usize, m: usize) {
+    fn shared_expert(&self, batch: &mut Batch<'_>, work: &Work<'_>, layer: usize, m: usize) {
         let shared = batch.shared;
         let cfg = &shared.cfg;
         let moe = &shared.layers[layer].moe;
-        let scratch = &self.scratch;
+        let (scratch, so) = (work.scratch, &work.so);
         let stride = so.total_words;
         if shared.weights.matrix(moe.gate_inp).rows == cfg.n_expert {
             let score = Matrix {
@@ -4393,7 +4530,11 @@ impl Qwen4ExpGpuRunner {
                 lower: 0,
                 bounds: 0,
             };
-            batch.gemm(score, scratch, so.mixed2, so.dot, stride, m);
+            work.gemm(batch, score, so.mixed2, so.dot, m);
+        }
+        if let Some(long) = work.long {
+            long.shared_expert(batch, moe, m);
+            return;
         }
         if Self::shared_expert_is_fused(shared, moe) {
             return;
@@ -4437,19 +4578,26 @@ impl Qwen4ExpGpuRunner {
         &self,
         shared: &'a Qwen4ExpGpuShared,
         batch: &mut Batch<'a>,
-        so: &ScratchOffsets,
+        work: &Work<'_>,
         layer: usize,
         m: usize,
     ) -> Result<(), EngineError> {
+        let so = &work.so;
         let moe = &shared.layers[layer].moe;
         let top_k = moe.top_k;
         let cache = match &shared.experts {
             ExpertStore::Managed(experts) => {
+                if let Some(long) = work.long {
+                    let stats = (&self.scratch, self.so.expert_stats);
+                    long.routed_experts(batch, experts, layer, m, stats);
+                    self.combine_experts(batch, work, layer, m, so.sh_down);
+                    return Ok(());
+                }
                 experts.record_fetch(
                     batch,
                     moe,
                     layer,
-                    &self.scratch,
+                    work.scratch,
                     so,
                     self.so.expert_stats,
                     m * top_k,
@@ -4459,13 +4607,13 @@ impl Qwen4ExpGpuRunner {
                     table: Some(so.expert_slots),
                     host: &experts.host[layer],
                 };
-                self.routed_kernels(batch, so, layer, m, &experts.cache[layer], slots);
+                self.routed_kernels(batch, work, layer, m, &experts.cache[layer], slots);
                 return Ok(());
             }
             ExpertStore::Staged(cache) => cache,
         };
         batch.submit()?;
-        let routes = self.read_u32(&self.scratch, so.routes, m * (top_k + 1), &self.router_rb)?;
+        let routes = self.read_u32(work.scratch, so.routes, m * (top_k + 1), &self.router_rb)?;
         let mut experts = Vec::with_capacity(m * top_k);
         for route in routes.chunks_exact(top_k + 1) {
             if route[top_k] != 0 {
@@ -4538,7 +4686,7 @@ impl Qwen4ExpGpuRunner {
                 table: None,
                 host: &shared.dummy,
             };
-            self.routed_kernels(batch, so, layer, m, staging, slots);
+            self.routed_kernels(batch, work, layer, m, staging, slots);
             batch.submit()
         })();
         if staged.is_err() {
@@ -4553,7 +4701,7 @@ impl Qwen4ExpGpuRunner {
     fn routed_kernels(
         &self,
         batch: &mut Batch<'_>,
-        so: &ScratchOffsets,
+        work: &Work<'_>,
         layer: usize,
         m: usize,
         experts: &wgpu::Buffer,
@@ -4562,7 +4710,7 @@ impl Qwen4ExpGpuRunner {
         let shared = batch.shared;
         let cfg = &shared.cfg;
         let moe = &shared.layers[layer].moe;
-        let scratch = &self.scratch;
+        let (scratch, so) = (work.scratch, &work.so);
         let stride = so.total_words;
         let top_k = moe.top_k;
         let (ge, de) = (&moe.gate_exps, &moe.down_exps);
@@ -4615,10 +4763,26 @@ impl Qwen4ExpGpuRunner {
         } else {
             so.sh_down
         };
+        self.combine_experts(batch, work, layer, m, shared_down);
+    }
+
+    /// Add the experts of `layer`, weighted by the router, to the streams and normalize
+    /// these for the next layer. The shared expert left its results at `shared_down`.
+    fn combine_experts(
+        &self,
+        batch: &mut Batch<'_>,
+        work: &Work<'_>,
+        layer: usize,
+        m: usize,
+        shared_down: u32,
+    ) {
+        let shared = batch.shared;
+        let cfg = &shared.cfg;
+        let (scratch, so) = (work.scratch, &work.so);
         let p = OpParams::new()
             .n(cfg.n_embd)
             .groups(cfg.hc_count)
-            .a(top_k as u32)
+            .a(shared.layers[layer].moe.top_k as u32)
             .off(0, so.exp_down_tmp)
             .off(1, shared_down)
             .off(2, so.dot)
@@ -4628,7 +4792,7 @@ impl Qwen4ExpGpuRunner {
             .off(6, shared.layers[layer].next_norm)
             .off(7, so.hc_raw)
             .f0(cfg.rms_eps)
-            .h(stride);
+            .h(so.total_words);
         batch.ops(
             "moe_combine_hc_norm",
             p,
@@ -4653,7 +4817,7 @@ impl Qwen4ExpGpuRunner {
     fn hc_read(
         &self,
         batch: &mut Batch<'_>,
-        so: &ScratchOffsets,
+        work: &Work<'_>,
         tokens: usize,
         down_idx: usize,
         up_idx: usize,
@@ -4662,7 +4826,7 @@ impl Qwen4ExpGpuRunner {
     ) {
         let shared = &self.shared;
         let cfg = &shared.cfg;
-        let scratch = &self.scratch;
+        let (scratch, so) = (work.scratch, &work.so);
         let streams = cfg.hc_count;
         let lowrank = cfg.hc_lowrank;
         let down = shared.weights.matrix(down_idx);
@@ -4673,16 +4837,19 @@ impl Qwen4ExpGpuRunner {
         } else {
             (lowrank, 1, 0)
         };
-        batch.gemm_epi(
+        work.gemm_epi(
+            batch,
             down.first_rows(rows),
-            scratch,
             so.xnorm,
             so.hc_low,
-            so.total_words,
             tokens,
             (epilogue, 1.0 / streams as f32, epi_rows),
         );
         let up = shared.weights.matrix(up_idx);
+        if let Some(long) = work.long {
+            long.hc_mix(batch, up, out_mixed, streams, tokens);
+            return;
+        }
         batch.hc_up_mix(
             up,
             cfg.n_embd,
@@ -4698,19 +4865,40 @@ impl Qwen4ExpGpuRunner {
         );
     }
 
-    /// Longest pass from `pos` for `remaining` tokens: at most one chunk, and
-    /// attention is either dense or sparse for all of its tokens.
+    /// Longest short pass from `pos` for `remaining` tokens.
     fn pass_len(&self, pos: usize, remaining: usize) -> usize {
+        remaining
+            .min(PREFILL_CHUNK_TOKENS)
+            .min(self.same_attention(pos))
+    }
+
+    /// Tokens from `pos` on that can share a pass: attention is either dense or sparse
+    /// for all of them.
+    fn same_attention(&self, pos: usize) -> usize {
         let cfg = &self.shared.cfg;
         let ratio = cfg.indexer_compress_ratio.max(1);
         // First position with more complete blocks than the indexer budget.
         let sparse_from = (cfg.indexer_budget / ratio + 1) * ratio - 1;
-        let limit = if pos < sparse_from {
+        if pos < sparse_from {
             sparse_from - pos
         } else {
             usize::MAX
-        };
-        remaining.min(PREFILL_CHUNK_TOKENS).min(limit)
+        }
+    }
+
+    fn check_tokens(&self, tokens: &[u32]) -> Result<(), EngineError> {
+        let n_vocab = self.shared.cfg.n_vocab;
+        if let Some(&token) = tokens.iter().find(|&&t| t as usize >= n_vocab) {
+            return Err(EngineError::InvalidToken(token));
+        }
+        let needed = self.pos + tokens.len();
+        if needed > self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed,
+                capacity: self.capacity,
+            });
+        }
+        Ok(())
     }
 
     /// Forward `tokens` (one `pass_len`) from the current position. The
@@ -4726,23 +4914,16 @@ impl Qwen4ExpGpuRunner {
         let cfg = &shared.cfg;
         let start = self.pos;
         let m = tokens.len();
-        if let Some(&token) = tokens.iter().find(|&&t| t as usize >= cfg.n_vocab) {
-            return Err(EngineError::InvalidToken(token));
-        }
-        if start + m > self.capacity {
-            return Err(EngineError::ContextLengthExceeded {
-                needed: start + m,
-                capacity: self.capacity,
-            });
-        }
+        self.check_tokens(tokens)?;
         self.confirm_draft_context(start, tokens);
-        let so = self.so;
+        let work = self.work();
+        let so = work.so;
         let pass = Pass { pos: start, m };
-        let mut ngram_rows = match shared.ple {
+        let ngram_rows = match shared.ple {
             Some(_) => Some(self.gather_ngram_rows(tokens)?),
             None => None,
         };
-        self.write_embeddings(start, tokens)?;
+        self.write_embeddings(&work, start, tokens)?;
         self.write_draft_tokens(start, tokens);
         let commit = StateCommit {
             replayed: start - self.committed,
@@ -4751,28 +4932,9 @@ impl Qwen4ExpGpuRunner {
         };
 
         let mut batch = Batch::new(&shared, self.gpu_id);
-        let mut unsubmitted = 0usize;
-        let mut submit_layers = 1usize;
-        for layer in 0..cfg.n_layer {
-            if layer == PLE_LAYER {
-                if let (Some(ple), Some(rows)) = (shared.ple.as_ref(), ngram_rows.take()) {
-                    self.inject_ngrams(&mut batch, ple, rows, pass)?;
-                }
-            }
-            // Only the embedding and the n-gram injection leave the streams
-            // without the norm that the previous layer's write produces.
-            let normalized = layer != 0 && layer != PLE_LAYER;
-            self.record_layer(&shared, &mut batch, layer, pass, 0, normalized, commit)?;
-            unsubmitted += 1;
-            // Start the GPU early, then trade latency for fewer submissions.
-            if unsubmitted >= submit_layers {
-                batch.submit()?;
-                unsubmitted = 0;
-                submit_layers = (submit_layers * 2).min(MAX_SUBMIT_LAYERS);
-            }
-        }
+        self.record_layers(&shared, &mut batch, &work, pass, commit, ngram_rows)?;
         if shared.mtp.is_some() {
-            self.save_residual(&mut batch, &so, pass);
+            self.save_residual(&mut batch, &work, pass);
         }
 
         let first_row = match want {
@@ -4781,10 +4943,11 @@ impl Qwen4ExpGpuRunner {
             LogitRows::Speculate { .. } => 0,
         };
         if first_row < m {
-            let rows = so.token(first_row);
+            let at = work.token(first_row);
+            let rows = at.so;
             self.hc_read(
                 &mut batch,
-                &rows,
+                &at,
                 m - first_row,
                 shared.out_hc_down,
                 shared.out_hc_up,
@@ -4835,7 +4998,7 @@ impl Qwen4ExpGpuRunner {
         } else {
             batch.submit()?;
             let submitted = batch.submitted.take();
-            self.limit_queued_passes(submitted);
+            self.limit_queued_passes(submitted, MAX_QUEUED_PASSES);
             DraftRings([0u32; DRAFT_RING_WORDS])
         };
         if self.can_draft() && matches!(want, LogitRows::Speculate { .. }) && end < self.capacity {
@@ -4852,11 +5015,45 @@ impl Qwen4ExpGpuRunner {
         Ok(rings)
     }
 
-    /// Wait until at most [`MAX_QUEUED_PASSES`] passes are queued, `submitted`
-    /// being the last submission of the newest one.
-    fn limit_queued_passes(&mut self, submitted: Option<wgpu::SubmissionIndex>) {
+    /// Record all decoder layers for `pass` and submit most of them.
+    fn record_layers<'a>(
+        &self,
+        shared: &'a Qwen4ExpGpuShared,
+        batch: &mut Batch<'a>,
+        work: &Work<'_>,
+        pass: Pass,
+        commit: StateCommit,
+        mut ngram_rows: Option<NgramRows>,
+    ) -> Result<(), EngineError> {
+        let mut unsubmitted = 0usize;
+        let mut submit_layers = 1usize;
+        for layer in 0..shared.cfg.n_layer {
+            if layer == PLE_LAYER {
+                if let (Some(ple), Some(rows)) = (shared.ple.as_ref(), ngram_rows.take()) {
+                    self.inject_ngrams(batch, work, ple, rows, pass)?;
+                }
+            }
+            // Only the embedding and the n-gram injection leave the streams
+            // without the norm that the previous layer's write produces.
+            let normalized = layer != 0 && layer != PLE_LAYER;
+            self.record_layer(shared, batch, work, layer, pass, 0, normalized, commit)?;
+            unsubmitted += 1;
+            // Start the GPU early, then trade latency for fewer submissions. Long passes
+            // keep it busy anyway, and take so long that every layer is on its own.
+            if unsubmitted >= submit_layers || work.long.is_some() {
+                batch.submit()?;
+                unsubmitted = 0;
+                submit_layers = (submit_layers * 2).min(MAX_SUBMIT_LAYERS);
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait until at most `most` passes are queued, `submitted` being the last
+    /// submission of the newest one.
+    fn limit_queued_passes(&mut self, submitted: Option<wgpu::SubmissionIndex>, most: usize) {
         self.queued.extend(submitted);
-        if self.queued.len() > MAX_QUEUED_PASSES {
+        while self.queued.len() > most {
             if let Some(oldest) = self.queued.pop_front() {
                 let _ = self
                     .shared
@@ -4904,29 +5101,34 @@ impl Qwen4ExpGpuRunner {
     fn inject_ngrams(
         &self,
         batch: &mut Batch<'_>,
+        work: &Work<'_>,
         ple: &PleW,
         rows: NgramRows,
         pass: Pass,
     ) -> Result<(), EngineError> {
         let shared = &self.shared;
         let cfg = &shared.cfg;
-        let so = &self.so;
-        let (scratch, aux, d) = (&self.scratch, &shared.aux, &shared.dummy);
+        let so = &work.so;
+        let (scratch, aux, d) = (work.scratch, &shared.aux, &shared.dummy);
         let hidden = cfg.n_embd;
         let streams = cfg.hc_count;
         let rows = rows
             .recv()
             .map_err(|_| EngineError::Inference("qwen4exp n-gram lookup did not finish".into()))?
             .map_err(|e| EngineError::Inference(format!("qwen4exp n-gram table: {e}")))?;
-        for (t, row) in rows.chunks_exact(hidden).enumerate() {
-            shared.queue.write_buffer(
-                scratch,
-                so.token(t).ple_emb as u64 * 4,
-                bytemuck::cast_slice(row),
-            );
-        }
         let kv = shared.weights.matrix(ple.keyvalue);
-        batch.gemm(kv, scratch, so.ple_emb, so.ple_key, so.total_words, pass.m);
+        if let Some(long) = work.long {
+            long.ngram_keys(batch, &rows, kv, pass.m);
+        } else {
+            for (t, row) in rows.chunks_exact(hidden).enumerate() {
+                shared.queue.write_buffer(
+                    scratch,
+                    so.token(t).ple_emb as u64 * 4,
+                    bytemuck::cast_slice(row),
+                );
+            }
+            work.gemm(batch, kv, so.ple_emb, so.ple_key, pass.m);
+        }
         let p = OpParams::new()
             .n(hidden)
             .groups(streams)
@@ -4989,6 +5191,7 @@ impl Qwen4ExpGpuRunner {
         &self,
         shared: &'a Qwen4ExpGpuShared,
         batch: &mut Batch<'a>,
+        work: &Work<'_>,
         layer: usize,
         pass: Pass,
         live: usize,
@@ -4996,8 +5199,8 @@ impl Qwen4ExpGpuRunner {
         commit: StateCommit,
     ) -> Result<(), EngineError> {
         let cfg = &shared.cfg;
-        let so = &self.so;
-        let (scratch, aux, d) = (&self.scratch, &shared.aux, &shared.dummy);
+        let so = &work.so;
+        let (scratch, aux, d) = (work.scratch, &shared.aux, &shared.dummy);
         let hidden = cfg.n_embd;
         let streams = cfg.hc_count;
         let stride = so.total_words;
@@ -5021,7 +5224,7 @@ impl Qwen4ExpGpuRunner {
         }
         self.hc_read(
             batch,
-            so,
+            work,
             pass.m,
             w.hc_attn_down,
             w.hc_attn_up,
@@ -5029,14 +5232,15 @@ impl Qwen4ExpGpuRunner {
             true,
         );
         match &w.mixer {
-            MixerW::Gdn(gdn) => self.record_gdn(batch, gdn, w.mixer_index, pass, commit),
-            MixerW::Qsa(qsa) => self.record_qsa(batch, qsa, w.mixer_index, pass, live),
+            MixerW::Gdn(gdn) => self.record_gdn(batch, work, gdn, w.mixer_index, pass, commit),
+            MixerW::Qsa(qsa) => self.record_qsa(batch, work, qsa, w.mixer_index, pass, live),
         }
         let m = pass.m - live;
         if m == 0 {
             return Ok(());
         }
-        let so = &so.token(live);
+        let work = &work.token(live);
+        let so = &work.so;
 
         // Hyper-connection write of the mixer output + the grouped RMS
         // norm of the FFN input in one fused dispatch.
@@ -5056,9 +5260,9 @@ impl Qwen4ExpGpuRunner {
             [scratch, scratch, aux, scratch, scratch, d, d, d],
             (streams as u32, m as u32),
         );
-        self.hc_read(batch, so, m, w.hc_ffn_down, w.hc_ffn_up, so.mixed2, true);
+        self.hc_read(batch, work, m, w.hc_ffn_down, w.hc_ffn_up, so.mixed2, true);
         let router = shared.weights.matrix(w.moe.gate_inp);
-        batch.gemm(router, scratch, so.mixed2, so.router_logits, stride, m);
+        work.gemm(batch, router, so.mixed2, so.router_logits, m);
         let p = OpParams::new()
             .n(cfg.n_expert)
             .a(w.moe.top_k as u32)
@@ -5072,14 +5276,15 @@ impl Qwen4ExpGpuRunner {
             [scratch, scratch, scratch, d, d, d, d, d],
             (1, m as u32),
         );
-        self.shared_expert(batch, so, layer, m);
-        self.routed_moe(shared, batch, so, layer, m)
+        self.shared_expert(batch, work, layer, m);
+        self.routed_moe(shared, batch, work, layer, m)
     }
 
     /// Gated delta-rule mixer of recurrent layer `index`: `mixed` -> `y`.
     fn record_gdn(
         &self,
         batch: &mut Batch<'_>,
+        work: &Work<'_>,
         w: &GdnLayerW,
         index: usize,
         pass: Pass,
@@ -5087,8 +5292,8 @@ impl Qwen4ExpGpuRunner {
     ) {
         let shared = batch.shared;
         let cfg = &shared.cfg;
-        let so = &self.so;
-        let (scratch, aux, perm, d) = (&self.scratch, &shared.aux, &shared.perm, &shared.dummy);
+        let so = &work.so;
+        let (scratch, aux, perm, d) = (work.scratch, &shared.aux, &shared.perm, &shared.dummy);
         let stride = so.total_words;
         let m = pass.m as u32;
         let hd = cfg.gdn_head_dim;
@@ -5098,7 +5303,7 @@ impl Qwen4ExpGpuRunner {
         let base = index * state.layer_words;
 
         let qkv = shared.weights.matrix(w.qkv_beta);
-        batch.gemm(qkv, scratch, so.mixed, so.qkv, stride, pass.m);
+        work.gemm(batch, qkv, so.mixed, so.qkv, pass.m);
         let p = OpParams::new()
             .n(v_heads)
             .k(hd)
@@ -5130,7 +5335,7 @@ impl Qwen4ExpGpuRunner {
             (v_heads as u32, 1),
         );
         let out = shared.weights.matrix(w.ssm_out);
-        batch.gemm(out, scratch, so.x_tiled, so.y, stride, pass.m);
+        work.gemm(batch, out, so.x_tiled, so.y, pass.m);
     }
 
     /// Sparse attention of attention layer `index`: extends the K/V cache and
@@ -5139,6 +5344,7 @@ impl Qwen4ExpGpuRunner {
     fn record_qsa(
         &self,
         batch: &mut Batch<'_>,
+        work: &Work<'_>,
         w: &QsaLayerW,
         index: usize,
         pass: Pass,
@@ -5146,8 +5352,8 @@ impl Qwen4ExpGpuRunner {
     ) {
         let shared = batch.shared;
         let cfg = &shared.cfg;
-        let so = &self.so;
-        let (scratch, aux, d) = (&self.scratch, &shared.aux, &shared.dummy);
+        let so = &work.so;
+        let (scratch, aux, d) = (work.scratch, &shared.aux, &shared.dummy);
         let cache = &self.cache.layers[index];
         let rope = &self.cache.rope;
         let stride = so.total_words;
@@ -5158,7 +5364,7 @@ impl Qwen4ExpGpuRunner {
 
         for (projection, out) in [(w.attn_qkv, so.q_gate_raw), (w.indexer_qk, so.iq_raw)] {
             let weight = shared.weights.matrix(projection);
-            batch.gemm(weight, scratch, so.mixed, out, stride, pass.m);
+            work.gemm(batch, weight, so.mixed, out, pass.m);
         }
         let p = OpParams::new()
             .n(cfg.n_head_kv)
@@ -5187,13 +5393,18 @@ impl Qwen4ExpGpuRunner {
             .off(1, (index * index_ring_positions(cfg) * idim) as u32)
             .off(2, w.ik_norm_off)
             .f0(cfg.rms_eps)
+            .g(m)
             .h(stride);
-        batch.ops(
-            "indexer_pool",
-            p,
-            [scratch, &self.index_ring, aux, rope, &cache.pooled, d, d, d],
-            (1, m),
-        );
+        // Many tokens would overwrite ring entries that are still needed.
+        let steps: &[u32] = if work.long.is_some() { &[1, 2] } else { &[0] };
+        for &step in steps {
+            batch.ops(
+                "indexer_pool",
+                p.f(step),
+                [scratch, &self.index_ring, aux, rope, &cache.pooled, d, d, d],
+                (1, m),
+            );
+        }
 
         let (pos, tokens) = (pass.pos + live, pass.m - live);
         if tokens == 0 {
@@ -5222,8 +5433,6 @@ impl Qwen4ExpGpuRunner {
         let blocks = (pos + tokens) / ratio;
         let budget_blocks = cfg.indexer_budget / ratio;
         let sparse = blocks > budget_blocks;
-        let scores = &self.cache.scores;
-        let score_stride = index_blocks(cfg, self.capacity) as u32;
         if sparse {
             let p = OpParams::new()
                 .n(cfg.indexer_heads)
@@ -5241,44 +5450,57 @@ impl Qwen4ExpGpuRunner {
                 [scratch, aux, rope, scratch, d, d, d, d],
                 (cfg.indexer_heads as u32, m),
             );
-            let p = OpParams::new()
-                .k(idim)
-                .a(cfg.indexer_heads as u32)
-                .b(pos as u32)
-                .c(score_stride)
-                .d(ratio as u32)
-                .g(m)
-                .off(0, so.iq)
-                .f0(1.0 / (idim as f32).sqrt())
-                .h(stride);
-            batch.ops(
-                "indexer_scores",
-                p,
-                [scratch, &cache.pooled, scores, d, d, d, d, d],
-                (
-                    (blocks as u32).min(SCORE_ROW),
-                    m * (blocks as u32).div_ceil(SCORE_ROW),
-                ),
-            );
-            let p = OpParams::new()
-                .k(budget_blocks)
-                .a(ratio as u32)
-                .b(pos as u32)
-                .c(score_stride)
-                .off(1, so.positions)
-                .h(stride);
-            batch.ops(
-                "indexer_select_attended",
-                p,
-                [scores, scratch, d, d, d, d, d, d],
-                (1, m),
-            );
+            // As many tokens at a time as there is room for their scores.
+            let scores = work.long.map_or(&self.cache.scores, |long| &long.scores);
+            let rows = (scores.size() as usize / 4 / blocks).max(1);
+            for first in (0..tokens).step_by(rows) {
+                let (pos, m) = (pos + first, (tokens - first).min(rows));
+                let so = so.token(first);
+                let blocks = ((pos + m) / ratio) as u32;
+                let p = OpParams::new()
+                    .k(idim)
+                    .a(cfg.indexer_heads as u32)
+                    .b(pos as u32)
+                    .c(blocks)
+                    .d(ratio as u32)
+                    .g(m as u32)
+                    .off(0, so.iq)
+                    .f0(1.0 / (idim as f32).sqrt())
+                    .h(stride);
+                let (kernel, group_tokens) = INDEX_SCORES[work.long.is_some() as usize];
+                batch.ops(
+                    kernel,
+                    p,
+                    [scratch, &cache.pooled, scores, d, d, d, d, d],
+                    (
+                        blocks.div_ceil(SCORE_GROUP_BLOCKS),
+                        m.div_ceil(group_tokens) as u32,
+                    ),
+                );
+                let p = OpParams::new()
+                    .k(budget_blocks)
+                    .a(ratio as u32)
+                    .b(pos as u32)
+                    .c(blocks)
+                    .off(1, so.positions)
+                    .h(stride);
+                batch.ops(
+                    "indexer_select_attended",
+                    p,
+                    [scores, scratch, d, d, d, d, d, d],
+                    (1, m as u32),
+                );
+            }
         }
+        // A span each, however many tokens the pass has, and always more than one: this way
+        // the results for a token are the same to the last bit in all short passes.
+        let splits = match work.long {
+            Some(_) => 1,
+            None => (pos + tokens).min(MAX_ATTENDED).div_ceil(256).max(2) as u32,
+        };
         let p = OpParams::new()
             .n(budget_blocks * ratio)
-            .k(hd)
-            .a(cfg.n_head as u32)
-            .b(cfg.n_head_kv as u32)
+            .a(splits)
             .c(cfg.kv_dim() as u32)
             .d(if sparse { ratio as u32 } else { 0 })
             .e(pos as u32)
@@ -5286,20 +5508,22 @@ impl Qwen4ExpGpuRunner {
             .off(1, so.gate_sig)
             .off(4, so.positions)
             .off(5, so.attn_out)
+            .off(6, so.attn_partial)
             .f0(1.0 / (hd as f32).sqrt())
             .h(stride);
-        batch.ops(
-            "qsa_attention",
-            p,
-            [scratch, scratch, &cache.k, &cache.v, scratch, scratch, d, d],
-            (cfg.n_head as u32, m),
-        );
+        let buffers = [scratch, scratch, &cache.k, &cache.v, scratch, scratch, d, d];
+        let kv_heads = cfg.n_head_kv as u32;
+        batch.ops("qsa_attention", p, buffers, (kv_heads * splits, m));
+        if splits > 1 {
+            batch.ops("qsa_attention_join", p, buffers, (kv_heads, m));
+        }
         let out = shared.weights.matrix(w.attn_out);
-        batch.gemm(out, scratch, so.attn_out, so.y, stride, tokens);
+        let work = work.token(live);
+        work.gemm(batch, out, so.attn_out, so.y, tokens);
     }
 
     /// Keep the final residual streams of `pass` for the draft block.
-    fn save_residual(&self, batch: &mut Batch<'_>, so: &ScratchOffsets, pass: Pass) {
+    fn save_residual(&self, batch: &mut Batch<'_>, work: &Work<'_>, pass: Pass) {
         let width = self.shared.cfg.hc_width();
         let groups = (width / 4).div_ceil(256) as u32;
         let d = &self.shared.dummy;
@@ -5308,13 +5532,13 @@ impl Qwen4ExpGpuRunner {
             .b(pass.pos as u32)
             .d(groups)
             .e(DRAFT_RING_POSITIONS as u32)
-            .off(0, so.stack)
+            .off(0, work.so.stack)
             .off(1, DRAFT_RESIDUAL_OFF as u32)
-            .h(so.total_words);
+            .h(work.so.total_words);
         batch.ops(
             "mtp_save_residual",
             p,
-            [&self.scratch, &self.draft_state, d, d, d, d, d, d],
+            [work.scratch, &self.draft_state, d, d, d, d, d, d],
             (groups, pass.m as u32),
         );
     }
@@ -5420,7 +5644,8 @@ impl Qwen4ExpGpuRunner {
     ) -> Result<(), EngineError> {
         let cfg = &shared.cfg;
         let mtp = shared.mtp.as_ref().ok_or_else(draft_block_missing)?;
-        let so = &self.so;
+        let work = &self.work();
+        let so = &work.so;
         let hidden = cfg.n_embd;
         let streams = cfg.hc_count;
         let d = &shared.dummy;
@@ -5469,6 +5694,7 @@ impl Qwen4ExpGpuRunner {
         self.record_layer(
             shared,
             batch,
+            work,
             cfg.n_layer,
             pass,
             live,
@@ -5477,10 +5703,11 @@ impl Qwen4ExpGpuRunner {
         )?;
         let rows = pass.m - live;
         if rows > 0 {
-            let so = so.token(live);
+            let work = work.token(live);
+            let so = work.so;
             self.hc_read(
                 batch,
-                &so,
+                &work,
                 rows,
                 mtp.head_hc_down,
                 mtp.head_hc_up,
@@ -6503,6 +6730,52 @@ mod tests {
         assert_eq!(cache.slot_location(1), (0, 8));
         assert_eq!(cache.slot_location(2), (1, 0));
     }
+    /// Reading a real text in long and in short passes: speed, and how much the logits
+    /// after it differ.
+    #[test]
+    #[ignore = "needs the model, MODEL=path"]
+    fn long_passes_in_a_real_model() {
+        const CAPACITY: usize = 8192;
+        let gguf = Arc::new(GgufFile::open(std::env::var("MODEL").unwrap()).unwrap());
+        let cfg = Qwen4ExpConfig::from_gguf(&gguf).unwrap();
+        let tokenizer = loki_tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
+        let tokens = tokenizer.encode(include_str!("../lookahead.rs"));
+        let shared = Qwen4ExpGpuShared::new(gguf, cfg, CAPACITY, 1, None, None, true).unwrap();
+        let mut runner = Qwen4ExpGpuRunner::from_shared(shared, CAPACITY).unwrap();
+        for count in [1500, 6000] {
+            let mut results = Vec::new();
+            for step in [CAPACITY, CAPACITY, CAPACITY, PREFILL_CHUNK_TOKENS] {
+                runner.reset();
+                let before = runner.shared.cache_stats();
+                let begin = std::time::Instant::now();
+                let mut logits = Vec::new();
+                for (i, part) in tokens[..count].chunks(step).enumerate() {
+                    let last = i * step + part.len() == count;
+                    let row = runner.prefill_batch(part, i * step, last).unwrap();
+                    logits = row.unwrap_or_default();
+                }
+                let seconds = begin.elapsed().as_secs_f64();
+                let after = runner.shared.cache_stats();
+                eprintln!(
+                    "{count} tokens, {step} at a time: {:.0} tok/s, {:.1} MB per token",
+                    count as f64 / seconds,
+                    (after.2 - before.2) as f64 / count as f64 / 1e6,
+                );
+                results.push(logits);
+            }
+            let (long, short) = (&results[2], &results[3]);
+            let top = |row: &[f32]| (0..row.len()).max_by(|&a, &b| row[a].total_cmp(&row[b]));
+            let size = short.iter().fold(0.0f32, |most, v| most.max(v.abs()));
+            let error = long.iter().zip(short).map(|(a, b)| (a - b).abs());
+            eprintln!(
+                "greatest difference {:.4} of {size:.1}, tokens {:?} and {:?}",
+                error.fold(0.0f32, f32::max),
+                top(long),
+                top(short),
+            );
+        }
+    }
+
     /// Times of passes over real text, with and without the draft block.
     #[test]
     #[ignore = "needs the model, MODEL=path"]
