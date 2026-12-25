@@ -74,16 +74,6 @@ pub struct ServerConfig {
     /// GPU MoE expert-cache budget in MiB (`--moe-expert-cache-mib`).
     /// `None` uses remaining VRAM budget; `Some(0)` disables GPU MoE.
     pub moe_expert_cache_mib: Option<u64>,
-    /// Host-RAM routed-expert LRU cache budget in MiB
-    /// (`--host-expert-cache-mib`) for the `mimo2`/`deepseek_v41`/`glm5-next`
-    /// GPU backends (`None` uses the unified RAM-aware default
-    /// `min(cap, physical RAM / 8)`, 1 GiB fallback / low-memory cap;
-    /// `Some(0)` disables the explicit host heap tier).
-    pub host_expert_cache_mib: Option<u64>,
-    /// MiMo-V2.6-Flash (`mimo2`) GPU batched-prefill chunk size in tokens
-    /// (`--mimo2-prefill-chunk`, `1..=32`; `None` uses 16, or 4 in the
-    /// low-memory profile).
-    pub mimo2_prefill_chunk: Option<usize>,
     /// GPU MoE expert storage format (`--moe-expert-format`): `Auto` uses raw
     /// GGML blocks when supported, else packed `gpu_weights`.
     pub moe_expert_format: MoeExpertFormat,
@@ -110,11 +100,6 @@ pub struct ServerConfig {
     pub prefetch_slots: u32,
     /// Explicit low-memory budget profile (`--low-memory` / `LOKI_LOW_MEMORY`).
     pub low_memory: bool,
-    /// DeepSeek-V4.1 load extras (Engram companion path, cache budgets,
-    /// prefill chunk, degraded mode); defaults auto-discover the sibling table.
-    pub deepseek: loki_engine::DeepSeekLoadExtras,
-    /// The same for a DeepSeek model that is chosen on the page.
-    pub deepseek_if_chosen: loki_engine::DeepSeekLoadExtras,
     /// Optional multimodal-projection (`mmproj`) GGUF sidecar.
     pub mmproj: Option<PathBuf>,
     /// Pixels an input image is scaled down to; `None` chooses by model.
@@ -162,8 +147,6 @@ impl ServerConfig {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
-            host_expert_cache_mib: None,
-            mimo2_prefill_chunk: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
             max_materialize_bytes: None,
@@ -173,8 +156,6 @@ impl ServerConfig {
             moe_expert_dir: None,
             prefetch_slots: 0,
             low_memory: false,
-            deepseek: loki_engine::DeepSeekLoadExtras::default(),
-            deepseek_if_chosen: loki_engine::DeepSeekLoadExtras::default(),
             mmproj: None,
             image_max_pixels: None,
             max_queue: DEFAULT_MAX_QUEUE,
@@ -810,8 +791,6 @@ pub(crate) fn load_engine(
         kv_pool_mib: config.kv_pool_mib,
         kv_page_kib: config.kv_page_kib,
         moe_expert_cache_mib: config.moe_expert_cache_mib,
-        host_expert_cache_mib: config.host_expert_cache_mib,
-        mimo2_prefill_chunk: config.mimo2_prefill_chunk,
         moe_expert_format: config.moe_expert_format,
         moe_fast_path: config.moe_fast_path,
         max_materialize_bytes: config.max_materialize_bytes,
@@ -822,7 +801,7 @@ pub(crate) fn load_engine(
         prefetch_slots: config.prefetch_slots,
         low_memory: config.low_memory,
     };
-    Engine::load_with_engram(&model_path, options, &config.deepseek)
+    Engine::load(&model_path, options)
 }
 
 fn slots(count: usize) -> Arc<tokio::sync::Semaphore> {

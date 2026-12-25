@@ -196,7 +196,7 @@ impl KvCache {
             }
             KvCacheType::F32 => {
                 return Err(EngineError::UnsupportedFeature(
-                    "f32 KV cache is only implemented by the dedicated qwen4exp/mimo2 CPU runners; use --kv-type f16 or int8 for standard models".into(),
+                    "f32 KV cache is only implemented by the dedicated qwen4exp CPU runner; use --kv-type f16 or int8 for standard models".into(),
                 ));
             }
         };

@@ -92,16 +92,6 @@ pub(crate) fn fits(ty: GgmlType, rows: usize, cols: usize, row_bytes: usize) -> 
     kind(ty).is_some() && rows % 4 == 0 && cols % ty.block_size().max(64) == 0 && row_bytes % 2 == 0
 }
 
-/// Kernels `gate_up` and `down` for experts with these kinds of weights.
-pub(crate) fn experts([gate, up, down]: [&str; 3], groups: Groups) -> String {
-    let products = [
-        ("gate", gate, "expert"),
-        ("up", up, "expert"),
-        ("down", down, "hidden"),
-    ];
-    with_products(&products, groups, include_str!("shaders/gemm_experts.wgsl"))
-}
-
 /// Parameters of the kernel [`dense`]. Offsets and steps count words and are
 /// multiples of 4, the ones of the weights excepted.
 #[repr(C)]
@@ -261,14 +251,6 @@ impl Division {
         (fits && tokens <= FEW_TOKENS).then_some(Self::FewTokens(tokens))
     }
 
-    /// This and what is better for the same matrix with more or fewer tokens.
-    pub(crate) fn variants(self) -> Vec<Self> {
-        match self {
-            Self::Blocks(_) => Groups::ALL.map(Self::Blocks).to_vec(),
-            other => vec![other],
-        }
-    }
-
     /// Like [`dense`].
     pub(crate) fn source(self, kind: &str, bindings: &str) -> String {
         match self {
@@ -367,7 +349,7 @@ pub(crate) fn table_words() -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu_stream::tests::{blocks, noise, MORE_TYPES, TYPES};
+    use crate::on_demand::tests::{blocks, noise, MORE_TYPES, TYPES};
     use wgpu::util::DeviceExt;
 
     const BINDINGS: &str = "

@@ -1,13 +1,17 @@
 # Model formats
 
+> The crate `loki-formats` is the same in Loki and in [loki-big-moe](https://github.com/bdwithganesh/loki-big-moe), the program for
+> GLM-5.3-Flash, MiMo-V2.6-Flash, MiniMax-M3.1-Flash and DeepSeek-V4.1-Flash. It recognizes, checks and
+> describes the files of all models; which of them a program runs is in its `programs.rs`. Details
+> that only concern those four are on the same page of the other repository.
+
 Loki natively loads **GGUF** files and, through the `loki-formats` crate, loads dense and MoE
 Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints directly through a read-only
 **virtual GGUF view**. **Split GGUF shard sets** (`<prefix>-NNNNN-of-MMMMM.gguf` with
 `split.no`/`split.count`/`split.tensors.count`) are opened zero-copy from any shard or from the
 shard directory, validated across shards and merged behind the same `GgufFile` API.
 **Legacy-v3 containers** (`.ninfer`) are also detected, inspected, and
-loaded directly for the canonical Qwen4-35B-A3B (`qwen4exp`) and DeepSeek-V4.1-Flash-1214
-(`deepseek_v41`, main container + Engram table companion) layouts; other legacy-v3
+loaded directly for the canonical Qwen4-35B-A3B (`qwen4exp`) layout; other legacy-v3
 architectures are inspect-only. The engine, tokenizer, GPU/MoE execution paths, paged KV cache,
 autosave/persistence and slot-cache fingerprints all keep consuming `loki_gguf::GgufFile`; only
 the storage backing and tensor mapping are synthesized by `loki-formats`. **`loki convert`** writes
@@ -20,11 +24,11 @@ pre-GGUF GGML and ONNX files (inspect-only).
 | Format | Detection | `loki inspect` | Direct load (`run`/`chat`/`bench`/`serve`/`info`/`tokenize`) | `loki convert` | Notes |
 |---|---|---|---|---|---|
 | **GGUF** (v1–v3, single file) | Yes (`.gguf`, `GGUF` magic) | Yes | **Yes** — unchanged native mmap parser | No (already GGUF; use `loki quantize`) | Existing GGUF parsing/validation/error behavior is byte-identical |
-| **Split GGUF** (`<prefix>-NNNNN-of-MMMMM.gguf`, `split.count > 1`) | Yes ? any shard path or a directory containing the shard set | Yes ? merged tensor/dtype/byte totals, shard list, architecture hint (unsupported architectures report `loadable: false` with a hint) | **Yes** for architectures with engine adapters (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`, `mimo2`, `glm5-next`, `minimaxm31_sakura`, `muse-glimmer`); unsupported architectures inspect with a clear hint | **Yes** ? merges the shard set into one canonical GGUF (`copy` byte-identical tensors, casts/quant supported) | Zero-copy mmap per shard; global metadata from shard 0; validated `split.no`/`split.count`/`split.tensors.count`, unique tensor names, per-shard data bounds; missing/extra/truncated shard errors name the file; `*.incomplete` and non-matching companions ignored |
-| **SafeTensors** single file | Yes (`.safetensors`, header sniff) | Yes | **Yes** for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `muse-glimmer`; other dedicated adapters (`mimo2`, `glm5-next`, `minimaxm31_sakura`, `qwen4exp` HF configs) inspect/identify but are rejected with an adapter-specific hint | **Yes** for the same directly loadable architectures (`copy`, casts, quant types/recipes) | Zero-copy mmap-backed virtual GGUF view; `config.json` and tokenizer files are read from the same directory |
+| **Split GGUF** (`<prefix>-NNNNN-of-MMMMM.gguf`, `split.count > 1`) | Yes ? any shard path or a directory containing the shard set | Yes ? merged tensor/dtype/byte totals, shard list, architecture hint (unsupported architectures report `loadable: false` with a hint) | **Yes** for architectures with engine adapters (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`, `muse-glimmer`); unsupported architectures inspect with a clear hint | **Yes** ? merges the shard set into one canonical GGUF (`copy` byte-identical tensors, casts/quant supported) | Zero-copy mmap per shard; global metadata from shard 0; validated `split.no`/`split.count`/`split.tensors.count`, unique tensor names, per-shard data bounds; missing/extra/truncated shard errors name the file; `*.incomplete` and non-matching companions ignored |
+| **SafeTensors** single file | Yes (`.safetensors`, header sniff) | Yes | **Yes** for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `muse-glimmer`; `qwen4exp` HF configs inspect/identify but are rejected with an adapter-specific hint | **Yes** for the same directly loadable architectures (`copy`, casts, quant types/recipes) | Zero-copy mmap-backed virtual GGUF view; `config.json` and tokenizer files are read from the same directory |
 | **SafeTensors** sharded / Hugging Face directory | Yes (`model.safetensors.index.json`, `model.safetensors`, or a single `*.safetensors`) | Yes | **Yes** (same architectures) | **Yes** (same architectures) | Index is cross-validated against every shard's header and tiling; Muse-Glimmer text-only and multimodal wrappers are mapped (vision tower tensors skipped with a warning) |
 | **PyTorch `.bin`** (zip archive: single, sharded, or HF directory) | Yes (`PK\x03\x04` + `data.pkl`; `pytorch_model.bin.index.json`, `pytorch_model.bin`, single `*.bin`/`*.pt`/`*.pth`) | Yes | **Yes** (same architectures; HF dirs prefer SafeTensors when both exist) | **Yes** | Hand-written ZIP + ZIP64 reader and restricted pickle VM; stored members zero-copy, deflate via pure-Rust `flate2` |
-| **Legacy-v3 container** (`.ninfer`, magic `NINFER\0\x03`) | Yes (magic or `.ninfer` extension) | **Yes** - components, objects, bindings, resources, adapter plan/materialization estimate | **Yes** for canonical Qwen4-35B-A3B (`qwen4exp`, materialized transforms) and DeepSeek-V4.1-Flash main + Engram companion containers (`deepseek_v41`, zero-copy over two mmaps); other architectures are inspect-only with a clear hint | **Yes** for canonical Qwen4 (`copy`, casts, quant types/recipes); DeepSeek-V4.1 is rejected with a two-container hint (direct load only) | Header-only reader (JSON metadata capped at 64 MiB); embedded tokenizer/chat template resources; zero-copy for ~30 GiB of Qwen4 weights, ~13.61 GiB materialized for packed/reordered/cast tensors; DeepSeek-V4.1 maps 1039 tensors with 0 bytes materialized |
+| **Legacy-v3 container** (`.ninfer`, magic `NINFER\0\x03`) | Yes (magic or `.ninfer` extension) | **Yes** - components, objects, bindings, resources, adapter plan/materialization estimate | **Yes** for canonical Qwen4-35B-A3B (`qwen4exp`, materialized transforms); other architectures are inspect-only with a clear hint | **Yes** for canonical Qwen4 (`copy`, casts, quant types/recipes) | Header-only reader (JSON metadata capped at 64 MiB); embedded tokenizer/chat template resources; zero-copy for ~30 GiB of Qwen4 weights, ~13.61 GiB materialized for packed/reordered/cast tensors |
 | **Old GGML checkpoints** (`ggml`, `ggmf`, `ggjt`, `ggla` magics, either byte order) | Yes | **Yes** (inspect-only) | No | No | Bounded header/hparams/vocab/tensor-directory summary; hint to convert with its original toolchain |
 | **ONNX** (`.onnx`) | Yes | **Yes** (inspect-only) | No | No | Minimal bounded protobuf wire reader: graph, opsets, inputs/outputs, initializer dtypes/shapes |
 | Other files (`.tflite`, `.pb`, `.h5`/`.hdf5`, `.npz`, `.msgpack`, Paddle) | Extension / HDF5/TFLite magic | Yes — kind + file size only, `loadable: false` | No | No | Clear unknown/not-loadable report |
@@ -32,8 +36,7 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > **Not loadable in this build:** legacy-v3 containers for architectures other than Qwen4-35B-A3B
 > (inspect-only; architecture adapter pending), split GGUF checkpoints whose `general.architecture`
 > has no engine adapter yet (unsupported split shards inspect cleanly with `loadable: false`
-> and a hint; `glm5-next` (CPU + wgpu hybrid GPU) and MiniMax-M3.1-Flash split shards load on
-> their backends) and
+> and a hint) and
 > component-only tables. Legacy non-zip PyTorch
 > checkpoints (torch<1.6 pickle), big-endian `.bin` archives, encrypted zips, TorchScript (`code/`)
 > archives, GPTQ/AWQ/bitsandbytes/FP8 and quantized (`_rebuild_qtensor`) tensors are rejected with
@@ -41,31 +44,24 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > GPU/hybrid backend (`docs/MUSE_GLIMMER_CPU.md`, `docs/MUSE_GLIMMER_GPU.md`); Hugging Face
 > SafeTensors/PyTorch checkpoints for `muse_glimmer_text` / `muse_glimmer` are synthesized into the
 > canonical `muse-glimmer` virtual GGUF view (Q/K row-interleave, centered-norm `+1`, synthesized
-> Q/K norm vectors) and convert with `loki convert`. Dedicated HF configs for `mimo_v2_flash`,
-> `glm5_next`, `minimax_m3_vl` and `qwen4_exp_text` are recognized by `loki inspect`
-> (`loadable: false` with an adapter-specific hint) but their tensor synthesis is not enabled.
+> Q/K norm vectors) and convert with `loki convert`. The HF config
+> `qwen4_exp_text` is recognized by `loki inspect`
+> (`loadable: false` with a hint) but its tensor synthesis is not enabled.
 > Vision `mmproj` sidecars of the supported towers load via `--mmproj`/`LOKI_MMPROJ` (see
-> [docs/VISION.md](VISION.md)); other vision towers are inspect-only and DFlash2 draft GGUFs are
-> not loaded. Muse-Glimmer vision-tower tensors in a
+> [docs/VISION.md](VISION.md)); other vision towers are inspect-only. DFlash-2 draft
+> GGUFs load beside Muse-Glimmer (see [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). Muse-Glimmer vision-tower tensors in a
 > multimodal HF directory are skipped with a warning (text model only).
 
 **GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
-`mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend with GPU routing/indexer selection and batched prompt prefill), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
-GPU/hybrid backend, GGUF-only), `glm5-next` (GLM-5.3-Flash, CPU + wgpu hybrid GPU backend,
-split GGUF shard sets),
-`minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend, split GGUF shard sets),
-`deepseek_v41` (DeepSeek-V4.1-Flash CPU and wgpu hybrid GPU backends; the real model is loaded from legacy v3
-`.ninfer` main + Engram companion containers, GGUF metadata/tensor validation follows the same
-strict inventory) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU + wgpu GPU/hybrid
+`mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend with GPU routing/indexer selection and batched prompt prefill), and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU + wgpu GPU/hybrid
 prefix backend; GGUF plus Hugging Face SafeTensors/PyTorch text or multimodal-wrapper
 checkpoints with streaming conversion; see `docs/MUSE_GLIMMER_GPU.md`).
 `loki inspect` marks a GGUF file loadable when its architecture is in this
 list, all tensor storage types are supported, and `tokenizer.ggml.tokens` is present.
 Dedicated HF synthesis support matrix: `muse-glimmer` is directly loadable (SafeTensors/PyTorch
-single, sharded and HF directory), convertible and inspectable; `mimo2`, `glm5-next`,
-`minimaxm31_sakura` and `qwen4exp` HF configs are recognized and reported by `loki inspect`
-with `loadable: false` and explicit hints (GGUF / legacy v3 paths remain the supported
-direct/convert routes for those adapters).
+single, sharded and HF directory), convertible and inspectable; `qwen4exp`
+HF configs are recognized and reported by `loki inspect` with `loadable: false` and a hint (GGUF and
+legacy v3 are the supported ways to load it).
 
 ## CLI overview
 
@@ -249,28 +245,7 @@ shard number and total shard count) and carry `split.no` (0-based shard index), 
   "gguf-sharded"`, and one `shards[]` entry per shard with file name, byte size, tensor count and
   tensor bytes. Architecture loadability is unchanged: unsupported architectures (for example a
   split set for an architecture without an adapter) report `loadable: false` with a hint, while
-  still listing every tensor; `glm5-next` and `minimaxm31_sakura` have engine adapters and report
-  `loadable: true` with no hint.
-- **Real split checkpoints verified header-only.** GLM-5.3-Flash UD-Q3_K_XL has 4 shards:
-  part 1 is a 9,430,112-byte header-only shard (0 tensors) with all global metadata, and parts
-  2–4 hold 496 + 469 + 447 = 1,412 tensors (147,526,401,400 tensor bytes; 320.76B params;
-  dtypes f32: 638, iq3_xxs: 82, iq4_xs: 41, q3_K: 2, q4_K: 1, q6_K: 4, q8_0: 644). Opening part 1,
-  part 2, or the directory reports the same 1,412 tensors, `glm5-next`, 4 shards and
-  `loadable: true`; the CPU and wgpu hybrid GPU text backends (`docs/GLM5_NEXT_CPU.md`,
-  `docs/GLM5_GPU.md`) load the split set directly
-  through `GgufFile` (shard 0 metadata, shard-local tensor byte-range validation). MiniMax-M3.1-Flash
-  Q3_K_M has 5 shards; while part 1 was still downloading, inspecting the directory or any
-  present part (2–5) failed with `SplitMissingShard` naming
-  `Sakura-MiniMax-M3.1-Flash-Q3_K_M-00001-of-00005.gguf` (the `.incomplete` cache file is never
-  auto-picked); once part 1 completed, the same inspect (directory, part 1 or part 2) reports 5
-  shards, 1,188 tensors, 203,529,761,280 tensor bytes, 426.19B params, architecture
-  `minimaxm31_sakura`, container `gguf-sharded` and `loadable: true` (ignoring the single-file
-  companion `mmproj-f16.gguf` and `.cache/` download directory; a split-named projection
-  companion would be treated as a second shard set). MiniMax-M3.1-Flash loads on the CPU
-  `cpu (minimaxm3)` backend; GLM-5.3-Flash loads on `cpu (glm5-next)` or the wgpu
-  `gpu`/`hybrid (glm5-next ...)` backends (see [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md),
-  [docs/GLM5_GPU.md](GLM5_GPU.md) and [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)).
-  Other split families without adapters keep the inspect-only hint.
+  still listing every tensor.
 - **Fingerprints.** For split GGUF, `Engine::load` uses the summed shard bytes as `file_bytes`,
   shard 0's merged metadata and the per-shard tensor layout (names, dims, types, offsets, sizes).
   Paths are never hashed, so opening a different shard of the same model or renaming the shard
@@ -615,25 +590,8 @@ value are classified as an unsupported text architecture (`architecture` = the n
 | Container | `loki inspect` | Direct load / `loki convert` |
 |---|---|---|
 | `text` with `architectures[0] = Qwen4ExpForCausalLM` **and** `model_type = qwen4_exp_text` (+ `ngram`, `mtp` components) | `architecture: "qwen4exp"`, `loadable` from the adapter plan/budget | **Yes** — mapped to the canonical `qwen4exp` virtual GGUF view |
-| `text` with `architectures[0] = DeepseekV41ForCausalLM` **and** `model_type = deepseek_v41` (+ `engram`, optional `dspark`/`vision`) | `architecture: "deepseek_v41"`, `loadable: true` when the Engram companion is found/valid, adapter counts/requirements in warnings | **Yes** - 1039-tensor zero-copy virtual GGUF over main + companion mmaps (`--engram-table` / sibling auto-discovery; `--no-engram` allows degraded load) |
-| Component-only DeepSeek-V4.1 Engram companion (`DeepseekV41EngramTable` / `deepseek_v41_engram`) | `architecture: "DeepseekV41EngramTable"`, `loadable: false`, validated table/hot-profile notes | `NotLoadable` (load the text container; companion is attached automatically or via `--engram-table`) |
-| `text` with another architecture or missing/mismatched Qwen4/DeepSeek markers | `loadable: false`, inspect-only hint, all components/resources listed | `UnsupportedArchitecture` with an inspect-only hint (architecture adapter pending) |
+| `text` with another architecture or missing/mismatched Qwen4 markers | `loadable: false`, inspect-only hint, all components/resources listed | `UnsupportedArchitecture` with an inspect-only hint (architecture adapter pending) |
 | No `text` component (other component-only table containers) | `loadable: false`, component-only hint | `NotLoadable` (no text model component) |
-
-External Engram tables are separate legacy v3 containers: the main container's `engram` component
-declares no inline table, and `loki inspect` looks for sibling matches among `.ninfer` files whose
-name contains `engram` (case-insensitive) or shares the main container's leading `<prefix>-` name
-prefix. Every component-only `engram` container whose `layers`, `layer_rows` and `rows` match the
-main `engram` component config (or, when absent there, the text config's `engram_layer_ids` and
-`engram_num_embeddings`), whose `table_sha256` equals the main-declared digest when the main
-declares one (missing or mismatched digests are rejected), and whose `engram/table` binding,
-shape/type/bytes and `NFNGHOT1` hot-profile header/ids validate is collected. Exactly one valid
-match is attached; more than one is an ambiguous-companion error naming all candidates (pass
-`--engram-table` to choose explicitly). `validate_engram_container` enforces the same
-rows/format/shape/bytes/digest/hot-profile rules for explicit paths and for `inspect` of a
-standalone companion. `architecture_of()` recognizes `qwen4exp` and `deepseek_v41` main
-containers (used by the CLI GPU-layer guard); other legacy v3 files return `None` (the DeepSeek
-companion is reported as `deepseek_v41_engram`).
 
 ### Qwen4-35B-A3B (`qwen4exp`) mapping
 
@@ -787,51 +745,6 @@ loads with `kv_type = "f32"` and 386,793,472 KV bytes at 8,192 context, tokenize
 returns `Paris`); real-model CPU timing and test details are in `docs/MUSE_GLIMMER_CPU.md`
 and the RTX 4080 GPU/hybrid coverage/measurements are in `docs/MUSE_GLIMMER_GPU.md`.
 
-### DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) mapping
-
-Preconditions: text config `architectures[0] = DeepseekV41ForCausalLM` and
-`model_type = deepseek_v41` with the canonical geometry and schedules (40 layers, hidden 5120,
-vocab 129280, 64 heads x 512, q/o LoRA 1280/1024 with 8 groups, window 128, ratios
-`[0,0,2x18,1x20]`, KV sources `[2,8,14,20]`, index sources `[2,8,14,20,24,28,32,36]`,
-candidate source 20 / 2048 blocks of 8, indexer 32x128 top-512, 384 experts top-6 + 1 shared,
-mHC 4 streams / 20 iterations, Engram layers `[1,14]` with validated multipliers/primes/offsets
-that sum to 384,006,168 + 384,016,682 rows, RoPE theta 10000 / compressed 160000 with YaRN 16x
-orig 65536 beta 32/1, rms eps 1e-20, hc eps 1e-6, swiglu clamp 10, routed scale 1.5, untied
-head). Optional `dspark` component (`DeepseekV41DSpark`: 3 stages, block 5, markov 256, 128
-experts top-3, noise 128799, target layers 37/38/39) adds 75 `dspark.*` tensors mapped and
-validated but inert; `vision/*` bindings (299 in the real container) are not part of the text model;
-image input opens them as a projector file ([docs/VISION.md](VISION.md)).
-
-The mapper consumes 962 text bindings + 75 DSpark bindings and adds two virtual tensors
-(`engram_token_map` I32 `[129280]` over the embedded resource bytes, `engram_table.weight` IQ4_NL
-`[256, 768022850]` over the companion container mmap) = **1039 tensors, 0 bytes materialized**.
-Fused `attention/{query_a,kv}` and `moe/{shared_gate,shared_up}` objects are split into zero-copy
-row-slice ranges; `output_b` uses Q8_0 for layers 0..31 and Q5_K for 32..39, `shared_down` uses
-Q5_K for layers 0..9 and Q8_0 for 10..39; routed experts are whole-object IQ1_M/IQ2_XXS/IQ2_XS
-ranges. Synthesized metadata uses `general.architecture=deepseek_v41`,
-`general.source_format=legacy_v3`, validated `deepseek_v41.*` keys (unknown namespaced keys
-rejected), and the embedded tokenizer contract (`tokenizer.ggml.pre=deepseek-v41`, 129,280
-tokens, 127,741 merges, BOS 0 / EOS 1 / PAD 2, chat template). `source_bytes = main + engram`.
-
-An explicit `--engram-table` path is validated strictly (including the digest policy); otherwise
-sibling discovery collects all valid matches and rejects ambiguity. The validated companion is
-resolved once while opening the main container and carried in `OpenedModel.engram_companion`.
-Without a companion the main container is still inspectable (`loadable: false` with a companion
-hint); a degraded direct load is possible through `Engine::load_with_engram` with `no_engram`
-(`--no-engram`), which skips companion discovery and validation entirely (even an explicit table
-path is ignored). `loki convert` rejects these containers with a clear two-container hint.
-Feasibility review: a canonical GGUF conversion would have to merge the ~138 GiB main+DSpark
-container and ~103 GiB Engram companion (~241 GiB total) through a streaming writer for the
-packed expert/Engram layouts and emit a single file larger than typical free disk/RAM budgets;
-the current adapter is a read-only zero-copy virtual view over two mmaps, so conversion stays
-deferred and the rejection explains both the two-container layout and the direct-load flags
-(`--engram-table` / sibling auto-discovery / `--no-engram`).
-Engine/CLI usage, forward math, state, streaming memory and measured CPU performance are
-documented in [`DEEPSEEK_V41_CPU.md`](DEEPSEEK_V41_CPU.md); the explicit wgpu hybrid GPU
-backend (full GPU text forward, host Engram gather, host router/indexer selection readbacks,
-host expert staging, measured cold/warm speed and limits) is documented in
-[`DEEPSEEK_V41_GPU.md`](DEEPSEEK_V41_GPU.md).
-
 ## Conversion (`loki convert`)
 
 `convert_to_gguf(input, output, opts)` (CLI `loki convert <src> -o out.gguf [--quant Q] [--to gguf]
@@ -950,20 +863,10 @@ nodes, inputs/outputs with dtypes and dims (and unknown-size initializer count w
 and reports components (with each component's `architectures[0]`/`model_type`), tensor/resource
 counts, binding counts (with element-part count), `uses` count, metadata JSON size, payload start
 and digest, payload `files` status, dtype histogram, params/bytes, referenced resource object ids
-and warnings. For a directly supported text architecture (`qwen4exp`, `deepseek_v41`, or the CPU MiniMax path
-when present in the legacy container) the report includes adapter counts/requirements; unsupported
+and warnings. For `qwen4exp` the report includes adapter counts/requirements; unsupported
 text architectures and containers missing/mismatching their architecture markers report
-`loadable: false` with an inspect-only hint; `open_model` returns `UnsupportedArchitecture`. A container without a `text` component (component-only tables
-such as an external Engram table) reports `loadable: false` with a component-only hint and
-`open_model` returns `NotLoadable`. A main container whose `engram` component declares an external
-table reports the validated sibling component-only Engram container (or a validation/ambiguity
-warning) using the same name prefilter, config matching and digest policy as direct loading.
-Inspect on a standalone companion validates its table binding/shape/type/bytes and `NFNGHOT1`
-profile directly (reporting `engram table validated`) while staying `loadable: false`
-inspect-only. Real DeepSeek V4.1 containers report 1,218 tensors / 6 resources (main, 148.1 GB,
-companion note naming the Engram table container in the same directory) and 1 tensor / 1 resource
-(`resource/engram/hot_profile`, 110.9 GB); companion inspect now scans the 86.4M-row hot profile
-(~0.15 s warm) rather than being header-only.
+`loadable: false` with an inspect-only hint; `open_model` returns `UnsupportedArchitecture`. A container without a `text` component reports `loadable: false` with a component-only hint and
+`open_model` returns `NotLoadable`.
 
 ### Other non-loadable containers
 
@@ -1042,7 +945,7 @@ container test).
 `bytes`, `tensor_bytes`, `tensors`), `resources` (sidecar files present),
 `loadable`, `hint`, and `warnings`. Detection, inspection and
 `architecture_of()` (used by the CLI guard for explicit GPU-layer flags on
-`qwen4exp`, `mimo2` and `muse-glimmer`) are header-only.
+`qwen4exp` and `muse-glimmer`) are header-only.
 
 - **GGUF**: format `"gguf"`, container `"gguf"` with a single shard entry for a single file, or
   container `"gguf-sharded"` with one shard entry per file for a split GGUF shard set (totals are
@@ -1070,8 +973,7 @@ container test).
   bindings (443 vision/proposal bindings ignored) -> 912 GGUF tensors`) and exact materialization
   bytes; over budget yields the raise-budget/convert hint). `warnings` also summarize components,
   object/binding counts, header/JSON/payload alignment, digest hex labeled `(recorded, not
-  verified)`, `files` status, ignored vision/proposal bindings, tokenizer padding, and the
-  deterministic name/config-matched sibling Engram container note.
+  verified)`, `files` status, ignored vision/proposal bindings and tokenizer padding.
 - **Legacy GGML**: format `"ggml_legacy"`, container `ggml-v1`/`ggmf-v1`/`ggjt-v3`/`ggla-v1`, etc.
 - **ONNX**: format/container `"onnx"` with graph/opset/IO/initializer summary in `warnings`.
 - **Other non-loadable containers**: kind name (`tflite`, `tensorflow-pb`, `hdf5`, `numpy-npz`, ...)
@@ -1083,65 +985,6 @@ bytes and `loadable: false` with the hint that this is a DSpark draft/auxiliary
 component rather than a causal language model. Direct loading rejects it with
 `UnsupportedArchitecture` before touching tensor payloads (and F8/U8 dtypes
 would also be rejected if the architecture checked out).
-
-### `mimo2` GGUF backend
-
-`mimo2` (hybrid sliding-window/full-attention MoE) is supported natively from GGUF only; there is
-no Hugging Face SafeTensors/PyTorch `.bin` synthesis or `loki convert` mapping for this
-architecture yet (`loki convert` keeps rejecting GGUF inputs with its "already a GGUF file" hint).
-The loader validates 32 required metadata keys (22 `mimo2.*` keys, 8 tokenizer keys +
-`general.architecture`/`general.type`; optional `general.name`/`file_type`/
-`quantization_version` and optional `add_bos_token`/`add_eos_token` default false) covering 51
-blocks = 48 text layers + 3 validated, non-executed NextN/MTP blocks; 9 full-attention blocks
-with 4 KV heads and 39 main sliding-window blocks with 8 KV heads + sinks; hidden 4096, vocab
-152,576, 64 query heads, 192/128 QK/V head dims, partial RoPE on 64 dims, theta 1e7/1e4, sliding
-window 128, value scale 0.707, 256 experts top-8 with sigmoid gating + selection bias, expert
-width 2,048, dense FF 16,384, gating func 2. The GGUF header is authoritative where older
-published configs diverge (RMS epsilon 1e-6 vs 1e-5; full RoPE theta 1e7 vs 5e6). Tokenizer
-metadata (GPT-2 BPE, `qwen2` pre-tokenizer, 152,576 tokens, 151,387 merges, eos 151,645, pad
-151,643, add_bos/eos false, special token strings, non-empty chat template) and the derived
-508-tensor inventory with checked byte ranges are validated; unknown `mimo2.*` keys (the reference
-header carries exactly the 22 keys, no vision keys) are rejected and `caliper.*`/sampling/split
-metadata is ignored. `GgufFile::open_header_only` plus `Mimo2Config::validate_tensor_directory`
-allow the env-gated header-only real test to verify the 22 keys/values, the 508-tensor directory
-(dtype histogram Q8_0 119 / F32 248 / Q3_K 94 / Q4_K 45 / Q5_K 2), tokenizer/chat goldens and
-option rejection against the final file or a header-complete `.incomplete` download. Verified on
-the completed 151,608,437,152-byte checkpoint: header metadata/inventory/tokenizer goldens pass,
-`Engine::load` validates full payload ranges, `loki inspect` reports `loadable: true` (508
-tensors), `loki info --device cpu` reports `cpu (mimo2)` / `kv_type: f32`, and greedy France
-returns `Paris` on both the unchanged CPU runner and the 48-layer GPU/hybrid backend. Matrix
-tensors accept any supported block-aligned storage type (reference file: Q8_0
-embeddings/head/attention/dense, Q3_K gate/up experts, Q4_K/Q5_K down experts, F32
-norms/sinks/router). Fused `attn_qkv` rows are contiguous `[Q | K | V]`.
-Both runners report `kv_type = "f32"` (`Mimo2Runner::kv_type()` returns the internal
-`KvCacheType::F32` variant, not accepted by `--kv-type`; dense/GPU paths reject it) with 9 full
-caches + 39 fixed 129-row sliding rings per slot and add `ModelInfo.mimo2` summary fields; GPU
-and prefix-hybrid runs also populate `ModelInfo.mimo2_gpu` (including host expert cache
-capacity/bytes and effective prefetch chunk size) and report `gpu (mimo2, ...)` /
-`hybrid (mimo2, ...)` backend labels. CPU execution (`--device cpu` or `--gpu-layers 0`) rejects
-GPU/hybrid layers, VRAM/expert-cache options, paged KV, prompt-cache/snapshots, int8 KV and
-non-default GPU weight formats; CPU speculative decoding (prompt-lookup / draft GGUF) is
-supported while GPU/hybrid falls back cleanly to standard decode. The GPU/hybrid backend
-(`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
-`--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format auto|raw`,
-`--moe-fast-path auto|off`) uploads
-raw Q8_0/F32 non-expert weights to VRAM, keeps the f32 KV on the GPU per slot, runs dense/QKV/
-attention/RoPE/dense-FFN and routed raw Q3_K/Q4_K/Q5_K expert kernels in WGSL, batches prompt
-prefill in chunks (specific WGSL dense/attention/router/batch-combine kernels; raw expert
-kernels over contiguous 16-slot active waves; GPU top-k router selection; SWA chunk temp KV rows
-committed to rings after attention), streams experts from an explicit host-RAM LRU cache (default
-min(32 GiB, physical RAM / 8), fallible heap, threaded read-ahead) with parallel mmap staging
-fallback through a sharded VRAM LRU cache; only the `mimo2` backend accepts the host-cache and
-`--mimo2-prefill-chunk` options (other architectures reject them explicitly). CPU speculative
-decoding (prompt-lookup / draft GGUF) is supported with per-token rewind replay included in the
-cost gate; GPU/hybrid falls back cleanly to standard decode. NextN/MTP execution,
-paged KV, snapshots, int8 KV, packed expert formats and vision/audio
-remain deferred and rejected. See `docs/MIMO2_CPU.md`, `docs/MIMO2_GPU.md` and
-`docs/SPECULATION.md`. The embedded chat
-template is rendered with minijinja using a Python-compatible `tojson`
-filter registered for all templates (bare `tojson` writes literal UTF-8, `ensure_ascii=false`, and explicit kwargs win;
-literal `<>&'`, no HTML escaping, Python separators; insertion order; `indent` accepts none/bools-as-int/widths). Details, golden fixtures and
-deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
 
 ## Limits and caveats
 
@@ -1187,10 +1030,9 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
 - Vision towers in Hugging Face synthesis, shared-expert MoE, sliding-window attention, non-SiLU
   activations, and pre-quantized GPTQ/AWQ/FP8/bitsandbytes checkpoints are not
   supported by the generic Hugging Face synthesis path (dedicated GGUF architectures such as
-  `qwen4exp` and `mimo2` have their own validated loaders; `muse-glimmer` HF text checkpoints
+  `qwen4exp` have their own validated loaders; `muse-glimmer` HF text checkpoints
   have a dedicated synthesis path with `llama4` tokenizer handling and vision tensors skipped;
-  `mimo2` remains GGUF-only, and `glm5-next`/`minimaxm31_sakura`/`qwen4exp` HF configs are
-  inspect-only with clear hints; `clip` `mmproj` GGUFs are parsed/validated and the
+  `qwen4exp` HF configs are inspect-only with a clear hint; `clip` `mmproj` GGUFs are parsed/validated and the
   supported towers execute via `--mmproj`). Legacy non-zip PyTorch checkpoints (torch<1.6), big-endian `.bin` archives,
   encrypted zips and TorchScript archives are rejected.
 
@@ -1214,27 +1056,12 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
 
 ## Remaining work (not in this commit)
 
-- Legacy v3 architecture adapters beyond Qwen4-35B-A3B and the DeepSeek-V4.1-Flash main +
-  Engram companion pair are inspect-only; the vision tower of other containers and DSpark
-  execution remain out of scope. Hugging Face SafeTensors/PyTorch conversion is implemented for `muse-glimmer` (text
-  model); HF tensor synthesis for the other dedicated adapters (`mimo2` fused QKV/stacked expert
-  3-D tensors over the fixed 51-block geometry, `glm5-next` split MoE/KDA/MLA/mHC, `minimaxm31_sakura`
-  MSA/indexer/MoE, and `qwen4exp` PLE/hyper-connections/GDN/QSA) remains deferred: their HF
-  configs are recognized by `loki inspect` with `loadable: false` and an adapter-specific hint,
-  while their GGUF and legacy v3 container paths stay supported. DeepSeek-V4.1 `.ninfer` -> GGUF
-  conversion is also deferred after feasibility review: the ~241 GiB two-container (main+DSpark
-  plus Engram companion) model would need a new streaming writer that combines both containers'
-  packed expert/Engram layouts into one canonical GGUF; the current mapper is a read-only
-  zero-copy virtual view over two mmaps and already validates all 1039 tensors. `loki convert`
-  rejects it with a two-container hint pointing at direct loading. Engine
-  architecture adapters for remaining split/inspect-only GGUFs (other families) are still
-  pending: their shard sets open and inspect (merged tensors/bytes/shards, `loadable: false`
-  hint) and can be merged with `loki convert`, but cannot run until adapters exist.
-  GLM-5.3-Flash and MiniMax-M3.1-Flash split shards are implemented on the
-  `glm5-next` (CPU + wgpu hybrid GPU) / `minimaxm3` backends (see
-  [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md), [docs/GLM5_GPU.md](GLM5_GPU.md) and
-  [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)); image input works via `--mmproj`/`--image` and
-  OpenAI/Anthropic image content ([docs/VISION.md](VISION.md)); video remains deferred. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips,
+- Legacy v3 containers other than Qwen4-35B-A3B are inspect-only. Hugging Face SafeTensors/PyTorch
+  conversion is implemented for `muse-glimmer` (text model); that of `qwen4exp`
+  (PLE/hyper-connections/GDN/QSA) is not, its GGUF and legacy v3 paths are. Adapters for remaining
+  split/inspect-only GGUFs are pending: their shard sets open, inspect and merge with `loki convert`,
+  but cannot run.
+  Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips,
   TorchScript
   archives, GPTQ/AWQ/FP8/bitsandbytes checkpoints and HF MoE checkpoints whose gathers exceed the
   materialization budget are rejected with explicit hints (use `loki convert`).
@@ -1346,27 +1173,6 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   env-gated (`LOKI_QWEN4EXP_NINFER`) real canonical Qwen4 legacy v3 container load:
   `ModelInfo.format == "legacy_v3"`, embedded tokenizer/chat template goldens, greedy France
   `Paris` + stop 248046 and the Eiffel prefix (compared with the Q5_0 GGUF run).
-  `tests/glm5_next.rs`, `tests/glm5_next_ops.rs`, `tests/glm5_next_config.rs` and the env-gated
-  `tests/glm5_next_real.rs` cover the `glm5-next` backend: tiny reference-model logits/greedy
-  parity (including a 2-shard split copy), quantized 6-layer/4-MoE-layer GPU/hybrid parity
-  (all seven storage types incl. Q6_K/Q8_0/F32 routed experts, VRAM cache eviction, host-RAM
-  hits, concurrent wrapped-arena slots, error-scope rollback/retry, hybrid CPU-tail partial
-  state allocation, prefetch-off, rewind, hybrid prefill), budget/capacity/error-rollback/
-  planner structural-error tests, GPU option validation and auto-fallback tests, kernel units,
-  operator goldens
-  (mHC/KDA/MLA absorption/indexer/MoE/clamp), metadata and 1,412-tensor inventory validation
-  (real-shaped metadata), 15 Python-Jinja chat-template goldens, `ThinkParser` initial
-  reasoning, state size formulas, real split-checkpoint inspect (`LOKI_GLM5_MODEL`), real
-  tokenizer ids and template goldens, deferred-option rejection, independent real-weight parity
-  pinned in `tests/fixtures/glm5_next/real_weight_parity.json` (`glm5_real_weight_parity` unit
-  test), the strengthened gated real forward smoke (`LOKI_GLM5_RUN_SMOKE=1`, asserts verified
-  greedy token ids/top-k; raw `Hi` yields `[gMASK]` while chat prompts generate
-  `The user is asking`) and the env-gated real GPU parity/speed test (GPU vs CPU raw `Hi`
-  token/top-3/logprob and R1 chat prefix, layout assertions).
-  `tests/minimaxm3.rs` and 19 MiniMax unit tests cover the `minimaxm31_sakura` CPU backend
-  (split GGUF 1,188-tensor validation, MSA sparse indexed attention, MoE/expert cache, tokenizer
-  NFC/pre-tokenizer, MiniMax chat/thinking/XML tool-call handling, env-gated real checkpoint
-  inspect/short run); details in [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md).
 - `crates/loki-cli/tests/formats_cli.rs`: `loki inspect` (JSON/human, GGUF/SafeTensors/PyTorch
   `.bin`/HF dirs/legacy GGML/ONNX/TFLite metadata), `loki info`, `loki tokenize`, `loki run` on
   SafeTensors and PyTorch `.bin` directories with stdout parity against the equivalent GGUF,

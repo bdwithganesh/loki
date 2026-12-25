@@ -15,12 +15,15 @@ use std::sync::Arc;
 
 use loki_engine::chat::{render_muse_glimmer_template, ChatMessage, ChatOptions};
 use loki_engine::config::{Device, GpuLayers, GpuWeightFormat, KvCacheType, MoeExpertFormat};
-use loki_engine::generate::{Engine, EngineOptions, FinishReason, GenerateRequest};
+use loki_engine::generate::{
+    Engine, EngineOptions, FinishReason, GenerateRequest, LogprobsConfig, StreamEvent,
+};
 use loki_engine::muse_glimmer::config::{MuseGlimmerConfig, POST_NORM_EPS};
 use loki_engine::muse_glimmer::runner::MuseGlimmerRunner;
 #[cfg(feature = "gpu")]
 use loki_engine::muse_glimmer::{MuseGlimmerGpuRunner, MuseGlimmerHybridRunner};
 use loki_engine::sampler::SamplingParams;
+use loki_engine::speculative::SpeculativeMode;
 use loki_engine::EngineError;
 use loki_gguf::{GgmlType, GgufBuilder, GgufFile, Value as GgufValue};
 
@@ -3093,6 +3096,153 @@ fn muse_verify_batch_matches_sequential_rows_and_rewinds() {
     ));
 }
 
+#[test]
+fn muse_engine_speculative_parity_stream_cache_and_disables() {
+    let file = temp_gguf(&tiny_gguf_bytes(&TinySpec::main()), "speculative");
+    let path = file.path.clone();
+    let load = |opts: EngineOptions| Engine::load(&path, opts).expect("load tiny Muse-Glimmer");
+    let base = EngineOptions {
+        device: Device::Cpu,
+        context_size: Some(128),
+        max_slots: 1,
+        prompt_cache: true,
+        ..Default::default()
+    };
+    let plain = load(EngineOptions {
+        speculative: SpeculativeMode::Off,
+        ..base.clone()
+    });
+    let spec = load(EngineOptions {
+        speculative: SpeculativeMode::Prompt,
+        draft_max: 4,
+        ..base.clone()
+    });
+
+    let prompt = vec![1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
+    let mut params = SamplingParams::greedy(8);
+    params.ignore_eos = true;
+    let req = GenerateRequest {
+        beginnings: Vec::new(),
+        prompt_tokens: Some(prompt.clone()),
+        ..GenerateRequest::new("", params)
+    };
+    let plain_out = plain.generate_text(&req).unwrap();
+    let spec_out = spec.generate_text(&req).unwrap();
+    assert!(
+        spec_out.stats.speculative_rounds >= 1,
+        "adapter speculative prompt-lookup did not run: {:?}",
+        spec_out.stats
+    );
+    assert!(spec_out.stats.draft_tokens_offered >= 1);
+    assert_eq!(spec_out.tokens, plain_out.tokens);
+    assert_eq!(spec_out.content, plain_out.content);
+    assert_eq!(spec_out.finish_reason, plain_out.finish_reason);
+    assert_eq!(plain_out.tokens.len(), 8);
+
+    // Streaming deltas are sequence-identical between baseline and speculative.
+    let collect_stream = |engine: &Engine, req: &GenerateRequest| -> (String, String) {
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        engine
+            .generate(req, None, |event| {
+                if let StreamEvent::Delta { text, reasoning: r } = event {
+                    if r {
+                        reasoning.push_str(&text);
+                    } else {
+                        content.push_str(&text);
+                    }
+                }
+            })
+            .unwrap();
+        (content, reasoning)
+    };
+    let plain_stream = collect_stream(&plain, &req);
+    let spec_stream = collect_stream(&spec, &req);
+    assert_eq!(spec_stream, plain_stream);
+    assert_eq!(spec_stream.0, plain_out.content);
+
+    // Prefix-cache reuse with speculation still emits identical tokens.
+    let repeat = spec.generate_text(&req).unwrap();
+    assert!(
+        repeat.stats.cached_prompt_tokens > 0,
+        "adapter speculative prompt-cache reuse failed: {:?}",
+        repeat.stats
+    );
+    assert_eq!(repeat.tokens, plain_out.tokens);
+    assert_eq!(repeat.content, plain_out.content);
+
+    // Logprobs, logit bias and non-greedy sampling disable speculation and
+    // match the baseline request exactly.
+    let mut req_lp = req.clone();
+    req_lp.logprobs = Some(LogprobsConfig { top: 2 });
+    let plain_lp = plain.generate_text(&req_lp).unwrap();
+    let spec_lp = spec.generate_text(&req_lp).unwrap();
+    assert_eq!(spec_lp.stats.speculative_rounds, 0);
+    assert_eq!(spec_lp.tokens, plain_lp.tokens);
+    assert_eq!(spec_lp.token_logprobs, plain_lp.token_logprobs);
+
+    let mut req_bias = req.clone();
+    req_bias.logit_bias = vec![(1, 0.5)];
+    let plain_bias = plain.generate_text(&req_bias).unwrap();
+    let spec_bias = spec.generate_text(&req_bias).unwrap();
+    assert_eq!(spec_bias.stats.speculative_rounds, 0);
+    assert_eq!(spec_bias.tokens, plain_bias.tokens);
+    assert_eq!(spec_bias.content, plain_bias.content);
+
+    let mut req_ng = req.clone();
+    req_ng.params.temperature = 0.7;
+    req_ng.params.seed = Some(1234);
+    req_ng.params.max_tokens = 5;
+    let plain_ng = plain.generate_text(&req_ng).unwrap();
+    let spec_ng = spec.generate_text(&req_ng).unwrap();
+    assert_eq!(spec_ng.stats.speculative_rounds, 0);
+    assert_eq!(spec_ng.tokens, plain_ng.tokens);
+    assert_eq!(spec_ng.content, plain_ng.content);
+    assert_eq!(spec_ng.finish_reason, plain_ng.finish_reason);
+
+    // Negative speculative configuration is rejected clearly at load time.
+    let mut o = base.clone();
+    o.speculative = SpeculativeMode::Draft;
+    match Engine::load(&path, o).err().unwrap() {
+        EngineError::InvalidSpeculative(msg) => {
+            assert!(msg.contains("requires --draft-model"), "{msg}");
+        }
+        other => panic!("expected InvalidSpeculative, got {other:?}"),
+    }
+    let mut o = base.clone();
+    o.speculative = SpeculativeMode::Prompt;
+    o.draft_model = Some(PathBuf::from("unused-draft.gguf"));
+    match Engine::load(&path, o).err().unwrap() {
+        EngineError::InvalidSpeculative(msg) => {
+            assert!(
+                msg.contains("cannot be combined with --speculative prompt"),
+                "{msg}"
+            );
+        }
+        other => panic!("expected InvalidSpeculative, got {other:?}"),
+    }
+    for bad in [0usize, 9usize] {
+        let mut o = base.clone();
+        o.speculative = SpeculativeMode::Prompt;
+        o.draft_max = bad;
+        match Engine::load(&path, o).err().unwrap() {
+            EngineError::InvalidSpeculative(msg) => {
+                assert!(msg.contains("draft_max must be between"), "{msg}");
+            }
+            other => panic!("expected InvalidSpeculative for draft_max {bad}, got {other:?}"),
+        }
+    }
+    let mut o = base;
+    o.speculative = SpeculativeMode::Draft;
+    o.draft_model = Some(PathBuf::from("missing-draft-model.gguf"));
+    match Engine::load(&path, o).err().unwrap() {
+        EngineError::DraftModel(msg) => {
+            assert!(msg.contains("failed to open draft model"), "{msg}")
+        }
+        other => panic!("expected DraftModel error, got {other:?}"),
+    }
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 fn muse_gpu_guesses_change_no_token() {
@@ -3120,7 +3270,7 @@ fn muse_gpu_guesses_change_no_token() {
     let spec_engine = Engine::load(
         &file.path,
         EngineOptions {
-            speculative: loki_engine::SpeculativeMode::Prompt,
+            speculative: SpeculativeMode::Prompt,
             draft_max: 4,
             ..base
         },

@@ -1,8 +1,8 @@
 # MoE Hybrid GPU Execution + Expert Cache Tiering — Phase 1 Blueprint
 
 Design for Loki (pure-Rust GGUF engine, wgpu 0.20/WGSL, Windows 11 + RTX 4080 16 GB, 100 GB RAM,
-NVMe). Target: MoE models (`qwen3moe`, `mixtral` now; later real target files DeepSeek /
-MiMo-V2.6-Flash / MiniMax-M3.1-Flash / GLM-5.3-Flash / Qwen4-35B-A3B once formats are known).
+NVMe). Target: MoE models (`qwen3moe`, `mixtral` now; later real files such as
+Qwen4-35B-A3B once formats are known).
 Status: Phase 1 (`40ccd0c`), Phase 2A raw GGML expert storage (28 raw types including the nine
 low-bit, nine batch-2 and four batch-3 types), CPU MoE grouped/batched prefill + fused decode (`b8ab804`,
 `docs/MOE_CPU.md`), Phase 2B-1 (instrumentation, synthetic bench fixtures, 8-row raw WGSL rewrite,
@@ -277,7 +277,7 @@ MD disabled for MoE):
   `"moe_cache"` when `engine.moe_cache_stats()` Some (omit for CPU/dense). Update test
   literals; add `/props` presence/absence tests.
 - Docs: new `docs/MOE_GPU.md` (design, flags, cache/wave algorithm, stats, limits, test
-  results, deferred phases); update `docs/PORTING.md`, `README.md`, `docs/ROADMAP_MODELS.md`
+  results, deferred phases); update `docs/PORTING.md`, `README.md`
   (MoE status), test counts.
 
 ## Files
@@ -287,8 +287,7 @@ MD disabled for MoE):
 `engine/src/test_support.rs` (`#[cfg(test)]` tiny MoE GGUF builder), optional
 `examples/moe_cache_bench.rs`, `docs/MOE_GPU.md`.
 **Modify:** engine `lib.rs`, `forward.rs`, `gpu.rs`, `generate.rs`, `planner.rs`; CLI
-`main.rs`; serve `state.rs`, `compat.rs`, `lib.rs`; docs `README.md`, `docs/PORTING.md`,
-`docs/ROADMAP_MODELS.md`.
+`main.rs`; serve `state.rs`, `compat.rs`, `lib.rs`; docs `README.md`, `docs/PORTING.md`.
 **Avoid conflicts:** master now has paged KV (`kv_page.rs`, `gpu_paged.rs`, `kv_page` tests,
 paged flags); preserve all paged/dense behavior; do not edit paged files except where engine
 interfaces require (e.g. `load_gpu_backends` signature callers, `EngineOptions` literals,

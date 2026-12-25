@@ -16,6 +16,7 @@ use crate::hf::config::{peek_config_from_json, read_config_lenient};
 use crate::legacy_v3::{LegacyV3File, Object};
 use crate::legacy_v3_map::{self, LegacyArchitecture};
 use crate::onnx::OnnxSummary;
+use crate::programs;
 use crate::synthesize::analyze_hf;
 use crate::weights::open_hf_weights_metadata;
 
@@ -93,6 +94,15 @@ fn file_name_of(path: &Path) -> String {
 
 /// Inspect a model file or Hugging Face directory without loading weights.
 pub fn inspect(path: &Path) -> Result<ModelReport, FormatError> {
+    let mut report = inspect_file(path)?;
+    if let Some(elsewhere) = report.architecture.as_deref().and_then(programs::elsewhere) {
+        report.loadable = false;
+        report.hint = Some(elsewhere);
+    }
+    Ok(report)
+}
+
+fn inspect_file(path: &Path) -> Result<ModelReport, FormatError> {
     // Explicit `.gguf` paths use the native reader directly so missing or
     // unreadable files keep the existing GGUF error variant.
     let is_gguf_ext = path
@@ -133,21 +143,6 @@ pub fn inspect(path: &Path) -> Result<ModelReport, FormatError> {
 pub fn inspect_model(path: &Path) -> Result<ModelSummary, FormatError> {
     inspect(path)
 }
-
-const GGUF_SUPPORTED_ARCHS: &[&str] = &[
-    "llama",
-    "mistral",
-    "qwen2",
-    "qwen3",
-    "qwen3moe",
-    "mixtral",
-    "qwen4exp",
-    "mimo2",
-    "minimaxm31_sakura",
-    "glm5-next",
-    "deepseek_v41",
-    "muse-glimmer",
-];
 
 /// Why `gguf` is no model on its own, if it only holds the layers that a model uses
 /// for guessing the next tokens. Their metadata is that of the whole model.
@@ -231,12 +226,12 @@ fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
                 }
             }
         }
-        Some(arch) if !GGUF_SUPPORTED_ARCHS.contains(&arch) => {
+        Some(arch) if !programs::ARCHITECTURES.contains(&arch) => {
             loadable = false;
             hint.get_or_insert_with(|| {
                 format!(
                     "architecture '{arch}' is not supported (supported: {})",
-                    GGUF_SUPPORTED_ARCHS.join(", ")
+                    programs::ARCHITECTURES.join(", ")
                 )
             });
         }

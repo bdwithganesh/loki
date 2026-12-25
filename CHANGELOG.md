@@ -2,6 +2,14 @@
 
 ## 0.2.0, not released yet
 
+### Two programs
+
+- Loki now concentrates on models under 100B. GLM-5.3-Flash, MiMo-V2.6-Flash, MiniMax-M3.1-Flash and
+  DeepSeek-V4.1-Flash have moved to [loki-big-moe](https://github.com/bdwithganesh/loki-big-moe), with their
+  options `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--expert-cache-mib`, `--expert-io-threads`,
+  `--prefill-chunk`, `--engram`, `--no-engram` and `--engram-cache-mib`. `loki inspect` still knows their
+  files and says where they run, and so does the error when one is loaded.
+
 ### Agents and the chat page
 
 - A new chat page with agents that use tools: calculate, read and search files, make pages, pictures and
@@ -42,6 +50,8 @@
 - Twenty conversations with an 8B model get 437 tokens per second together, instead of 107 for one.
 - Qwen4-35B reads prompts 3.4 times as fast: 1,157 instead of 336 tokens per second for 1,500 tokens,
   and a text of 103,694 tokens in 90 s. A new picture of 1280×720 is answered after about 2 s.
+- Muse-Glimmer guesses ahead with a DFlash-2 draft model that lies beside it: 65 instead of 37 tokens
+  per second on average over seven kinds of text, 38 for a story and 85 for JSON. Answers stay the same.
 - Kernels that read prompts share more of what they unpack. Muse-Glimmer reads 331 instead of 281
   tokens per second.
 
@@ -60,7 +70,6 @@
   up to 650 MiB more while it works. Windows then moved parts of the model to main memory.
 - If the GPU refused memory to one conversation while another one was getting some, the other one
   could be told of the error, and the first went on without its memory.
-- The list of models on the page did not say that DeepSeek sees images, and how long its context is.
 - Pages that have a function or constant named like one of the preview, such as `wait`, did not run
   in it.
 - Drawings that are wider than the panel beside the chat were cut off, and numbers in tables could

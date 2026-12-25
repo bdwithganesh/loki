@@ -10,7 +10,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
 use loki_engine::fixtures::{self, ENGINE_TINY_ARCHITECTURES};
-use loki_engine::{DeepSeekLoadExtras, Device, Engine, EngineOptions, GpuLayers};
+use loki_engine::{Device, Engine, EngineOptions, GpuLayers};
 use loki_serve::{router, AppState, ServerConfig};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -57,20 +57,7 @@ fn load_tiny(arch: &str, model: &PathBuf) -> Engine {
         gpu_layers: GpuLayers::Fixed(0),
         ..EngineOptions::default()
     };
-    if arch == "deepseek_v41" {
-        Engine::load_with_engram(
-            model,
-            options,
-            &DeepSeekLoadExtras {
-                no_engram: true,
-                engram_cache_mib: Some(0),
-                ..DeepSeekLoadExtras::default()
-            },
-        )
-        .expect("load deepseek tiny fixture")
-    } else {
-        Engine::load(model, options).expect("load tiny fixture")
-    }
+    Engine::load(model, options).expect("load tiny fixture")
 }
 
 async fn call(app: &Router, req: Request<Body>, limit: usize) -> (StatusCode, Vec<u8>) {
@@ -128,15 +115,13 @@ async fn serve_endpoints_are_consistent_for_every_tiny_architecture() {
         assert!(m["backend"].as_str().unwrap().starts_with("cpu"), "{arch}");
         assert!(m["warnings"].is_array(), "{arch}");
         let expected_kv = match *arch {
-            "minimaxm31_sakura" => "f16",
-            "muse-glimmer" | "deepseek_v41" => "f32",
+            "muse-glimmer" => "f32",
             _ => "f16",
         };
         assert_eq!(m["kv_type"], expected_kv, "{arch}");
         assert_eq!(m["max_model_len"], 4096, "{arch}");
         assert_eq!(m["context_window"], 4096, "{arch}");
         let expected_ctx_train = match *arch {
-            "minimaxm31_sakura" => 256,
             "muse-glimmer" => 128,
             _ => 64,
         };
@@ -160,29 +145,9 @@ async fn serve_endpoints_are_consistent_for_every_tiny_architecture() {
         assert!(v["backend"].as_str().unwrap().starts_with("cpu"), "{arch}");
         assert_eq!(v["default_generation_settings"]["n_ctx"], 4096, "{arch}");
         match *arch {
-            "minimaxm31_sakura" => {
-                assert!(v["minimaxm3"].is_object(), "{arch}");
-                assert!(
-                    v.get("offload").is_none(),
-                    "{arch}: dedicated backend must omit offload"
-                );
-            }
             "muse-glimmer" => {
                 assert!(v["muse_glimmer"].is_object(), "{arch}");
                 assert!(v.get("offload").is_none(), "{arch}");
-            }
-            "deepseek_v41" => {
-                assert!(v["deepseek_v41"].is_object(), "{arch}");
-                assert!(v.get("offload").is_none(), "{arch}");
-                assert!(
-                    v["warnings"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|w| w.as_str().unwrap_or("").contains("Engram")),
-                    "{arch}: {}",
-                    v["warnings"]
-                );
             }
             _ => {
                 assert!(v["offload"].is_object(), "{arch}: standard backend plan");

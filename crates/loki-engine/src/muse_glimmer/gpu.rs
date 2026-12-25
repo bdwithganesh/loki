@@ -33,7 +33,6 @@ use crate::gpu_layers::{
     UNIFORM_BYTES,
 };
 use crate::gpu_memory::WeightBuffer;
-use crate::gpu_stream::OnDemand;
 use crate::keeps::{Both, InVram, Keeps, Marks, Memory, Rows, Vram};
 use crate::lookahead::{Draft, Speculation, SpeculativeRunner};
 use crate::muse_glimmer::config::{
@@ -42,6 +41,7 @@ use crate::muse_glimmer::config::{
 use crate::muse_glimmer::ops::{rms_norm_none, rope_inv_freq, window_start};
 use crate::muse_glimmer::runner::MuseGlimmerRunner;
 use crate::muse_glimmer::state::SlotState;
+use crate::on_demand::OnDemand;
 use crate::planner::{budget_bytes_from_mib, MIB};
 use crate::prompt_images::PromptImages;
 use crate::sampler::argmax;

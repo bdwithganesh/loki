@@ -1,8 +1,7 @@
 # Long contexts
 
-LOKI does not cut a model down to a short context by default. MiMo-V2.6, GLM-5.x,
-DeepSeek-V4.1, MiniMax-M3.1, Qwen4 and Muse-Glimmer start with the context they were
-trained for, up to 1,048,576 tokens. A short chat pays nothing for that: memory for
+LOKI does not cut a model down to a short context by default. Qwen4 and Muse-Glimmer
+start with the context they were trained for, up to 1,048,576 tokens. A short chat pays nothing for that: memory for
 8192 positions (Qwen4: 16,384) is reserved when the model loads, and the cache grows
 when a conversation gets longer. After it, the memory is given back.
 
@@ -26,20 +25,13 @@ shape of each model:
 
 | Model | Memory for 1M tokens |
 |---|---|
-| DeepSeek-V4.1-Flash | about 7 GB |
-| GLM-5.x-Next | about 12 GB |
 | Muse-Glimmer 1.5 30B | about 14 GB |
 | Qwen4 35B-A3B | about 24 GB |
-| MiMo-V2.6-Flash | about 24 GB |
-| MiniMax-M3.1-Flash | about 150 GB |
 
-Two limits are worth knowing before you paste a whole library into a chat:
-
-- **MiniMax cannot reach 1M tokens on a desktop.** Its cache is that large. The limit
-  is then your memory, not the setting.
-- **Reading takes time.** At 150 tokens per second a prompt of 100,000 tokens takes
-  about 11 minutes and one of a million about 2 hours. The next message in the same
-  chat is fast, because only the new part is read.
+**Reading takes time**, which is worth knowing before you paste a whole library into a chat.
+Qwen4-35B-A3B read 103,694 tokens in 90 seconds on the computer described below. The next
+message in the same chat is fast, because only the new part is read: a second question about
+these 103,694 tokens was answered after 5.5 seconds.
 
 ## Does a model still find things?
 
@@ -48,12 +40,9 @@ question for this number at the end. Measured on a Ryzen 9 7950X with an RTX 408
 
 | Model | Tokens in the prompt | Reading | Found |
 |---|---|---|---|
-| Qwen4-35B-A3B Q4_K_M | 128,372 | 242 tokens/s | yes |
+| Qwen4-35B-A3B Q4_K_M | 128,372 | 242 tokens/s, before long passes | yes |
+| Qwen4-35B-A3B Q4_K_M | 103,694 | 1,156 tokens/s | yes, two facts and one entry |
 | Muse-Glimmer 1.5 30B | 28,470 | 255 tokens/s | yes |
-| MiMo-V2.6-Flash Q3_K_M | 11,136 | 146 tokens/s | yes |
-| DeepSeek-V4.1-Flash | 9,836 | 181 tokens/s | yes |
-| MiniMax-M3.1-Flash Q3_K_M | 8,624 | 183 tokens/s | yes |
-| GLM-5.3-Flash Q3_K_XL | 7,292 | 165 tokens/s | yes |
 
 Longer prompts than these have not been tried with these models.
 

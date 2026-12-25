@@ -193,10 +193,6 @@ min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
   `--gpu-weights` (raw Q8_0/Q4_K/Q5_K/Q6_K/F32 weights are executed directly),
   snapshots. The CPU runner skips nextn block 40; image input is described in
   [VISION.md](VISION.md).
-- `loki-cli` no longer lists `qwen4exp` in the CPU-only explicit `--gpu-layers`
-  guard; after merging the `mimo2` GPU work the guard rejects only
-  `minimaxm31_sakura`, `glm5-next`, `muse-glimmer` and `deepseek_v41`, and accepts
-  explicit `--gpu-layers` for both `qwen4exp` and `mimo2`.
 
 ## Execution design
 
@@ -382,7 +378,7 @@ buffer). Measurements below are two alternating warm-OS-cache runs of this
 build and two of the master `e09a119` build in the same session (the workstation
 had variable background load, so use the same-session before/after ranges; the
 second new-build Eiffel decode run saw GPU contention and is listed explicitly
-rather than omitted). After merging latest master (dbf72bf with MiMo2 perf/audit) and the cache-lock/readback audit fixes, two further release runs on the merged tree gave one heavily contended run (cold France 11.0 s, Eiffel decode 1,904 ms) and one clean run (load 3.07 s; France warm prompt 598.3 ms, decode 27.4 ms / 36.4 tok/s; Eiffel prompt 1,387.2 ms, decode 700.7 ms / 22.8 tok/s); the clean run overlaps the ranges below and the contended run is reported rather than excluded.
+rather than omitted). After merging latest master (dbf72bf) and the cache-lock/readback audit fixes, two further release runs on the merged tree gave one heavily contended run (cold France 11.0 s, Eiffel decode 1,904 ms) and one clean run (load 3.07 s; France warm prompt 598.3 ms, decode 27.4 ms / 36.4 tok/s; Eiffel prompt 1,387.2 ms, decode 700.7 ms / 22.8 tok/s); the clean run overlaps the ranges below and the contended run is reported rather than excluded.
 
 | Workload | This build | Baseline `e09a119` | Change |
 |---|---|---|---|

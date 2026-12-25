@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use loki_engine::minimaxm3::{MinimaxM3Config, MinimaxM3Model, MinimaxM3Runner};
+use loki_engine::muse_glimmer::{MuseGlimmerConfig, MuseGlimmerRunner};
 use loki_engine::vision::{VisionTower, IMAGE_PLACEHOLDER, MINIMAX_IMAGE_TOKEN};
 use loki_formats::vision::{preprocess_image, RgbImage};
 use loki_formats::{MmprojConfig, VisionError, VisionProjector};
@@ -301,7 +301,12 @@ fn largest_difference(actual: &[f32], expected: &[f32]) -> f32 {
 
 /// A tiny `mmproj`, the same as in `scripts/vision_reference.py`.
 fn tiny_reference_mmproj(projector: &str) -> GgufFile {
-    let (hidden, inner, patch, text, proj, table) = (16, 24, 4, 12, 10, 5);
+    GgufFile::from_bytes(tiny_reference_mmproj_bytes(projector, 12)).unwrap()
+}
+
+/// The same for a text model with embeddings of `text` values.
+fn tiny_reference_mmproj_bytes(projector: &str, text: usize) -> Vec<u8> {
+    let (hidden, inner, patch, proj, table) = (16, 24, 4, 10, 5);
     let (glm, mimo) = (projector == "glm5v", projector == "mimovl");
     let muse = projector == "muse-glimmer";
     let deepseek = projector == "deepseek_v41";
@@ -437,7 +442,7 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
         b.add_f32_tensor(name, &dims, GgmlType::F32, &values)
             .unwrap();
     }
-    GgufFile::from_bytes(b.build().unwrap()).unwrap()
+    b.build().unwrap()
 }
 
 #[test]
@@ -865,18 +870,17 @@ fn temp_path(tag: &str) -> PathBuf {
     ))
 }
 
+/// The token of an image in [`tiny_text_fixture_with_vision_tokens`]; those of its start and
+/// end follow.
+const IMAGE_ID: usize = 61;
+const IMAGE_TOKENS: [&str; 3] = ["<|patch|>", "<|image_start|>", "<|image_end|>"];
+/// Values of an embedding of that model.
+const TEXT_HIDDEN: usize = 32;
+
 fn tiny_text_fixture_with_vision_tokens() -> Vec<u8> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("minimaxm3_tiny.gguf");
-    let gguf = GgufFile::open(&src).unwrap();
+    let bytes = loki_engine::fixtures::muse_glimmer_tiny_gguf_bytes();
+    let gguf = GgufFile::from_bytes(bytes).unwrap();
     let mut b = GgufBuilder::new();
-    let image_tokens = [
-        loki_engine::MINIMAX_IMAGE_TOKEN,
-        loki_engine::MINIMAX_VISION_START_TOKEN,
-        loki_engine::MINIMAX_VISION_END_TOKEN,
-    ];
     for (k, v) in gguf.metadata() {
         match k.as_str() {
             "tokenizer.ggml.tokens" => {
@@ -886,9 +890,8 @@ fn tiny_text_fixture_with_vision_tokens() -> Vec<u8> {
                     .into_iter()
                     .map(str::to_string)
                     .collect();
-                assert!(tokens.len() >= 29);
-                for (i, tok) in image_tokens.iter().enumerate() {
-                    tokens[26 + i] = (*tok).to_string();
+                for (i, tok) in IMAGE_TOKENS.iter().enumerate() {
+                    tokens[IMAGE_ID + i] = (*tok).to_string();
                 }
                 b.add_metadata(
                     k.clone(),
@@ -899,10 +902,9 @@ fn tiny_text_fixture_with_vision_tokens() -> Vec<u8> {
                 );
             }
             "tokenizer.ggml.token_type" => {
-                let n = v.as_i32_array().unwrap().len();
-                let values = (0..n)
-                    .map(|i| Value::I32(if (26..=28).contains(&i) { 3 } else { 1 }))
-                    .collect();
+                let mut types = v.as_i32_array().unwrap();
+                types[IMAGE_ID..][..3].fill(3);
+                let values = types.into_iter().map(Value::I32).collect();
                 b.add_metadata(k.clone(), Value::Array { ty: 5, values });
             }
             _ => {
@@ -929,17 +931,13 @@ fn argmax(values: &[f32]) -> u32 {
 
 #[test]
 fn tiny_vision_text_end_to_end_chat_matches_manual_injection() {
-    let e2e_cfg = TinyCfg {
-        text_hidden: 64,
-        ..TINY
-    };
     let text_bytes = tiny_text_fixture_with_vision_tokens();
     let text_path = temp_path("text.gguf");
     std::fs::write(&text_path, &text_bytes).unwrap();
     let mmproj_path = temp_path("mmproj.gguf");
     std::fs::write(
         &mmproj_path,
-        tiny_mmproj_bytes(&e2e_cfg, GgmlType::F32, None),
+        tiny_reference_mmproj_bytes("muse-glimmer", TEXT_HIDDEN),
     )
     .unwrap();
 
@@ -947,7 +945,7 @@ fn tiny_vision_text_end_to_end_chat_matches_manual_injection() {
         &text_path,
         loki_engine::EngineOptions {
             device: loki_engine::Device::Cpu,
-            context_size: Some(1200),
+            context_size: Some(128),
             prompt_cache: true,
             mmproj: Some(mmproj_path.clone()),
             ..Default::default()
@@ -956,16 +954,15 @@ fn tiny_vision_text_end_to_end_chat_matches_manual_injection() {
     .expect("load tiny vision text engine");
     assert!(engine.has_vision());
     let summary = engine.vision_summary().expect("vision summary");
-    assert_eq!(summary.projector_type, "minimax_m3");
-    assert_eq!(summary.text_hidden_size, 64);
-    assert_eq!(summary.projector_hidden_size, e2e_cfg.proj_hidden);
+    assert_eq!(summary.projector_type, "muse-glimmer");
+    assert_eq!(summary.text_hidden_size, TEXT_HIDDEN);
     let info = engine.info();
     assert_eq!(
         info.vision.as_ref().map(|v| v.projector_type.as_str()),
-        Some("minimax_m3")
+        Some("muse-glimmer")
     );
     let info_json = serde_json::to_value(info).unwrap();
-    assert_eq!(info_json["vision"]["projector_type"], "minimax_m3");
+    assert_eq!(info_json["vision"]["projector_type"], "muse-glimmer");
 
     // Chat template with an image placeholder in the user content.
     let messages = vec![loki_engine::ChatMessage::new(
@@ -999,24 +996,16 @@ fn tiny_vision_text_end_to_end_chat_matches_manual_injection() {
 
     // Manual reference: expand the placeholder, run the tower and inject the
     // row at the image-token position through the runner API.
-    let expanded = rendered.prompt.replace(
-        IMAGE_PLACEHOLDER,
-        &format!(
-            "{}{}{}",
-            loki_engine::MINIMAX_VISION_START_TOKEN,
-            loki_engine::MINIMAX_IMAGE_TOKEN,
-            loki_engine::MINIMAX_VISION_END_TOKEN
-        ),
-    );
+    let [image, start, end] = IMAGE_TOKENS;
+    let image = format!("{start}{image}{end}");
+    let expanded = rendered.prompt.replace(IMAGE_PLACEHOLDER, &image);
     let ids = engine.tokenizer().encode_raw(&expanded);
-    assert_eq!(
-        ids.iter().filter(|&&id| id == 26).count(),
-        1,
-        "expected one image token in prompt: {ids:?}"
-    );
-    let img_pos = ids.iter().position(|&id| id == 26).unwrap();
-    assert_eq!(ids[img_pos - 1], 27);
-    assert_eq!(ids[img_pos + 1], 28);
+    let is_image = |&id: &u32| id as usize == IMAGE_ID;
+    let images = ids.iter().filter(|id| is_image(id)).count();
+    assert_eq!(images, 1, "expected one image token in prompt: {ids:?}");
+    let img_pos = ids.iter().position(|id| is_image(id)).unwrap();
+    assert_eq!(ids[img_pos - 1] as usize, IMAGE_ID + 1);
+    assert_eq!(ids[img_pos + 1] as usize, IMAGE_ID + 2);
 
     let tower = VisionTower::open(&mmproj_path).unwrap();
     let img = loki_formats::decode_image(TINY_PNG).unwrap();
@@ -1025,15 +1014,13 @@ fn tiny_vision_text_end_to_end_chat_matches_manual_injection() {
     assert_eq!(prepared.grid_thw, (1, 2, 2));
     assert_eq!(prepared.merged_tokens, 1);
     let emb = tower.encode(&prepared).unwrap();
-    assert_eq!(emb.len(), 64);
+    assert_eq!(emb.len(), TEXT_HIDDEN);
 
     let text_gguf = Arc::new(GgufFile::open(&text_path).unwrap());
-    let cfg = MinimaxM3Config::from_gguf(&text_gguf).unwrap();
-    cfg.validate_tensors(&text_gguf).unwrap();
-    let model = Arc::new(MinimaxM3Model::new(Arc::clone(&text_gguf), cfg, 0).unwrap());
-    let mut runner = MinimaxM3Runner::new(model, 1200).unwrap();
+    let cfg = MuseGlimmerConfig::from_gguf(&text_gguf).unwrap();
+    let mut runner = MuseGlimmerRunner::new(text_gguf, cfg, 128).unwrap();
     let logits = runner
-        .prefill_batch_with_embeddings(&ids, 0, true, &[(img_pos, &emb)])
+        .prefill_with_images(&ids, 0, true, &[(img_pos, &emb)])
         .unwrap()
         .unwrap();
     let first = argmax(&logits);
@@ -1067,10 +1054,6 @@ fn tiny_vision_text_end_to_end_chat_matches_manual_injection() {
 #[test]
 fn vision_errors_are_clear() {
     // Text-only engine rejects images with a projector hint.
-    let e2e_cfg = TinyCfg {
-        text_hidden: 64,
-        ..TINY
-    };
     let text_bytes = tiny_text_fixture_with_vision_tokens();
     let text_path = temp_path("text-no-vision.gguf");
     std::fs::write(&text_path, &text_bytes).unwrap();
@@ -1098,7 +1081,7 @@ fn vision_errors_are_clear() {
     let mmproj_path = temp_path("mmproj-err.gguf");
     std::fs::write(
         &mmproj_path,
-        tiny_mmproj_bytes(&e2e_cfg, GgmlType::F32, None),
+        tiny_reference_mmproj_bytes("muse-glimmer", TEXT_HIDDEN),
     )
     .unwrap();
     let engine = loki_engine::Engine::load(
@@ -1131,19 +1114,9 @@ fn vision_errors_are_clear() {
         "{err}"
     );
 
-    // Unsupported vision model architecture rejected at load when mmproj given.
-    // (Use the same minimax text file with a deliberately mismatched mmproj
-    // text width.)
-    let bad_cfg = TinyCfg {
-        text_hidden: 12,
-        ..TINY
-    };
+    // A projector for another text model is rejected at load.
     let bad_mmproj = temp_path("mmproj-badwidth.gguf");
-    std::fs::write(
-        &bad_mmproj,
-        tiny_mmproj_bytes(&bad_cfg, GgmlType::F32, None),
-    )
-    .unwrap();
+    std::fs::write(&bad_mmproj, tiny_reference_mmproj_bytes("muse-glimmer", 12)).unwrap();
     let err = loki_engine::Engine::load(
         &text_path,
         loki_engine::EngineOptions {

@@ -3,8 +3,7 @@
 //! Usage:
 //!   cargo run --release -p loki-engine --example spec_adapter_bench -- [cycle|model.gguf] [draft_max] [max_tokens] [runs]
 //!
-//! With no model argument the committed `minimaxm3_tiny.gguf` fixture is used
-//! with a repeated in-vocabulary prompt. `cycle` builds a temporary synthetic
+//! `cycle`, the default, builds a temporary synthetic
 //! dense model whose greedy output is a repeat-heavy 5-token cycle (100%
 //! prompt-lookup acceptance) to exercise batched row-reuse verification. The
 //! benchmark reports median decode times for `--speculative off` and
@@ -194,7 +193,7 @@ fn main() {
     let model_arg = args.next();
     let mut cleanup: Option<PathBuf> = None;
     let model = match model_arg.as_deref() {
-        Some("cycle") => {
+        Some("cycle") | None => {
             let path = std::env::temp_dir()
                 .join(format!("loki-synthetic-cycle-{}.gguf", std::process::id()));
             write_cycle_model(&path).expect("write synthetic cycle model");
@@ -202,10 +201,6 @@ fn main() {
             path
         }
         Some(other) => PathBuf::from(other),
-        None => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join("minimaxm3_tiny.gguf"),
     };
     let draft_max = args
         .next()
@@ -220,8 +215,8 @@ fn main() {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(5);
 
-    // Repeated in-vocabulary pattern (tiny fixture has 32 tokens, synthetic
-    // cycle model has the 1..5 cycle).
+    // Repeated in-vocabulary pattern (the synthetic model has the
+    // 1..5 cycle).
     let prompt: Vec<u32> = (0..24).map(|i| (i % 5 + 1) as u32).collect();
     let mut params = SamplingParams::greedy(max_tokens);
     params.ignore_eos = true;

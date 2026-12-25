@@ -105,11 +105,6 @@ impl Choices {
             // These belong to the model of the command line.
             (config.model_alias, config.mmproj, config.draft_model) = (None, None, None);
             config.model_path = model.to_owned();
-            let deepseek = loki_formats::architecture_of(model).as_deref() == Some("deepseek_v41");
-            config.deepseek = match deepseek {
-                true => first.deepseek_if_chosen.clone(),
-                false => Default::default(),
-            };
         }
         if config.mmproj.is_none() {
             config.mmproj = projector_of(model);

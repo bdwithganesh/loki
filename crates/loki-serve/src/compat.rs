@@ -241,27 +241,8 @@ pub(crate) fn attach_architecture_sections(
     if let Some(vision) = &info.vision {
         body["vision"] = serde_json::to_value(vision).unwrap_or(serde_json::Value::Null);
     }
-    if let Some(minimax) = &info.minimaxm3 {
-        body["minimaxm3"] = serde_json::to_value(minimax).unwrap_or(serde_json::Value::Null);
-    }
     if let Some(muse) = &info.muse_glimmer {
         body["muse_glimmer"] = serde_json::to_value(muse).unwrap_or(serde_json::Value::Null);
-    }
-    if let Some(mimo2) = &info.mimo2 {
-        body["mimo2"] = serde_json::to_value(mimo2).unwrap_or(serde_json::Value::Null);
-    }
-    if let Some(mimo2_gpu) = &info.mimo2_gpu {
-        body["mimo2_gpu"] = serde_json::to_value(mimo2_gpu).unwrap_or(serde_json::Value::Null);
-    }
-    if let Some(glm5) = &info.glm5_next {
-        body["glm5_next"] = serde_json::to_value(glm5).unwrap_or(serde_json::Value::Null);
-    }
-    if let Some(deepseek) = &info.deepseek_v41 {
-        body["deepseek_v41"] = serde_json::to_value(deepseek).unwrap_or(serde_json::Value::Null);
-    }
-    if let Some(deepseek_gpu) = &info.deepseek_v41_gpu {
-        body["deepseek_v41_gpu"] =
-            serde_json::to_value(deepseek_gpu).unwrap_or(serde_json::Value::Null);
     }
     if let Some(plan) = &info.offload {
         if let Ok(value) = serde_json::to_value(plan) {
@@ -1470,104 +1451,6 @@ mod slot_tests {
     }
 
     #[test]
-    fn props_attach_includes_glm5_next_summary_and_gpu_layout_synthetic() {
-        let info: loki_engine::ModelInfo = serde_json::from_str(
-            r#"{
-            "name": "synthetic-glm5",
-            "architecture": "glm5-next",
-            "path": "synthetic.gguf",
-            "n_params": 1,
-            "n_vocab": 154880,
-            "n_embd": 4096,
-            "n_layer": 46,
-            "n_head": 64,
-            "n_head_kv": 32,
-            "key_length": 512,
-            "value_length": 512,
-            "n_ff": 12288,
-            "n_expert": 288,
-            "n_expert_used": 8,
-            "is_moe": true,
-            "context_length": 1048576,
-            "context_capacity": 64,
-            "rope_freq_base": 10000.0,
-            "rope_dim": 0,
-            "rope_scaling": "none",
-            "rms_eps": 0.00001,
-            "quantization": ["Q8_0"],
-            "tensor_bytes": 1,
-            "kv_cache_bytes": 123,
-            "tokenizer_kind": "gpt2",
-            "tokenizer_pre": "glm4",
-            "chat_template": true,
-            "backend": "hybrid (glm5-next ...)",
-            "kv_type": "f32",
-            "format": "gguf",
-            "glm5_next": {
-                "hidden_size": 4096,
-                "vocab_size": 154880,
-                "text_layers": 45,
-                "kda_layers": 34,
-                "mla_layers": 11,
-                "dense_layers": 3,
-                "moe_layers": 42,
-                "nextn_blocks": 0,
-                "experts": 288,
-                "experts_per_token": 8,
-                "shared_expert": true,
-                "kda_heads": 64,
-                "kda_head_dim": 128,
-                "mla_heads": 32,
-                "mla_q_lora": 1536,
-                "mla_kv_lora": 512,
-                "mla_head_dim": 256,
-                "indexer_heads": 32,
-                "indexer_top_k": 2048,
-                "indexer_kpool": 4,
-                "hyper_connection_streams": 4,
-                "context_length": 1048576,
-                "gpu": {
-                    "backend": "hybrid",
-                    "adapter": "Synthetic Adapter",
-                    "device_type": "DiscreteGpu",
-                    "api": "Vulkan",
-                    "gpu_layers": 2,
-                    "cpu_layers": 43,
-                    "slots": 1,
-                    "dense_vram_bytes": 1,
-                    "aux_vram_bytes": 2,
-                    "state_vram_bytes_per_slot": 3,
-                    "cpu_state_bytes_per_slot": 4,
-                    "scratch_vram_bytes_per_slot": 5,
-                    "active_expert_bytes_per_slot": 6,
-                    "expert_cache_slots": 0,
-                    "expert_cache_slot_bytes": 0,
-                    "expert_cache_bytes": 0,
-                    "expert_cache_shards": 0,
-                    "routed_expert_bytes_total": 0,
-                    "host_expert_cache_slot_bytes": 0,
-                    "vram_budget_mib": 12288,
-                    "configured_capacity": 64,
-                    "prefetch": true,
-                    "gpu_ops": ["ops"],
-                    "cpu_ops": ["tail"]
-                }
-            }
-        }"#,
-        )
-        .unwrap();
-        let mut body = serde_json::json!({"backend": "hybrid (glm5-next ...)"});
-        attach_architecture_sections(&mut body, &info);
-        assert_eq!(body["glm5_next"]["hidden_size"], 4096);
-        assert_eq!(body["glm5_next"]["text_layers"], 45);
-        assert_eq!(body["glm5_next"]["gpu"]["backend"], "hybrid");
-        assert_eq!(body["glm5_next"]["gpu"]["gpu_layers"], 2);
-        assert_eq!(body["glm5_next"]["gpu"]["cpu_layers"], 43);
-        assert_eq!(body["glm5_next"]["gpu"]["configured_capacity"], 64);
-        assert!(body.get("minimaxm3").is_none());
-    }
-
-    #[test]
     fn props_attach_includes_all_adapter_summaries_gpu_layouts_and_offload() {
         let info: loki_engine::ModelInfo = serde_json::from_value(serde_json::json!({
             "name": "synthetic-all",
@@ -1640,72 +1523,6 @@ mod slot_tests {
                     "cpu_ops": ["ple"]
                 }
             },
-            "mimo2": {
-                "hidden_size": 4096,
-                "vocab_size": 152576,
-                "text_layers": 48,
-                "nextn_blocks": 3,
-                "dense_layers": 0,
-                "moe_layers": 48,
-                "full_attention_layers": 9,
-                "sliding_attention_layers": 39,
-                "kv_heads_full": 4,
-                "kv_heads_swa": 8,
-                "head_dim": 192,
-                "v_head_dim": 128,
-                "rotary_dim": 64,
-                "experts": 256,
-                "experts_per_token": 8,
-                "expert_ff": 2048,
-                "dense_ff": 16384,
-                "shared_expert": false,
-                "sliding_window_prev": 128,
-                "gating": "sigmoid",
-                "value_scale": 0.707,
-                "context_length": 131072,
-                "rope_theta_full": 10000000.0,
-                "rope_theta_swa": 10000.0
-            },
-            "mimo2_gpu": {
-                "backend": "hybrid",
-                "adapter": "Synthetic Adapter",
-                "gpu_layers": 47,
-                "cpu_layers": 1,
-                "slots": 1,
-                "kv_bytes_gpu": 100,
-                "kv_bytes_gpu_total": 100,
-                "kv_bytes_cpu": 10,
-                "dense_weight_bytes": 200,
-                "expert_format": "raw",
-                "expert_cache_slots": 8,
-                "expert_cache_slot_bytes": 25,
-                "expert_cache_bytes": 200,
-                "expert_cache_shards": 1,
-                "host_expert_cache_slots": 4,
-                "host_expert_cache_bytes": 100,
-                "host_expert_cache_slot_bytes": 25,
-                "prefill_chunk": 16,
-                "vram_budget_mib": 12288,
-                "prefetch": true
-            },
-            "minimaxm3": {
-                "dense_layers": 3,
-                "sparse_layers": 57,
-                "hidden": 4096,
-                "vocab": 200064,
-                "experts": 128,
-                "experts_per_token": 4,
-                "shared_expert": true,
-                "indexer_heads": 4,
-                "indexer_block_size": 128,
-                "indexer_topk_blocks": 16,
-                "indexer_local_blocks": 1,
-                "rope_dim": 64,
-                "context_length": 1048576,
-                "kv_state_bytes_per_token": 384,
-                "expert_cache_mib": 32768,
-                "sharded": true
-            },
             "muse_glimmer": {
                 "hidden_size": 4096,
                 "vocab_size": 202048,
@@ -1739,110 +1556,6 @@ mod slot_tests {
                     "gpu_ops": ["gemv"],
                     "cpu_ops": ["head"]
                 }
-            },
-            "glm5_next": {
-                "hidden_size": 4096,
-                "vocab_size": 154880,
-                "text_layers": 45,
-                "kda_layers": 34,
-                "mla_layers": 11,
-                "dense_layers": 3,
-                "moe_layers": 42,
-                "nextn_blocks": 0,
-                "experts": 288,
-                "experts_per_token": 8,
-                "shared_expert": true,
-                "kda_heads": 64,
-                "kda_head_dim": 128,
-                "mla_heads": 32,
-                "mla_q_lora": 1536,
-                "mla_kv_lora": 512,
-                "mla_head_dim": 256,
-                "indexer_heads": 32,
-                "indexer_top_k": 2048,
-                "indexer_kpool": 4,
-                "hyper_connection_streams": 4,
-                "context_length": 1048576
-            },
-            "deepseek_v41": {
-                "hidden_size": 5120,
-                "vocab_size": 129280,
-                "text_layers": 40,
-                "context_length": 163840,
-                "heads": 64,
-                "head_dim": 512,
-                "rope_dim": 64,
-                "q_lora_rank": 1280,
-                "o_lora_rank": 1024,
-                "o_groups": 8,
-                "sliding_window": 128,
-                "moe_intermediate_size": 1024,
-                "experts": 384,
-                "experts_per_token": 6,
-                "shared_experts": 1,
-                "routed_scale": 1.5,
-                "swiglu_limit": 10.0,
-                "hc_streams": 4,
-                "hc_sinkhorn_iters": 20,
-                "compress_ratios": [0, 0, 2, 1],
-                "kv_source_layers": [2, 8],
-                "index_source_layers": [2, 8],
-                "candidate_source_layer": 20,
-                "index_heads": 32,
-                "index_head_dim": 128,
-                "index_topk": 512,
-                "candidate_block_size": 8,
-                "candidate_topk_blocks": 2048,
-                "engram_layers": [1, 14],
-                "engram_num_embeddings": [1, 2],
-                "engram_table_rows": 10,
-                "engram_max_ngram_size": 3,
-                "engram_n_heads": 1,
-                "engram_head_dim": 256,
-                "engram_compressed_vocab_size": 16,
-                "engram_table_attached": true,
-                "engram_hot_profile": true,
-                "engram_cache_mib": 2048,
-                "engram_cache_rows": 10,
-                "engram_disabled": false,
-                "expert_cache_mib": 57344,
-                "expert_execution": "host-mmap",
-                "prefill_chunk": 512,
-                "expert_io_threads": 8,
-                "dspark": null,
-                "dspark_tensors_mapped": 75,
-                "dspark_inert": true
-            },
-            "deepseek_v41_gpu": {
-                "backend": "gpu (deepseek_v41 hybrid)",
-                "adapter": "Synthetic Adapter",
-                "device_type": "DiscreteGpu",
-                "api": "Vulkan",
-                "gpu_layers": 40,
-                "cpu_layers": 0,
-                "slots": 1,
-                "dense_weight_bytes": 100,
-                "dense_tensors": 1,
-                "expert_format": "raw",
-                "expert_slot_words": 16,
-                "expert_slot_bytes": 64,
-                "vram_expert_cache_slots": 4,
-                "vram_expert_cache_bytes": 256,
-                "active_expert_bytes": 128,
-                "host_expert_cache_slots": 1,
-                "host_expert_cache_bytes": 64,
-                "host_expert_cache_slot_bytes": 64,
-                "host_expert_cache_enabled": true,
-                "configured_capacity": 64,
-                "state_vram_bytes_per_slot": 10,
-                "scratch_vram_bytes_per_slot": 11,
-                "vram_budget_mib": 12288,
-                "vram_fixed_bytes": 1000,
-                "vram_headroom_bytes": 100,
-                "prefill_chunk": 512,
-                "engram_gather_placement": "host",
-                "gpu_ops": ["gemv"],
-                "cpu_ops": ["engram"]
             },
             "offload": {
                 "requested_mode": "auto",
@@ -1882,18 +1595,8 @@ mod slot_tests {
         assert_eq!(body["qwen4exp"]["hidden_size"], 4096);
         assert_eq!(body["qwen4exp"]["gpu"]["backend"], "wgpu hybrid");
         assert_eq!(body["qwen4exp"]["gpu"]["configured_capacity"], 64);
-        assert_eq!(body["mimo2"]["hidden_size"], 4096);
-        assert_eq!(body["mimo2_gpu"]["backend"], "hybrid");
-        assert_eq!(body["mimo2_gpu"]["gpu_layers"], 47);
-        assert_eq!(body["minimaxm3"]["hidden"], 4096);
         assert_eq!(body["muse_glimmer"]["layers"], 52);
         assert_eq!(body["muse_glimmer"]["gpu"]["backend"], "hybrid");
-        assert_eq!(body["glm5_next"]["hidden_size"], 4096);
-        assert_eq!(body["deepseek_v41"]["hidden_size"], 5120);
-        assert_eq!(
-            body["deepseek_v41_gpu"]["backend"],
-            "gpu (deepseek_v41 hybrid)"
-        );
         assert_eq!(body["offload"]["architecture"], "llama");
         assert_eq!(body["offload"]["resolved_mode"], "cpu+gpu");
         assert_eq!(body["offload"]["estimate"]["bound"], "ram");

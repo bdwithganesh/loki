@@ -65,7 +65,7 @@ Files changed:
 - `crates/loki-gguf/tests/simd_env.rs` (new): subprocess-isolated `LOKI_SIMD` env tests.
 - `crates/loki-engine/src/forward.rs`: `dot_f32_row_avx512` for the dense batched prefill
   dequantize-once path, pure backend selector, AVX-512 parity/selector tests.
-- `Cargo.toml`, `docs/PACKAGING.md`, `README.md`, `docs/PORTING.md`, `docs/ROADMAP_MODELS.md`:
+- `Cargo.toml`, `docs/PACKAGING.md`, `README.md`, `docs/PORTING.md`:
   MSRV 1.89 and AVX-512 documentation/benchmarks.
 
 ## Kernel design

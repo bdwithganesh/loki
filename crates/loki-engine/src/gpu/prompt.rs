@@ -714,7 +714,7 @@ pub(super) mod tests {
         let mut add = |name: &str, dims: &[usize], mean: f32, spread: f32| {
             seed += 1;
             let count = dims.iter().product();
-            let values: Vec<f32> = crate::gpu_stream::tests::noise(seed, count)
+            let values: Vec<f32> = crate::on_demand::tests::noise(seed, count)
                 .iter()
                 .map(|v| mean + spread * v)
                 .collect();
@@ -884,7 +884,7 @@ pub(super) mod tests {
                 let logits = long.prefill_tokens(&tokens[from..to], from, true).unwrap();
                 assert!(matches!(
                     *long.long_prompt.lock().unwrap(),
-                    crate::gpu_stream::OnDemand::Ready(_)
+                    crate::on_demand::OnDemand::Ready(_)
                 ));
                 check(&logits.unwrap(), &wanted[to - 1], to - 1);
             }

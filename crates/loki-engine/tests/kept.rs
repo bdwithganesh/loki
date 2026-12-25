@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use loki_engine::{
-    fixtures, DeepSeekLoadExtras, Device, DiskCache, Engine, EngineOptions, GenerateRequest,
-    GenerationOutput, GpuLayers, LogprobsConfig, SamplingParams,
+    fixtures, Device, DiskCache, Engine, EngineOptions, GenerateRequest, GenerationOutput,
+    GpuLayers, LogprobsConfig, SamplingParams,
 };
 
 #[derive(Default)]
@@ -18,7 +18,6 @@ struct Subject {
     device: Device,
     gpu_layers: GpuLayers,
     context: usize,
-    no_engram: bool,
 }
 
 struct Answer {
@@ -71,11 +70,7 @@ impl Subject {
             }),
             ..EngineOptions::default()
         };
-        let extras = DeepSeekLoadExtras {
-            no_engram: self.no_engram,
-            ..DeepSeekLoadExtras::default()
-        };
-        let engine = Engine::load_with_engram(&self.model, options, &extras).unwrap();
+        let engine = Engine::load(&self.model, options).unwrap();
         let warnings = &engine.info().warnings;
         assert!(!warnings.iter().any(|w| w.contains("disk")), "{warnings:?}");
         engine
@@ -197,7 +192,6 @@ fn tiny_models_read_once(device: Device, kinds: &[&str]) {
                 _ => GpuLayers::All,
             },
             context: 4096,
-            no_engram: true,
             mmproj: None,
         };
         let about = subject.load(None);
@@ -225,10 +219,8 @@ fn tiny_models_read_once(device: Device, kinds: &[&str]) {
 
 #[test]
 fn tiny_models_read_once_on_the_processor() {
-    let standard = ["llama", "qwen3", "qwen3moe"];
-    let own = ["minimaxm31_sakura", "muse-glimmer", "deepseek_v41"];
-    tiny_models_read_once(Device::Cpu, &standard);
-    tiny_models_read_once(Device::Cpu, &own);
+    let kinds = ["llama", "qwen3", "qwen3moe", "muse-glimmer"];
+    tiny_models_read_once(Device::Cpu, &kinds);
 }
 
 #[cfg(feature = "gpu")]
@@ -237,8 +229,7 @@ fn tiny_models_read_once_on_the_gpu() {
     if loki_engine::gpu::list_adapters().is_empty() {
         return;
     }
-    // The matrices of the tiny MiniMax are too small for the GPU.
-    let kinds = ["llama", "qwen3", "qwen3moe", "muse-glimmer", "deepseek_v41"];
+    let kinds = ["llama", "qwen3", "qwen3moe", "muse-glimmer"];
     tiny_models_read_once(Device::Gpu, &kinds);
 }
 

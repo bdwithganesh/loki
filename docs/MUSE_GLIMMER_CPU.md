@@ -230,9 +230,6 @@ caches and paging are not implemented for this backend and report
   paged KV flags, int8 KV, MoE cache/format/fast-path options and non-default
   GPU weight formats. Speculative options are accepted: the CPU runner implements
   prompt-lookup/draft verification while GPU/hybrid falls back to standard decode.
-  The CLI `--gpu-layers` CPU-only guard still rejects
-  `minimaxm31_sakura`, `glm5-next` and `deepseek_v41`; `muse-glimmer` (like
-  `mimo2`/`qwen4exp`) now passes explicit GPU-layer requests to the engine.
 - Slot snapshot save/restore returns clear unsupported errors on CPU, GPU and
   hybrid paths; speculative verification runs on CPU (GPU/hybrid fall back to
   standard decode).
@@ -284,9 +281,7 @@ Always-run tests (`cargo test --workspace`):
   retry schedule, Engine integration/labels/summary fields, serve `/props`
   layout, and an env-gated real-checkpoint GPU/CPU greedy + speed test. See
   [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md).
-- `loki-formats` inspect test reports `muse-glimmer` GGUF as loadable; CLI guard
-  unit test covers the CPU-only architectures (`minimaxm31_sakura`,
-  `glm5-next`, `deepseek_v41`) and accepts explicit GPU layers for `muse-glimmer`.
+- `loki-formats` inspect test reports `muse-glimmer` GGUF as loadable.
 - Hugging Face Muse-Glimmer synthesis/convert coverage lives in
   `crates/loki-formats/tests/muse_glimmer_hf.rs` (6 tests: metadata/tensor semantics,
   F32/BF16/F16 and PyTorch `.bin` round-trips, multimodal vision-tensor skipping,

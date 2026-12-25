@@ -4,10 +4,9 @@
 //! memory-light workspace tests. No real checkpoint weights or downloads are
 //! involved. The fixtures cover every supported architecture for header/CLI
 //! inspection and provide engine-loadable tiny models where the architecture's
-//! metadata contract is parameterized (dense, MoE, MiniMax-M3.1, Muse-Glimmer,
-//! DeepSeek-V4.1). Fixed-real-geometry adapters (`qwen4exp`, `mimo2`,
-//! `glm5-next`) use header-only fixtures for inspection/validation paths; full
-//! execution tests for those remain env-gated on real checkpoints.
+//! metadata contract is parameterized (dense, MoE, Muse-Glimmer). `qwen4exp` has a
+//! fixed real geometry and uses a header-only fixture for inspection/validation
+//! paths; full execution tests for it remain env-gated on real checkpoints.
 
 #![allow(clippy::needless_range_loop)]
 
@@ -22,16 +21,12 @@ pub const ALL_ARCHITECTURES: &[&str] = &[
     "qwen3moe",
     "mixtral",
     "qwen4exp",
-    "mimo2",
-    "minimaxm31_sakura",
-    "glm5-next",
-    "deepseek_v41",
     "muse-glimmer",
 ];
 
 /// Fixed-real-geometry adapters whose metadata validators require the real
 /// checkpoint constants (no tiny parameterized GGUF yet).
-pub const FIXED_GEOMETRY_ARCHITECTURES: &[&str] = &["qwen4exp", "mimo2", "glm5-next"];
+pub const FIXED_GEOMETRY_ARCHITECTURES: &[&str] = &["qwen4exp"];
 
 /// Architectures with an engine-loadable tiny fixture produced by this module.
 pub const ENGINE_TINY_ARCHITECTURES: &[&str] = &[
@@ -41,9 +36,7 @@ pub const ENGINE_TINY_ARCHITECTURES: &[&str] = &[
     "qwen3",
     "qwen3moe",
     "mixtral",
-    "minimaxm31_sakura",
     "muse-glimmer",
-    "deepseek_v41",
 ];
 
 fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -667,62 +660,6 @@ fn muse_gguf_bytes(spec: MuseTinySpec) -> Vec<u8> {
     b.build().expect("build tiny muse fixture")
 }
 
-// ---------------------------------------------------------------------------
-// DeepSeek-V4.1 tiny quant fixture (shared with engine unit tests).
-// ---------------------------------------------------------------------------
-
-#[path = "deepseek_v41/test_fixture.rs"]
-mod deepseek_fixture;
-
-/// Build byte-level token strings for the 61 non-special IDs (ids 3..=63) so
-/// the tiny DeepSeek fixture can actually tokenize ASCII prompts/templates.
-fn deepseek_byte_tokens() -> (Value, Value) {
-    let table = loki_tokenizer::gpt2_byte_to_unicode();
-    let mut bytes: Vec<u8> = (b'a'..=b'z').chain(b'A'..=b'Z').collect();
-    bytes.extend_from_slice(b" []{}\":,");
-    bytes.push(b'\n');
-    assert_eq!(bytes.len(), 61);
-    let mut tokens = vec![
-        Value::String("<bos>".into()),
-        Value::String("<eos>".into()),
-        Value::String("<pad>".into()),
-    ];
-    let mut types = vec![Value::I32(3), Value::I32(3), Value::I32(3)];
-    for b in bytes {
-        tokens.push(Value::String(table[b as usize].to_string()));
-        types.push(Value::I32(1));
-    }
-    (
-        Value::Array {
-            ty: 8,
-            values: tokens,
-        },
-        Value::Array {
-            ty: 5,
-            values: types,
-        },
-    )
-}
-
-/// Tiny quant-typed DeepSeek-V4.1 GGUF. Load via `--no-engram` (degraded) or
-/// with an Engram companion; the header/validation surface is fully exercised.
-/// The tokenizer metadata is overridden with ASCII byte tokens so CLI
-/// tokenize/chat/serve paths can encode real prompts on the tiny fixture.
-/// Uses the 256-wide block-aligned quantized fixture so CPU generation works.
-pub fn deepseek_v41_tiny_quant_gguf_bytes() -> Vec<u8> {
-    let (tokens, token_types) = deepseek_byte_tokens();
-    deepseek_fixture::gpu_quant_gguf_bytes_with_metadata(&[
-        ("tokenizer.ggml.tokens", tokens),
-        ("tokenizer.ggml.token_type", token_types),
-    ])
-}
-
-/// Tiny MetaMiniMax-M3.1 reference fixture bytes (committed under
-/// `tests/fixtures/minimaxm3_tiny.gguf`).
-pub fn minimaxm3_tiny_gguf_bytes() -> Vec<u8> {
-    include_bytes!("../tests/fixtures/minimaxm3_tiny.gguf").to_vec()
-}
-
 /// Header-only tiny GGUF for any supported architecture, with a valid tiny
 /// tokenizer and one F32 tensor. Suitable for `loki inspect` and option
 /// validation paths that reject before architecture metadata parsing.
@@ -744,9 +681,7 @@ pub fn engine_tiny_gguf_bytes(arch: &str) -> Option<Vec<u8>> {
     match arch {
         "llama" | "mistral" | "qwen2" | "qwen3" => dense_tiny_gguf_bytes(arch).ok(),
         "qwen3moe" | "mixtral" => moe_tiny_gguf_bytes(arch).ok(),
-        "minimaxm31_sakura" => Some(minimaxm3_tiny_gguf_bytes()),
         "muse-glimmer" => Some(muse_glimmer_tiny_gguf_bytes()),
-        "deepseek_v41" => Some(deepseek_v41_tiny_quant_gguf_bytes()),
         _ => None,
     }
 }

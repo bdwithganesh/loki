@@ -14,6 +14,34 @@ untied Q6_K head ~1.03 GiB, 52 decoder layers ~12.5 GiB) plus KV/scratch, so a
 on the GPU and the CPU runner executes the tail plus final norm/head. The pure CPU path is
 bit-identical to the previous release.
 
+## Guessing ahead with a draft model
+
+Every token needs all 14.5 GB of the weights, so the card cannot write more than about 49 tokens per
+second one by one. A DFlash-2 model guesses a block of tokens in one pass over its few layers, and the
+large model checks the whole block in one pass, for little more than the price of one token. It reads
+the hidden states of the large one, uses its output matrix, and never changes an answer: guesses that
+differ from what the large model would have chosen are thrown away, for sampled requests as well.
+
+Loki takes a DFlash-2 GGUF that lies beside the model file, or the one named with `--draft-model`.
+`--speculative off` goes without it. Tested with `DFlash2-Muse-Glimmer-1.5-30B-LowVRAM-L3.gguf`
+(0.9 GB) from [ARRANCORE/DFlash2-Muse-Glimmer-1.5-30B-LowVRAM](https://huggingface.co/ARRANCORE/DFlash2-Muse-Glimmer-1.5-30B-LowVRAM).
+
+Tokens per second on an RTX 4080 16 GB, for 300 tokens over the server:
+
+| | Code | Story | Explanation | Mathematics | JSON | Hindi | Rewriting | Mean |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| With the draft model | 66 | 38 | 46 | 72 | 85 | 52 | 96 | 65 |
+| Without | | | | | | | | 37 |
+
+- It needs the whole large model on the GPU. If layers run on the processor, Loki says so and
+  goes on without guesses.
+- It takes the memory of about two conversations: with it there is one at a time on 16 GB, without it
+  three.
+- Without a draft model, text that repeats an earlier passage is copied ahead and checked in the same
+  way.
+
+The code is in `gpu_draft.rs` and `lookahead.rs`.
+
 ## Coverage (what runs where)
 
 | Stage | GPU | CPU | Notes |
@@ -141,13 +169,9 @@ phase/layer/context, never an uncaptured-error panic.
 - Still rejected on both CPU and GPU paths: `--kv-type int8` (the runner keeps
   an f32 KV cache and reports `kv_type = "f32"`), paged KV
   (`--kv-page-dir*`), persistent prompt caches (`--prompt-cache-dir`),
-  DFlash2, MoE expert-cache/format/
+  MoE expert-cache/format/
   fast-path flags, slot snapshots (`POST /slots/{id}?action=save|restore`),
-  and non-GGUF HF mapping. Speculative options are
-  accepted on GPU/hybrid and fall back to standard decode (CPU implements them). `loki-cli` removed all
-  GPU-capable architectures (`qwen4exp`, `mimo2`, `muse-glimmer`, `deepseek_v41`,
-  `glm5-next`) from the explicit `--gpu-layers` guard; only `minimaxm31_sakura`
-  remains CPU-only.
+  and non-GGUF HF mapping. Guessing ahead is described [below](#guessing-ahead-with-a-draft-model).
 - `loki info` / `loki tokenize` keep their CPU validation-probe behavior
   (clear GPU-only flags, do not upload weights) and therefore report
   `backend = "cpu (muse-glimmer)"` with no `muse_glimmer.gpu` layout; `loki
@@ -328,8 +352,7 @@ Honest reading / roofline:
 
 - **Smaller budgets**: every layer that does not fit runs on the CPU and costs far more
   than on the GPU; a smaller `--ctx-size` frees KV memory for layers.
-- **Deferred features unchanged**: DFlash2 drafting,
-  speculative verification on the GPU, paged KV, slot snapshots/persistent prompt caches,
+- **Deferred features unchanged**: paged KV, slot snapshots/persistent prompt caches,
   int8/F16 KV, HF SafeTensors/PyTorch mapping and raw CLI/engine ATEM output
   parsing (serve-side ATEM output parsing is implemented) remain
   deferred/rejected. `loki info`/`tokenize` use the CPU validation probe

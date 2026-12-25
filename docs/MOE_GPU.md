@@ -30,8 +30,7 @@ backend with packed `f16`/`f32`/`q8_0` expert storage. Phase 2A adds raw GGML ex
 same gate/up type, any supported down type -
 e.g. Q4_K_M gate/up `Q4_K` + down `Q6_K`) copied verbatim from the GGUF mmap and decoded in
 dedicated WGSL kernels, selected with `--moe-expert-format auto|raw|f16|f32|q8_0` (default
-`auto`). The target large MoE checkpoints (DeepSeek / MiMo / MiniMax / GLM / Qwen4) are not
-downloaded yet; verification is against synthetic tiny MoE fixtures whose weights come from the
+`auto`). Verification is against synthetic tiny MoE fixtures whose weights come from the
 same GGUF builder/quantizers a real checkpoint uses. Everything below is explicit about what is
 implemented and what is **not** done yet.
 

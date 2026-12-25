@@ -419,8 +419,7 @@ Produced today: `<artifact>.sha256` files (integrity, not authenticity). For sig
   `loki` binary can run CPU-only without it; `libvulkan1` is a `.deb` Recommends); macOS uses
   Metal. `--device auto` falls back to CPU when GPU initialization fails.
 - **CPU portability:** the AVX2+FMA kernels are x86_64-only. Other hosts (non-AVX2 x86_64,
-  aarch64 Linux, Apple Silicon) use the existing portable scalar fallback. An optimized Apple
-  Silicon / NEON CPU path is an engine roadmap item tracked in `docs/ROADMAP_MODELS.md`; packaging
+  aarch64 Linux, Apple Silicon) use NEON kernels or the portable scalar fallback. Packaging
   only ships whatever binary Cargo builds for the runner.
 - **`loki-io` portability:** Windows keeps the unbuffered `FILE_FLAG_NO_BUFFERING` path; Unix and
   macOS use the std positional I/O fallback already implemented in `loki-io`. No packaging change

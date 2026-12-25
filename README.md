@@ -7,8 +7,8 @@
 
 ### Large language models on the computer you have
 
-A 35B model writes 157 tokens per second with one 16 GB graphics card.<br>
-Models of 150 to 200 GB run on a desktop. No Python, no CUDA toolkit, no cloud: one program in Rust.
+A 35B model reads 1,150 and writes 160 tokens per second with one 16 GB graphics card.<br>
+No Python, no CUDA toolkit, no cloud: one program in Rust.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-B4532A?style=flat-square)](Cargo.toml)
@@ -28,8 +28,8 @@ Models of 150 to 200 GB run on a desktop. No Python, no CUDA toolkit, no cloud: 
 
 ## Why Loki
 
-- **Big models on normal computers.** Graphics card, processor, main memory and SSD work on the same
-  answer, so a model may be larger than your card, and even larger than your memory.
+- **Good models on normal computers.** Loki concentrates on models under 100B. Graphics card, processor and main memory work on the same answer, so a model may
+  be larger than your card.
 - **Answers that were checked.** Numbers are computed by a program instead of guessed. Files, links,
   quotations and code are compared with what was really read, and what has no support is named.
 - **Nothing long is read twice.** The first request of a coding tool took 56.9 s to read. After a restart
@@ -59,8 +59,8 @@ rule of thumb:
 |---|---|---:|
 | Any, to try it out | `qwen3-0.6b` | 0.4 GB |
 | 8 GB of memory, or a card with 4 GB and more | `Qwen/Qwen3-8B-GGUF:Q4_K_M` | 5 GB |
+| A card with 16 GB | a GGUF of Muse-Glimmer 1.5 30B | 15 GB |
 | A card with 16 GB and 64 GB of memory | a GGUF of Qwen4-35B-A3B in Q4_K_M | 39 GB |
-| The same with a fast SSD, and patience | one of the [150 to 200 GB models](#models) | 148 GB and more |
 
 A model is a file, a folder, a Hugging Face repository like `owner/name:Q4_K_M`, or a name from
 `loki models`.
@@ -160,13 +160,12 @@ tested; [`docs/CODING_TOOLS.md`](docs/CODING_TOOLS.md) lists them.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
-  <img src="assets/speed-light.svg" alt="Answer speed in tokens per second: Qwen4-35B-A3B 157, Qwen3-8B 104, Muse-Glimmer 1.5 30B 33.7, MiMo-V2.6-Flash 10.1, GLM-5.3-Flash 9.2, DeepSeek-V4.1-Flash 9.0, MiniMax-M3.1-Flash 4.8" width="860">
+  <img src="assets/speed-light.svg" alt="Answer speed in tokens per second: Qwen3-0.6B 534, Qwen4-35B-A3B 162, Qwen3-8B 104, Muse-Glimmer 1.5 30B 42" width="860">
 </picture>
 
 Measured with `loki bench --prompt-tokens 1500 --max-tokens 200` (median of several runs) and default
 settings on a Ryzen 9 7950X, 96 GB DDR5-6000 and an RTX 4080 16 GB, Windows 11, Vulkan. A chat keeps
-what it has read, so the next message starts within a fraction of a second on the smaller models and
-after 3 to 6 seconds on the largest.
+what it has read, so the next message starts within a fraction of a second.
 
 <details>
 <summary><b>All numbers, also for reading the prompt</b></summary>
@@ -177,12 +176,11 @@ after 3 to 6 seconds on the largest.
 | Qwen2.5-0.5B Q4_K_M | 0.5 GB | GPU | 14,600 | 622 |
 | Qwen3-0.6B Q4_K_M | 0.4 GB | GPU | 12,300 | 534 |
 | Qwen3-8B Q4_K_M | 5 GB | GPU | 1,157 | 104 |
-| Muse-Glimmer 1.5 30B | 15 GB | GPU | 281 | 33.7 |
-| Qwen4-35B-A3B Q4_K_M | 39 GB | GPU + RAM | 336 | 157 |
-| MiMo-V2.6-Flash Q3_K_M | 152 GB | GPU + RAM + SSD | 177 | 10.1 |
-| GLM-5.3-Flash Q3_K_XL | 148 GB | GPU + RAM + SSD | 170 | 9.2 |
-| DeepSeek-V4.1-Flash | 148 GB | GPU + RAM + SSD | 99 | 9.0 |
-| MiniMax-M3.1-Flash Q3_K_M | 204 GB | GPU + RAM + SSD | 155 | 4.8 |
+| Muse-Glimmer 1.5 30B, with its draft model | 16 GB | GPU | 331 | 42 |
+| Qwen4-35B-A3B Q4_K_M | 39 GB | GPU + RAM | 1,157 | 162 |
+
+This text is a story, which is hard to guess ahead. Over seven kinds of text, code and JSON among them,
+Qwen4 writes 180 tokens per second on average and Muse-Glimmer 65.
 
 </details>
 
@@ -204,12 +202,11 @@ How these numbers come about and what bounds them is in [`docs/PERFORMANCE.md`](
 
 | You have | What to expect |
 |---|---|
-| No graphics card | Everything runs on the processor, with kernels for AVX-512, AVX2 and ARM, and plain Rust for the rest. An 8B model needs about 6 GB of free memory. The largest models run too, but slowly. |
+| No graphics card | Everything runs on the processor, with kernels for AVX-512, AVX2 and ARM, and plain Rust for the rest. An 8B model needs about 6 GB of free memory. |
 | A graphics unit inside the processor | Loki measures it against the cores once and takes whichever is faster. |
 | A card with 4 to 6 GB | An 8B model is divided between card and processor: 23 tokens/s with 4 GB of video memory and 41 with 5.5 GB, measured with that limit on the RTX 4080. |
 | A card with 8 to 12 GB | 8B models run completely on the card, with room for a long context. |
 | A card with 16 GB | 30B dense models, and 35B mixture-of-experts models with their experts in main memory. |
-| The same with 64 GB or more RAM and a fast SSD | Mixture-of-experts models larger than all of your memory. |
 
 Loki talks to the card through Vulkan or Metal, whoever made it; standard models also run on
 Direct3D 12. It is developed on Windows 11 with an NVIDIA card. The test suite has also passed on
@@ -224,10 +221,10 @@ Linux (x64 and ARM64, on the processor) and on macOS (Apple silicon, on its GPU)
 | Mixtral, Qwen3-MoE | every size | |
 | Qwen4 | Qwen4-35B-A3B, with next-token prediction | yes |
 | Muse-Glimmer | 1.5 30B | yes |
-| GLM | GLM-5.3-Flash | yes |
-| MiMo | MiMo-V2.6-Flash | yes |
-| MiniMax | MiniMax-M3.1-Flash | yes |
-| DeepSeek | DeepSeek-V4.1-Flash-1214 | yes |
+
+**Models of 150 GB and more** have a program of their own,
+[loki-big-moe](https://github.com/bdwithganesh/loki-big-moe): GLM-5.3-Flash, MiMo-V2.6-Flash, MiniMax-M3.1-Flash and DeepSeek-V4.1-Flash,
+divided between graphics card, memory and SSD. It shares its core with this one.
 
 34 quantization types of GGUF work on the processor, SafeTensors and PyTorch files load as well, and
 Loki converts between them (`loki quantize`, `loki convert`). `loki inspect FILE` tells you whether a
@@ -284,24 +281,24 @@ flowchart LR
 
 - **Weights stay as they are.** The GPU reads the quantized weights of the file directly, so a model
   needs about as much video memory as its file is large. What does not fit is divided: the parts that
-  every token needs on the card, experts in memory and on the SSD.
-- **Long contexts by default.** The six large models start with everything they were trained for, up
+  every token needs on the card, experts and further layers in memory.
+- **Long contexts by default.** Qwen4 and Muse-Glimmer start with everything they were trained for, up
   to 1,048,576 tokens. The cache grows with the conversation, so a short chat does not pay for it. See
   [`docs/LONG_CONTEXT.md`](docs/LONG_CONTEXT.md).
 - **Several people at once.** Small models answer several requests in one batch, large ones take
   turns, and further requests wait in line.
 - **Memory that is really free.** Loki asks the driver how much video memory it may use. A
   conversation that does not fit ends with a clear error, and the server keeps running.
-- **Next-token prediction and speculation.** Qwen4 drafts tokens with its own prediction block. Other
-  models can use a draft model or the text of the prompt. The answers are the same with and without.
+- **Next-token prediction and speculation.** Qwen4 drafts tokens with its own prediction block, and
+  Muse-Glimmer with a [small model beside it](docs/MUSE_GLIMMER_GPU.md#guessing-ahead-with-a-draft-model).
+  Others can use a draft model or the text of the prompt. The answers are the same with and without.
 - **Structured output.** JSON schemas are enforced while the model writes, not checked afterwards.
 
 ## Limits
 
-- The largest models are bound by how fast main memory and the SSD deliver weights. No software makes
-  a 150 GB model answer at 200 tokens per second on a desktop;
+- A model cannot write faster than the memory delivers its weights, except by guessing ahead;
   [`docs/DECODE_PERFORMANCE.md`](docs/DECODE_PERFORMANCE.md) does the arithmetic.
-- Large models have been tested on an NVIDIA card only. Other GPUs run the test suite or small models
+- Qwen4 and Muse-Glimmer have been tested on an NVIDIA card only. Other GPUs run the test suite or small models
   so far; [`docs/LIMITS.md`](docs/LIMITS.md) lists what was checked where.
 - Loki uses one GPU. Several cards in one computer are not combined.
 - Llama, Mistral, Qwen2 and Qwen3 have a cache of a fixed size. It is as long as fits into spare memory
@@ -364,7 +361,8 @@ Loki has the [MIT license](LICENSE), so yes. The models have licenses of their o
 | [Architecture](docs/ARCHITECTURE.md) | how the code is organized |
 | [Engine notes](docs/ENGINE_NOTES.md) | the details of every part |
 
-Each of the large models has a page of its own for the CPU and the GPU in [`docs/`](docs/). The
+Qwen4 ([GPU](docs/QWEN4EXP_GPU.md), [CPU](docs/QWEN4EXP_CPU.md)) and Muse-Glimmer
+([GPU](docs/MUSE_GLIMMER_GPU.md), [CPU](docs/MUSE_GLIMMER_CPU.md)) have pages of their own. The
 [changelog](CHANGELOG.md) lists what is new. Loki is younger than 1.0, so options may still change.
 
 ## Take part

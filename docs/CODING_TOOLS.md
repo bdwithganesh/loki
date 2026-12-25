@@ -120,8 +120,7 @@ place is not mistaken for it. A chat in which Qwen4 drew a chart, looked at it a
 12,414 tokens at its end. It read 11,831, where it had read 49,094 for a chat of about 10,000 before.
 
 The answers are the same with and without the cache. For Qwen3, Qwen4 and Muse this was compared
-token by token, for Qwen4, Muse and MiMo with images as well. Models that work partly on the
-processor, like MiMo, give slightly different numbers from run to run, with the cache or without.
+token by token, for Qwen4 and Muse with images as well.
 
 - `--disk-cache-mib N` sets the size on the disk, 0 switches it off. The state of 16,500 tokens of
   Qwen4 takes about 640 MB.

@@ -10,7 +10,6 @@ mod cpu_attention;
 mod cpu_moe;
 mod cpu_products;
 mod cpu_vector;
-pub mod deepseek_v41;
 pub mod dense_tier;
 pub mod disk_stream;
 pub mod expert_tier;
@@ -18,13 +17,10 @@ pub mod expert_tier;
 pub mod fixtures;
 pub mod forward;
 pub mod generate;
-pub mod glm5_next;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "gpu")]
 mod gpu_attention;
-#[cfg(feature = "gpu")]
-mod gpu_awake;
 #[cfg(feature = "gpu")]
 mod gpu_checkpoint;
 #[cfg(feature = "gpu")]
@@ -44,22 +40,15 @@ mod gpu_layers;
 #[cfg(feature = "gpu")]
 pub mod gpu_lru;
 #[cfg(feature = "gpu")]
-mod gpu_mapped;
-#[cfg(feature = "gpu")]
 pub mod gpu_memory;
-#[cfg(feature = "gpu")]
-mod gpu_stream;
 pub mod grammar;
 pub mod host_cache;
-mod host_experts;
 mod keeps;
 mod kept;
 mod kv_page;
 pub mod lookahead;
 mod math_ops;
 mod matmul;
-pub mod mimo2;
-pub mod minimaxm3;
 mod moe;
 mod moe_cache;
 pub mod moe_perf;
@@ -67,6 +56,8 @@ pub mod moe_perf;
 mod moe_upload;
 pub mod muse_glimmer;
 pub mod offload;
+#[cfg(feature = "gpu")]
+mod on_demand;
 #[cfg(feature = "gpu")]
 pub mod page_cache;
 mod par;
@@ -105,9 +96,6 @@ pub use config::{
     kv_cache_bytes, Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat,
     MoeFastPath, RopeScaling, SUPPORTED_ARCHITECTURES,
 };
-pub use deepseek_v41::{
-    DeepSeekV41Config, DeepSeekV41GpuSummary, DeepSeekV41Runner, DeepSeekV41Summary, EngramTable,
-};
 pub use dense_tier::{DenseHostTier, DenseTierStats};
 pub use disk_stream::{
     write_record_file, DiskStreamError, PrefetchRing, PrefetchStats, PrefetchedRecord, RecordStore,
@@ -119,13 +107,9 @@ pub use expert_tier::{
 };
 pub use forward::{KvCache, Runner};
 pub use generate::{
-    is_own_architecture, validate_deepseek_v41_options, validate_glm5_next_options,
-    validate_mimo2_options, validate_minimaxm3_options, validate_muse_options,
-    validate_qwen4exp_options, DeepSeekLoadExtras, DiskCache, Engine, EngineOptions, FinishReason,
-    GenerateRequest, GenerationOutput, GenerationStats, LogprobsConfig, ModelInfo, SlotStatus,
-    StreamEvent, TokenLogprobEntry, TokenLogprobTop, DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB,
-    DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB, DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS,
-    DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK,
+    is_own_architecture, validate_muse_options, validate_qwen4exp_options, DiskCache, Engine,
+    EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
+    LogprobsConfig, ModelInfo, SlotStatus, StreamEvent, TokenLogprobEntry, TokenLogprobTop,
 };
 #[cfg(feature = "gpu")]
 pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, LruView};
@@ -192,7 +176,7 @@ pub enum EngineError {
     Tokenizer(#[from] loki_tokenizer::TokenizerError),
     #[error("quantization error: {0}")]
     Quant(#[from] loki_gguf::quant::QuantError),
-    #[error("unsupported model architecture '{0}' (supported: llama, mistral, qwen2, qwen3, qwen3moe, mixtral, qwen4exp, mimo2, minimaxm31_sakura, glm5-next, deepseek_v41, muse-glimmer; run `loki inspect <path>` for format status)")]
+    #[error("unsupported model architecture '{0}' (supported: {supported}; run `loki inspect <path>` for format status)", supported = loki_formats::programs::ARCHITECTURES.join(", "))]
     UnsupportedArchitecture(String),
     #[error("unsupported model feature: {0}")]
     UnsupportedFeature(String),

@@ -1075,7 +1075,7 @@ fn largest(values: &[f32], count: usize) -> Vec<u32> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::gpu_stream::tests::noise;
+    use crate::on_demand::tests::noise;
     use half::f16;
     use loki_gguf::{GgmlType, GgufBuilder};
 

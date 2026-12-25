@@ -27,9 +27,9 @@ use crate::forward::build_rope_freqs;
 use crate::gpu_attention;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_memory::WeightBuffer;
-use crate::gpu_stream::OnDemand;
 use crate::keeps::{InVram, Marks, Rows};
 use crate::kv_page::{KvPagingRequest, KvPagingStats, RestoreKvFailure};
+use crate::on_demand::OnDemand;
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model};
 use crate::EngineError;
 
@@ -44,43 +44,6 @@ mod stored;
 use moe_gpu::{GpuMoe, MoeRunnerState};
 #[cfg(test)]
 pub(crate) use moe_gpu::{GPU_MOE_TEST_LOCK, TEST_UPLOAD_RING_DISABLED};
-
-/// Workgroup widths of the four-row dense kernels.
-pub(crate) const GEMV4_LANES: [usize; 3] = [32, 64, 128];
-/// Invocations per dispatch needed to keep a large GPU busy.
-const GEMV4_FILL: usize = 65_536;
-
-/// Index into [`GEMV4_LANES`] for a projection: few rows need wide workgroups.
-pub(crate) fn gemv4_width(rows: usize) -> usize {
-    GEMV4_LANES
-        .iter()
-        .position(|lanes| rows / 4 * lanes >= GEMV4_FILL)
-        .unwrap_or(GEMV4_LANES.len() - 1)
-}
-
-/// Whether a projection fits the four-row kernels of `quant_gemv4.wgsl`.
-/// Callers check the block size of the weight type.
-pub(crate) fn fits_gemv4(rows: usize, cols: usize, offsets: [u32; 2]) -> bool {
-    rows % 4 == 0 && cols % 64 == 0 && offsets.iter().all(|offset| offset % 4 == 0)
-}
-
-/// `quant_gemv4.wgsl` with a `gemv4_<kind>_<lanes>` entry per kind and width.
-pub(crate) fn quant_gemv4_source(kinds: &[&str]) -> String {
-    let (common, template) = include_str!("shaders/quant_gemv4.wgsl")
-        .split_once("// ==== LANES kernels ====")
-        .expect("quant_gemv4.wgsl has a LANES section");
-    let mut out = format!("{QUANT_SEGMENTS_WGSL}{common}");
-    for kind in kinds {
-        for lanes in GEMV4_LANES {
-            out.push_str(
-                &template
-                    .replace("KIND", kind)
-                    .replace("LANES", &lanes.to_string()),
-            );
-        }
-    }
-    out
-}
 
 /// Dot-product decoders shared by the raw quantized-weight kernels; prepended to
 /// shaders that declare the weight binding `B0`.

@@ -1,7 +1,7 @@
 //! Cross-architecture compatibility matrix for the `loki` CLI.
 //!
 //! Every supported architecture is exercised with tiny synthetic fixtures
-//! (`loki_engine::fixtures`, tiny committed MiniMax-M3 fixture, header-only
+//! (`loki_engine::fixtures`, header-only
 //! fixed-geometry fixtures) for `inspect`, `info`, `tokenize`, chat/`run`,
 //! `bench`, deferred-option rejection and `convert` applicability. No real
 //! checkpoints or network access are required; fixtures are a few hundred KiB
@@ -78,18 +78,13 @@ fn write_bytes(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-fn common_args(arch: &str) -> Vec<String> {
-    let mut args = vec![
+fn common_args() -> Vec<String> {
+    let args = vec![
         "--device".to_string(),
         "cpu".to_string(),
         "--gpu-layers".to_string(),
         "0".to_string(),
     ];
-    if arch == "deepseek_v41" {
-        // Tiny DeepSeek fixture has no companion table; degraded mode skips
-        // companion resolution explicitly.
-        args.push("--no-engram".to_string());
-    }
     args
 }
 
@@ -125,14 +120,20 @@ fn inspect_all_supported_architectures_reports_consistent_metadata() {
         assert!(text.contains("Loadable: yes"), "{arch}: {text}");
     }
 
-    // Committed tiny MiniMax fixture stays loadable and reports its known
-    // architecture through the same inspect path.
-    let minimax = dir.join("minimax.gguf");
-    fs::write(&minimax, fixtures::minimaxm3_tiny_gguf_bytes()).unwrap();
-    let v = json_out(&run(&["inspect", minimax.to_str().unwrap(), "--json"]).stdout);
-    assert_eq!(v["architecture"], "minimaxm31_sakura");
-    assert_eq!(v["loadable"], true);
-    assert_eq!(v["tensor_count"], 38);
+    // Models of the other program: the hint says where it is.
+    let path = write_bytes(
+        &dir,
+        "glm.gguf",
+        &fixtures::header_only_gguf_bytes("glm5-next"),
+    );
+    let v = json_out(&run(&["inspect", path.to_str().unwrap(), "--json"]).stdout);
+    assert_eq!(v["architecture"], "glm5-next");
+    assert_eq!(v["loadable"], false);
+    let hint = v["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("GLM-5.3-Flash") && hint.contains("loki-big-moe"),
+        "{hint}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -153,13 +154,7 @@ fn inspect_and_info_reject_malformed_or_unsupported_inputs_cleanly() {
     let hint = v["hint"].as_str().expect("unsupported arch hint");
     assert!(hint.contains("unsupported_test_arch"), "{hint}");
     // The hint advertises every supported adapter.
-    for arch in [
-        "llama",
-        "qwen4exp",
-        "minimaxm31_sakura",
-        "deepseek_v41",
-        "muse-glimmer",
-    ] {
+    for arch in ["llama", "qwen4exp", "muse-glimmer"] {
         assert!(hint.contains(arch), "hint missing {arch}: {hint}");
     }
 
@@ -208,7 +203,7 @@ fn engine_tiny_models_run_full_cli_matrix() {
         let model = path.to_str().unwrap();
 
         // --- info ---
-        let mut args = common_args(arch);
+        let mut args = common_args();
         args.extend(["info".into(), model.into()]);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let info = json_out(&run(&arg_refs).stdout);
@@ -226,27 +221,10 @@ fn engine_tiny_models_run_full_cli_matrix() {
             "{arch}"
         );
         match *arch {
-            "minimaxm31_sakura" => {
-                assert_eq!(info["kv_type"], "f16", "{arch}");
-                assert!(info["minimaxm3"].is_object(), "{arch}");
-                assert!(info.get("offload").is_none(), "{arch}: {info}");
-            }
             "muse-glimmer" => {
                 assert_eq!(info["kv_type"], "f32", "{arch}");
                 assert!(info["muse_glimmer"].is_object(), "{arch}");
                 assert!(info.get("offload").is_none(), "{arch}: {info}");
-            }
-            "deepseek_v41" => {
-                assert_eq!(info["kv_type"], "f32", "{arch}");
-                assert!(info["deepseek_v41"].is_object(), "{arch}");
-                assert!(info.get("offload").is_none(), "{arch}: {info}");
-                let warnings = info["warnings"].as_array().unwrap();
-                assert!(
-                    warnings
-                        .iter()
-                        .any(|w| w.as_str().unwrap_or("").contains("Engram")),
-                    "{arch}: warnings {warnings:?}"
-                );
             }
             _ => {
                 assert_eq!(info["kv_type"], "f16", "{arch}");
@@ -255,7 +233,7 @@ fn engine_tiny_models_run_full_cli_matrix() {
         }
 
         // --- tokenize ---
-        let mut args = common_args(arch);
+        let mut args = common_args();
         args.extend([
             "tokenize".into(),
             model.into(),
@@ -270,7 +248,7 @@ fn engine_tiny_models_run_full_cli_matrix() {
         assert!(tokens.iter().all(|v| v.is_u64()), "{arch}: {tokens:?}");
 
         // --- chat rendering + run (--messages goes through the template) ---
-        let mut args = common_args(arch);
+        let mut args = common_args();
         args.extend([
             "run".into(),
             model.into(),
@@ -281,10 +259,6 @@ fn engine_tiny_models_run_full_cli_matrix() {
             "--temperature".into(),
             "0".into(),
         ]);
-        if *arch == "minimaxm31_sakura" {
-            // The embedded MiniMax chat template renders a long prompt.
-            args.extend(["--ctx-size".into(), "4096".into()]);
-        }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = run(&arg_refs);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -294,7 +268,7 @@ fn engine_tiny_models_run_full_cli_matrix() {
         );
 
         // --- bench (JSON) ---
-        let mut args = common_args(arch);
+        let mut args = common_args();
         args.extend([
             "bench".into(),
             model.into(),
@@ -385,21 +359,17 @@ fn fixed_geometry_architectures_report_clear_errors_and_reject_deferred_options(
 #[test]
 fn layer_requests_and_info_validation_are_consistent() {
     let dir = temp_dir("layer-requests");
-    let minimax = write_bytes(&dir, "minimax.gguf", &fixtures::minimaxm3_tiny_gguf_bytes());
-    let model = minimax.to_str().unwrap();
+    let muse = write_bytes(&dir, "muse.gguf", &fixtures::muse_glimmer_tiny_gguf_bytes());
+    let model = muse.to_str().unwrap();
 
-    // MiniMax keeps all dense weights on one device: a layer split and the
-    // automatic planner are rejected with the architecture name.
-    for layers in ["1", "4", "auto"] {
-        let stderr = run_fail(&["--gpu-layers", layers, "run", model, "--prompt", "Hi"]);
-        assert!(stderr.contains("minimaxm31_sakura"), "{layers}: {stderr}");
-    }
     // Omitted layers and explicit 0 succeed.
     let v = json_out(&run(&["--device", "cpu", "info", model]).stdout);
-    assert_eq!(v["architecture"], "minimaxm31_sakura");
-    assert_eq!(v["kv_type"], "f16");
+    assert_eq!(v["architecture"], "muse-glimmer");
+    assert_eq!(v["kv_type"], "f32");
+    let backend = v["backend"].clone();
+    assert!(backend.as_str().unwrap().starts_with("cpu"), "{backend}");
     let v = json_out(&run(&["--device", "cpu", "--gpu-layers", "0", "info", model]).stdout);
-    assert_eq!(v["backend"], "cpu (minimaxm3)");
+    assert_eq!(v["backend"], backend);
 
     // `loki info` validates on CPU: a GPU device/budget/format request does not
     // break metadata reporting, and unsupported GPU-cache flags are cleared.
@@ -418,47 +388,20 @@ fn layer_requests_and_info_validation_are_consistent() {
         ])
         .stdout,
     );
-    assert_eq!(v["architecture"], "minimaxm31_sakura");
-    assert_eq!(v["backend"], "cpu (minimaxm3)");
-    assert_eq!(v["kv_type"], "f16");
+    assert_eq!(v["architecture"], "muse-glimmer");
+    assert_eq!(v["backend"], backend);
 
-    // `--device gpu` cannot be combined with a CPU-only layer request, and int8
-    // KV is rejected for minimax.
-    let stderr = run_fail(&[
-        "--device",
-        "gpu",
-        "--gpu-layers",
-        "0",
-        "run",
-        model,
-        "--prompt",
-        "Hi",
-        "--max-tokens",
-        "1",
-    ]);
-    assert!(stderr.contains("conflicts with"), "{stderr}");
+    // int8 KV is rejected for Muse-Glimmer.
     let stderr = run_fail(&["--kv-type", "int8", "info", model]);
     assert!(
-        stderr.contains("minimaxm31_sakura")
-            && stderr.contains("int8 KV option is not implemented"),
+        stderr.contains("muse-glimmer") && stderr.contains("int8"),
         "{stderr}"
     );
 
     // GPU-capable dedicated architectures accept explicit `--gpu-layers`
     // through the CLI guard (validated by the engine, not misclassified as
     // CPU-only).
-    let muse = write_bytes(&dir, "muse.gguf", &fixtures::muse_glimmer_tiny_gguf_bytes());
-    let v = json_out(
-        &run(&[
-            "--device",
-            "cpu",
-            "--gpu-layers",
-            "1",
-            "info",
-            muse.to_str().unwrap(),
-        ])
-        .stdout,
-    );
+    let v = json_out(&run(&["--device", "cpu", "--gpu-layers", "1", "info", model]).stdout);
     assert_eq!(v["architecture"], "muse-glimmer");
 
     let _ = fs::remove_dir_all(&dir);

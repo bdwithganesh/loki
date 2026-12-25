@@ -26,7 +26,7 @@ screen. On Windows the script stops at the first error of a display driver.
 
 The tests use tiny models that they make themselves, so nothing is downloaded. GPU tests run on
 the best GPU they find and are skipped without one. Tests with real models only run if you name
-one, for example with `LOKI_MIMO2_MODEL`.
+one, for example with `LOKI_MUSE_GLIMMER_MODEL`.
 
 Useful while testing:
 

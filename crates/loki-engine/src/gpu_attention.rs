@@ -118,7 +118,7 @@ pub(crate) fn part_floats(head: usize, heads: usize, positions: usize) -> usize 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu_stream::tests::noise;
+    use crate::on_demand::tests::noise;
     use half::f16;
     use wgpu::util::DeviceExt;
 

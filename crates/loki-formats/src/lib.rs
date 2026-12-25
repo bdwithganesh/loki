@@ -32,6 +32,7 @@ pub mod legacy_v3_vision;
 pub mod memory;
 pub mod onnx;
 pub mod pickle;
+pub mod programs;
 pub mod safetensors;
 pub mod synthesize;
 pub mod torch_bin;

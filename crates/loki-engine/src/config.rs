@@ -238,7 +238,7 @@ pub enum KvCacheType {
     /// scale per token per KV head: roughly half the memory of f16.
     Int8,
     /// Unpacked f32 values (4 bytes per value), used internally by the
-    /// dedicated `qwen4exp` and `mimo2` CPU runners. Not a selectable
+    /// dedicated `qwen4exp` CPU runner. Not a selectable
     /// dense/GPU KV format (`--kv-type` still accepts only `f16`/`int8`).
     F32,
 }
@@ -498,7 +498,7 @@ impl ModelConfig {
             }
             KvCacheType::F32 => {
                 return Err(format!(
-                    "GPU f32 KV cache is not supported, but '{}' requested it; use --kv-type f16|int8 or the dedicated qwen4exp/mimo2 CPU backends",
+                    "GPU f32 KV cache is not supported, but '{}' requested it; use --kv-type f16|int8 or the dedicated qwen4exp CPU backend",
                     self.name
                 ));
             }

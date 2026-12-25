@@ -9,8 +9,7 @@ estimates, measured results, and honest limits.
 Related docs: [MOE_GPU.md](MOE_GPU.md) (GPU MoE caches/upload rings),
 [PAGED_KV.md](PAGED_KV.md) (GPU paged KV disk tier),
 [NATIVE_IO.md](NATIVE_IO.md) (overlapped/IOCP I/O), [MOE_CPU.md](MOE_CPU.md),
-[CPU_AVX512.md](CPU_AVX512.md), [STORAGE_KINGSTON_GEN5.md](STORAGE_KINGSTON_GEN5.md),
-[RESEARCH_TRILLION_SCALE.md](RESEARCH_TRILLION_SCALE.md).
+[CPU_AVX512.md](CPU_AVX512.md), [STORAGE_KINGSTON_GEN5.md](STORAGE_KINGSTON_GEN5.md).
 
 ## 1. What was added
 
@@ -86,14 +85,11 @@ with RAM up to the hard caps (16 GiB normal / 2 GiB low-memory auto).
 | `gpu+disk` | MoE: optional host LRU (default auto; set `--moe-host-cache-mib 0` for pure streaming) + prefetch staging (`slots × record_bytes`, typically ≤ 4 MiB–tens of MiB). Dense paged KV: small host pool/staging | VRAM: dense weights+head+scratch or MoE non-expert+KV+scratch+min 2 expert slots; leftover VRAM is the hot-expert pool. Disk: `--moe-expert-dir` pack (size `4096 + n_layer × n_expert × record_bytes`, records block-aligned) or `--kv-page-dir` KV capacity. |
 | `cpu+disk` | Working buffers + optional host LRU (auto default 1.5 GiB on 12 GB normal / 768 MiB low-memory, or explicit) + staging ring (`slots × record_bytes`) | VRAM: none. Disk: quantized GGUF + expert pack (dense uses mmap/OS cache). |
 
-Dedicated backends (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`,
-`muse-glimmer`, `deepseek_v41`) keep their own options and reject the new
-fullstack offload flags with a clear error (glm5-next additionally accepts
-`--moe-host-cache-mib` as its GPU host-RAM expert-cache alias). All dedicated
+Dedicated backends (`qwen4exp`, `muse-glimmer`) keep their own options and reject the
+fullstack offload flags with a clear error. All dedicated
 backends report `ModelInfo.offload = None` rather than synthesizing a
 misleading generic advisory plan; their actual layout lives in
-`qwen4exp.gpu`, `mimo2_gpu`, `muse_glimmer.gpu`, `glm5_next.gpu` and
-`deepseek_v41_gpu` (or the CPU summary fields).
+`qwen4exp.gpu` and `muse_glimmer.gpu` (or the CPU summary fields).
 
 ## 3. Flags and budgets
 
@@ -102,7 +98,7 @@ misleading generic advisory plan; their actual layout lives in
 | `--offload-mode` | `LOKI_OFFLOAD_MODE` | `auto` | Tier mode above. |
 | `--vram-budget-mib` | `LOKI_VRAM_BUDGET_MIB` | `12288` in planner/auto | Existing VRAM budget (MiB, must be >= 1). Used by the planner and existing GPU planner. |
 | `--ram-budget-mib` | `LOKI_RAM_BUDGET_MIB` | unset | General host RAM tier budget (MiB, must be >= 1; explicit budgets are checked against the safe fraction of physical RAM). Also used as the expert cache budget when `--moe-host-cache-mib` is unset. For dense `gpu+ram`/`cpu+disk`/`cpu` with a budget it creates the explicit `DenseHostTier` LRU; `--low-memory` supplies an automatic default if unset in relevant modes. |
-| `--moe-host-cache-mib` | `LOKI_MOE_HOST_CACHE_MIB` | unset | Host RAM LRU cache budget for **standard llama-family MoE** routed experts (MiB; `0` disables caching; overrides `--ram-budget-mib` for the expert tier). Rejected on dense models. When unset and `--moe-expert-dir` or `--low-memory` is active, the RAM-aware automatic default applies (e.g. 1536 MiB normal / 768 MiB `--low-memory` on 12 GB RAM); explicit budgets are capped at 50% / 25% of physical RAM and claimed from the process-wide coordinator. Distinct from the pre-existing MiMo2-only `--host-expert-cache-mib` (`LOKI_HOST_EXPERT_CACHE_MIB`, GPU host packed-expert heap) and `--mimo2-prefill-chunk`; standard MoE rejects the MiMo2 flag and MiMo2 rejects the standard-MoE flags (each is validated by architecture, with reconciled 0/default/MAX semantics). |
+| `--moe-host-cache-mib` | `LOKI_MOE_HOST_CACHE_MIB` | unset | Host RAM LRU cache budget for **standard llama-family MoE** routed experts (MiB; `0` disables caching; overrides `--ram-budget-mib` for the expert tier). Rejected on dense models. When unset and `--moe-expert-dir` or `--low-memory` is active, the RAM-aware automatic default applies (e.g. 1536 MiB normal / 768 MiB `--low-memory` on 12 GB RAM); explicit budgets are capped at 50% / 25% of physical RAM and claimed from the process-wide coordinator. standard MoE rejects the MiMo2 flag and MiMo2 rejects the standard-MoE flags (each is validated by architecture, with reconciled 0/default/MAX semantics). |
 | `--moe-expert-dir` | `LOKI_MOE_EXPERT_DIR` | unset | Directory for the on-disk expert record pack `loki-experts.lokipack` (MoE only). GPU paths defer the pack build/open until first disk use; CPU paths build eagerly on load. Validated/reused afterwards. |
 | `--prefetch-slots` | `LOKI_PREFETCH_SLOTS` | `2` | Prefetch ring depth (2 = double-buffered, 3/4 = triple/quad-buffered staging). Values outside 2..=4 are rejected. |
 | `--low-memory` | `LOKI_LOW_MEMORY` | off | Low-memory profile: automatic host-cache default becomes `physical_RAM / 16` capped at 2 GiB (768 MiB on 12 GB), explicit host budgets are capped at 25% of physical RAM, and the process-wide host-tier cap is 25% of physical RAM (hard-capped at 32 GiB, same global ceiling as normal; normal profile caps at 50% of RAM). Keeps the default 2-slot prefetch ring. |
@@ -594,8 +590,7 @@ mechanics, not to predict real-model throughput.
   LRU shared across 2 slots, disk pack build/reload, zero-cache streaming,
   3-slot ring, greedy token equality with baseline in all modes, reconciled
   plan), `offload_policy_validation_reports_clear_errors` (dense/MoE conflicts,
-  impossible budgets, zero budgets, invalid prefetch, MiMo2-only host flag
-  rejected on standard MoE, missing-dir gpu+disk error, explicit CPU mode
+  impossible budgets, zero budgets, invalid prefetch, missing-dir gpu+disk error, explicit CPU mode
   override), `moe_gpu_modes_defer_pack_build_and_reconcile_plan_with_actual_backend`
   (full-GPU `cpu+gpu`/`gpu+ram` MoE carries the configured host/disk tier with
   deferred pack build and reconciled full-GPU plan),
@@ -613,13 +608,11 @@ mechanics, not to predict real-model throughput.
 * CLI tests: `offload_flags_parse_and_validate` (modes incl. `+`/`-`
   spellings, budgets, `--moe-host-cache-mib` `0`, prefetch slots 2..=4,
   `--low-memory`, invalid values) and the global help/flag test covers
-  `--host-expert-cache-mib` (MiMo2), `--moe-host-cache-mib` (standard MoE) and
+  `--moe-host-cache-mib` (standard MoE) and
   `--low-memory`.
 * Serve `/props` tests assert `offload.resolved_mode == "cpu"`, roofline
   numeric fields, absence of `offload_runtime` when no tier is active, and
   `dense_tier` presence/budget/enabled fields for an active dense host LRU.
-* Workspace `cargo test --workspace` (merged master c2bff82 + GLM-5 GPU audit): 1078 unit/integration + 2 doctests = **1080 passed**, 0 failed, 2 ignored helpers (engine 689 +1 ignored, CLI 27, formats 101, gguf 101 +1 ignored, tokenizer 16, registry 4, serve 66, io 74 +2 doctests); RTX 4080
-  default run zero GPU adapter skips; no-adapter run 1078 unit/integration + 2 doctests = 1080 passed, 0 failed, 2 ignored, **174** `skipping ...` lines (master 162 + 6 GLM-5 GPU kernel unit tests + 4 GPU integration tests + 2 env-gated real GPU tests).
 * Dense/paged regression hashes unchanged:
   `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` (dense
   32-token) and `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8`
@@ -629,9 +622,7 @@ mechanics, not to predict real-model throughput.
 
 * **GPU+disk MoE streaming coverage:** implemented for the standard
   llama-family MoE GPU engine (`qwen3moe`/`mixtral` tensor naming, standard
-  sparse routed experts); dedicated MoE backends (`qwen4exp`, `mimo2`,
-  `minimaxm31_sakura`, `glm5-next`, `deepseek_v41`, `muse-glimmer`) keep their
-  own caches. The GPU planner still reserves a hot-expert pool in leftover VRAM
+  sparse routed experts); dedicated MoE backends (`qwen4exp`) keep their own caches. The GPU planner still reserves a hot-expert pool in leftover VRAM
   and the analytic plan's host/disk attribution is a fractional approximation;
   post-load reconciliation replaces residency with actual pool/ring bytes.
   Startup/read-ahead currently prefetches per layer once routing is known (no
@@ -672,8 +663,7 @@ mechanics, not to predict real-model throughput.
   count, actual MoE pool/upload-ring bytes (including full-GPU actual pool
   residency) and any CPU fallback, and `executed = true`;
   dedicated-architecture plans stay `executed = false` as advisory
-  diagnostics, except dedicated GPU layout backends (`muse-glimmer`,
-  `deepseek_v41`, `glm5-next`) which report `ModelInfo.offload = None`.
+  diagnostics, except dedicated GPU layout backends (`qwen4exp`, `muse-glimmer`) which report `ModelInfo.offload = None`.
   `ModelInfo.backend` (startup logs, `loki info`, `/props`) reports the actual
   backend label. Host-RAM/disk attribution for GPU+disk MoE remains a
   fractional model rather than a trace of actual routing hit rates.

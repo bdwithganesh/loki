@@ -7,10 +7,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use loki_engine::{
-    validate_deepseek_v41_options, validate_glm5_next_options, validate_mimo2_options,
-    validate_minimaxm3_options, validate_muse_options, validate_qwen4exp_options, Device, Engine,
-    EngineError, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType, MoeExpertFormat,
-    MoeFastPath, SpeculativeMode,
+    validate_muse_options, validate_qwen4exp_options, Device, Engine, EngineError, EngineOptions,
+    GpuLayers, GpuWeightFormat, KvCacheType, MoeExpertFormat, SpeculativeMode,
 };
 use loki_formats::{inspect, FormatError};
 use loki_gguf::{GgufBuilder, Value};
@@ -88,10 +86,6 @@ fn inspect_reports_every_supported_architecture_loadable() {
         "qwen3moe",
         "mixtral",
         "qwen4exp",
-        "mimo2",
-        "minimaxm31_sakura",
-        "glm5-next",
-        "deepseek_v41",
         "muse-glimmer",
     ];
     for arch in archs {
@@ -225,13 +219,9 @@ fn base_cpu() -> EngineOptions {
 #[test]
 fn dedicated_option_validators_accept_defaults_and_reject_deferred_features() {
     type Validator = fn(&EngineOptions) -> Result<(), EngineError>;
-    let archs: [(&str, Validator); 6] = [
+    let archs: [(&str, Validator); 2] = [
         ("qwen4exp", validate_qwen4exp_options),
-        ("mimo2", validate_mimo2_options),
-        ("glm5-next", validate_glm5_next_options),
-        ("deepseek_v41", validate_deepseek_v41_options),
         ("muse-glimmer", validate_muse_options),
-        ("minimaxm31_sakura", validate_minimaxm3_options),
     ];
     for (arch, validate) in archs {
         // Default CPU options are valid for every dedicated backend.
@@ -273,33 +263,10 @@ fn dedicated_option_validators_accept_defaults_and_reject_deferred_features() {
         assert!(msg.contains("int8"), "{arch}: {msg}");
     }
 
-    // MiniMax keeps all dense weights on the GPU or none of them: a layer
-    // split and the automatic planner are rejected.
-    let mut o = base_cpu();
-    o.device = Device::Gpu;
-    assert!(validate_minimaxm3_options(&o)
-        .unwrap_err()
-        .to_string()
-        .contains("minimaxm31_sakura: --device gpu conflicts with --gpu-layers 0"));
-    for layers in [GpuLayers::Fixed(1), GpuLayers::Auto] {
-        let mut o = base_cpu();
-        o.gpu_layers = layers;
-        assert!(validate_minimaxm3_options(&o).is_err(), "{layers:?}");
-    }
-    for device in [Device::Auto, Device::Gpu] {
-        let mut o = base_cpu();
-        o.device = device;
-        o.gpu_layers = GpuLayers::All;
-        assert!(validate_minimaxm3_options(&o).is_ok(), "{device:?}");
-    }
-
     // CPU paths of GPU-capable dedicated adapters reject GPU-only budgets and
     // cache flags explicitly.
     for (arch, validate) in [
         ("qwen4exp", validate_qwen4exp_options as Validator),
-        ("mimo2", validate_mimo2_options),
-        ("glm5-next", validate_glm5_next_options),
-        ("deepseek_v41", validate_deepseek_v41_options),
         ("muse-glimmer", validate_muse_options),
     ] {
         let mut o = base_cpu();
@@ -337,77 +304,13 @@ fn dedicated_option_validators_accept_defaults_and_reject_deferred_features() {
     let mut o2 = o.clone();
     o2.vram_budget_mib = Some(0);
     assert!(validate_qwen4exp_options(&o2).is_err());
-
-    // mimo2: hybrid accepts all GPU options; packed formats/out-of-range chunks reject.
-    let mut o = base_cpu();
-    o.device = Device::Gpu;
-    o.gpu_layers = GpuLayers::All;
-    o.vram_budget_mib = Some(4096);
-    o.moe_expert_cache_mib = Some(1024);
-    o.host_expert_cache_mib = Some(2048);
-    o.mimo2_prefill_chunk = Some(8);
-    o.moe_expert_format = MoeExpertFormat::Raw;
-    o.moe_fast_path = MoeFastPath::Off;
-    assert!(validate_mimo2_options(&o).is_ok());
-    for mutate in [
-        (|o: &mut EngineOptions| o.moe_expert_format = MoeExpertFormat::F16)
-            as fn(&mut EngineOptions),
-        |o| o.mimo2_prefill_chunk = Some(0),
-        |o| o.mimo2_prefill_chunk = Some(loki_engine::mimo2::MAX_MIMO2_PREFILL_CHUNK + 1),
-        |o| o.gpu_layers = GpuLayers::Fixed(49),
-    ] {
-        let mut o2 = o.clone();
-        mutate(&mut o2);
-        assert!(validate_mimo2_options(&o2).is_err());
-    }
-
-    // glm5-next: accepts host cache via either flag when equal; rejects mismatch.
-    let mut o = base_cpu();
-    o.device = Device::Gpu;
-    o.gpu_layers = GpuLayers::All;
-    o.vram_budget_mib = Some(4096);
-    o.moe_expert_cache_mib = Some(1024);
-    o.host_expert_cache_mib = Some(2048);
-    o.moe_host_cache_mib = Some(2048);
-    o.moe_expert_format = MoeExpertFormat::Raw;
-    o.moe_fast_path = MoeFastPath::Off;
-    assert!(validate_glm5_next_options(&o).is_ok());
-    let mut o2 = o.clone();
-    o2.moe_host_cache_mib = Some(1024);
-    assert!(validate_glm5_next_options(&o2).is_err());
-    let mut o2 = o.clone();
-    o2.mimo2_prefill_chunk = Some(8);
-    assert!(validate_glm5_next_options(&o2).is_err());
-    let mut o2 = o.clone();
-    o2.moe_expert_format = MoeExpertFormat::Q8_0;
-    assert!(validate_glm5_next_options(&o2).is_err());
-
-    // deepseek_v41: hybrid accepts host cache and raw container experts.
-    let mut o = base_cpu();
-    o.device = Device::Gpu;
-    o.gpu_layers = GpuLayers::All;
-    o.vram_budget_mib = Some(4096);
-    o.host_expert_cache_mib = Some(2048);
-    o.moe_expert_format = MoeExpertFormat::Raw;
-    assert!(validate_deepseek_v41_options(&o).is_ok());
-    for mutate in [
-        (|o: &mut EngineOptions| o.moe_expert_cache_mib = Some(64)) as fn(&mut EngineOptions),
-        |o| o.moe_fast_path = MoeFastPath::Off,
-        |o| o.moe_expert_format = MoeExpertFormat::F16,
-        |o| o.gpu_layers = GpuLayers::Fixed(4),
-        |o| o.gpu_weights = GpuWeightFormat::F32,
-        |o| o.vram_budget_mib = Some(0),
-    ] {
-        let mut o2 = o.clone();
-        mutate(&mut o2);
-        assert!(validate_deepseek_v41_options(&o2).is_err());
-    }
 }
 
 #[test]
 fn fixed_geometry_headers_fail_with_clear_metadata_errors_and_clean_deferred_errors() {
     let dir = temp_dir("fixed");
-    for arch in ["qwen4exp", "mimo2", "glm5-next"] {
+    {
+        let arch = "qwen4exp";
         let path = dir.join(format!("{arch}.gguf"));
         fs::write(&path, tiny_gguf_bytes(arch, true)).unwrap();
         let options = base_cpu();
@@ -452,10 +355,6 @@ fn fixed_geometry_headers_fail_with_clear_metadata_errors_and_clean_deferred_err
         "qwen3moe",
         "mixtral",
         "qwen4exp",
-        "mimo2",
-        "minimaxm31_sakura",
-        "glm5-next",
-        "deepseek_v41",
         "muse-glimmer",
     ] {
         assert!(
@@ -464,20 +363,18 @@ fn fixed_geometry_headers_fail_with_clear_metadata_errors_and_clean_deferred_err
         );
     }
 
-    // Global dedicated-only options reject on standard/dense models.
-    let dense = dir.join("llama.gguf");
-    fs::write(&dense, tiny_gguf_bytes("llama", true)).unwrap();
-    let mut o = base_cpu();
-    o.mimo2_prefill_chunk = Some(8);
-    match Engine::load(&dense, o) {
-        Err(EngineError::UnsupportedFeature(msg)) => {
-            assert!(
-                msg.contains("mimo2") && msg.contains("host-expert-cache"),
-                "{msg}"
-            );
-        }
-        Err(other) => panic!("expected dedicated-option rejection, got {other:?}"),
-        Ok(_) => panic!("dedicated-only option unexpectedly loaded on dense model"),
+    // Models of the other program: the error says where it is.
+    for (arch, name) in [
+        ("glm5-next", "GLM-5.3-Flash"),
+        ("mimo2", "MiMo-V2.6-Flash"),
+        ("minimaxm31_sakura", "MiniMax-M3.1-Flash"),
+        ("deepseek_v41", "DeepSeek-V4.1-Flash"),
+    ] {
+        let path = dir.join(format!("{arch}.gguf"));
+        fs::write(&path, tiny_gguf_bytes(arch, true)).unwrap();
+        let error = Engine::load(&path, base_cpu()).err().unwrap().to_string();
+        assert!(error.contains(name), "{arch}: {error}");
+        assert!(error.contains("loki-big-moe"), "{arch}: {error}");
     }
 
     let _ = fs::remove_dir_all(&dir);
