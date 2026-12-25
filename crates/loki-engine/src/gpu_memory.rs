@@ -36,6 +36,11 @@ pub fn available_mib() -> Option<u64> {
     })
 }
 
+/// Video memory in bytes that this process may still take, if the graphics API tells.
+pub(crate) fn left(device: &wgpu::Device) -> Option<u64> {
+    platform::left(device)
+}
+
 /// MiB that the default budgets leave for the image encoder.
 static FOR_IMAGES: AtomicU64 = AtomicU64::new(0);
 
@@ -154,6 +159,10 @@ mod platform {
             .map(|total| total / 3 * 2)
     }
 
+    pub(super) fn left(_: &wgpu::Device) -> Option<u64> {
+        None
+    }
+
     pub(super) fn exact(
         _: &Arc<wgpu::Device>,
         _: &wgpu::BufferDescriptor<'_>,
@@ -194,43 +203,68 @@ pub(crate) mod vulkan {
 
     /// Bytes of the largest heap in video memory that this process may use.
     pub(super) fn available(adapter: &wgpu::Adapter) -> Option<u64> {
-        // SAFETY: only queries, with functions that the versions checked have.
+        // SAFETY: only queries.
         unsafe {
             adapter.as_hal::<Vulkan, _, _>(|adapter| {
                 let adapter = adapter?;
-                let shared = adapter.shared_instance();
-                let instance = shared.raw_instance();
                 let gpu = adapter.raw_physical_device();
-                let properties = instance.get_physical_device_memory_properties(gpu);
-                let heaps = &properties.memory_heaps[..properties.memory_heap_count as usize];
-                let (index, heap) = heaps
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, heap)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-                    .max_by_key(|(_, heap)| heap.size)?;
-                let version = instance
-                    .get_physical_device_properties(gpu)
-                    .api_version
-                    .min(shared.instance_api_version());
-                let extensions = instance.enumerate_device_extension_properties(gpu);
-                let tells = version >= vk::API_VERSION_1_1
-                    && extensions.is_ok_and(|extensions| {
-                        extensions.iter().any(|extension| {
-                            let name = std::ffi::CStr::from_ptr(extension.extension_name.as_ptr());
-                            name == vk::ExtMemoryBudgetFn::name()
-                        })
-                    });
-                if !tells {
+                let (heap, budget) = heap(adapter.shared_instance(), gpu)?;
+                Some(match budget {
+                    Some([budget, _]) => budget.min(heap),
                     // The rest is a guess at what the system keeps.
-                    return Some(heap.size / 16 * 15);
-                }
-                let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-                let mut properties =
-                    vk::PhysicalDeviceMemoryProperties2::builder().push_next(&mut budget);
-                instance.get_physical_device_memory_properties2(gpu, &mut properties);
-                Some(budget.heap_budget[index].min(heap.size))
+                    None => heap / 16 * 15,
+                })
             })
         }
+    }
+
+    /// Bytes of that heap that this process may still take.
+    pub(super) fn left(device: &wgpu::Device) -> Option<u64> {
+        // SAFETY: only queries.
+        let known = unsafe {
+            device.as_hal::<Vulkan, _, _>(|device| {
+                let device = device?;
+                heap(device.shared_instance(), device.raw_physical_device())
+            })
+        };
+        let (heap, budget) = known??;
+        budget.map(|[budget, used]| budget.min(heap).saturating_sub(used))
+    }
+
+    /// Size of the largest heap in video memory and, if the driver tells, how much of it
+    /// this process may use and does use.
+    unsafe fn heap(
+        shared: &wgpu::hal::vulkan::InstanceShared,
+        gpu: vk::PhysicalDevice,
+    ) -> Option<(u64, Option<[u64; 2]>)> {
+        let instance = shared.raw_instance();
+        let properties = instance.get_physical_device_memory_properties(gpu);
+        let heaps = &properties.memory_heaps[..properties.memory_heap_count as usize];
+        let (index, heap) = heaps
+            .iter()
+            .enumerate()
+            .filter(|(_, heap)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|(_, heap)| heap.size)?;
+        let version = instance
+            .get_physical_device_properties(gpu)
+            .api_version
+            .min(shared.instance_api_version());
+        let extensions = instance.enumerate_device_extension_properties(gpu);
+        let tells = version >= vk::API_VERSION_1_1
+            && extensions.is_ok_and(|extensions| {
+                extensions.iter().any(|extension| {
+                    let name = std::ffi::CStr::from_ptr(extension.extension_name.as_ptr());
+                    name == vk::ExtMemoryBudgetFn::name()
+                })
+            });
+        if !tells {
+            return Some((heap.size, None));
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::builder().push_next(&mut budget);
+        instance.get_physical_device_memory_properties2(gpu, &mut properties);
+        let known = [budget.heap_budget[index], budget.heap_usage[index]];
+        Some((heap.size, Some(known)))
     }
 
     /// A buffer with memory of exactly its size.

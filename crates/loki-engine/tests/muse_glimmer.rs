@@ -2368,12 +2368,20 @@ fn gpu_planner_matrix_and_head_buffer_limits() {
 #[cfg(feature = "gpu")]
 #[test]
 fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
-    // muse-glimmer treats --gpu-layers all/omitted/auto as the VRAM planner:
-    // with a 6 MiB budget the tiny quantized model fits exactly two GPU layers
-    // (scratch reserve, buffers for prompts and two layers; the embedding stays on the
-    // host) and runs as a hybrid.
+    // muse-glimmer treats --gpu-layers all/omitted/auto as the VRAM planner: with a
+    // budget for some of its layers the tiny quantized model runs as a hybrid.
     let spec = quant_spec();
     let bytes = quant_gguf_bytes(&spec);
+    let gguf = GgufFile::from_bytes(bytes.clone()).unwrap();
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    let layers = |mib| {
+        loki_engine::muse_glimmer::gpu::plan_layers(&gguf, &cfg, 16, 1, mib, u64::MAX).unwrap()
+    };
+    let budget = (1..64)
+        .find(|&mib| layers(mib) > 0)
+        .expect("a budget for a few layers");
+    let planned = layers(budget);
+    assert!(planned < spec.n_layer);
     let file = temp_gguf(&bytes, "gpu-all-alias");
     let engine = match Engine::load(
         &file.path,
@@ -2381,7 +2389,7 @@ fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
             context_size: Some(16),
             device: Device::Gpu,
             gpu_layers: GpuLayers::All,
-            vram_budget_mib: Some(6),
+            vram_budget_mib: Some(budget),
             prompt_cache: false,
             ..EngineOptions::default()
         },
@@ -2391,7 +2399,7 @@ fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
             eprintln!("skipping gpu_synthetic_all_alias_plans_hybrid_and_offload_none: {e}");
             return;
         }
-        Err(e) => panic!("6 MiB planner load failed: {e}"),
+        Err(e) => panic!("planner load with {budget} MiB failed: {e}"),
     };
     let info = engine.info();
     assert!(
@@ -2409,9 +2417,9 @@ fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
         .and_then(|s| s.gpu.as_ref())
         .expect("hybrid GPU summary");
     assert_eq!(summary.backend, "hybrid");
-    assert_eq!(summary.gpu_layers, 2);
-    assert_eq!(summary.cpu_layers, spec.n_layer - 2);
-    assert_eq!(summary.vram_budget_mib, 6);
+    assert_eq!(summary.gpu_layers, planned);
+    assert_eq!(summary.cpu_layers, spec.n_layer - planned);
+    assert_eq!(summary.vram_budget_mib, budget);
     assert!(!summary.output_head_on_gpu);
 }
 
@@ -3087,12 +3095,12 @@ fn muse_verify_batch_matches_sequential_rows_and_rewinds() {
 
 #[cfg(feature = "gpu")]
 #[test]
-fn muse_gpu_adapter_speculative_falls_back_to_standard_decode() {
+fn muse_gpu_guesses_change_no_token() {
     let spec = TinySpec::main();
     let goldens: serde_json::Value = serde_json::from_str(TINY_GOLDENS).unwrap();
     let prompt = json_u32s(&goldens["main"]["cases"]["prompt"]["prompt"]);
     let golden_greedy = json_u32s(&goldens["main"]["cases"]["prompt"]["greedy"]);
-    let file = temp_gguf(&tiny_gguf_bytes(&spec), "gpu-spec-fallback");
+    let file = temp_gguf(&tiny_gguf_bytes(&spec), "gpu-spec");
     let base = EngineOptions {
         context_size: Some(128),
         device: Device::Gpu,
@@ -3104,7 +3112,7 @@ fn muse_gpu_adapter_speculative_falls_back_to_standard_decode() {
     let plain = match Engine::load(&file.path, base.clone()) {
         Ok(engine) => engine,
         Err(e) if is_gpu_unavailable(&e) => {
-            eprintln!("skipping muse_gpu_adapter_speculative_falls_back_to_standard_decode: {e}");
+            eprintln!("skipping muse_gpu_guesses_change_no_token: {e}");
             return;
         }
         Err(e) => panic!("tiny muse GPU load failed: {e}"),
@@ -3117,7 +3125,7 @@ fn muse_gpu_adapter_speculative_falls_back_to_standard_decode() {
             ..base
         },
     )
-    .expect("GPU adapter must accept speculative options and fall back");
+    .expect("the GPU takes speculative options");
     assert!(
         spec_engine.info().backend.starts_with("gpu (muse-glimmer")
             || spec_engine
@@ -3133,13 +3141,10 @@ fn muse_gpu_adapter_speculative_falls_back_to_standard_decode() {
     req.prompt_tokens = Some(prompt.clone());
     let out = spec_engine
         .generate_text(&req)
-        .expect("spec fallback generate");
+        .expect("speculative generate");
     assert_eq!(out.tokens, plain_tokens);
     assert_eq!(out.tokens, golden_greedy);
-    assert_eq!(
-        out.stats.speculative_rounds, 0,
-        "GPU adapter without speculative verification must run standard decode"
-    );
+    assert!(out.stats.speculative_rounds > 0);
 }
 
 #[test]

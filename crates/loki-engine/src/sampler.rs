@@ -140,7 +140,7 @@ fn largest(logits: &[f32]) -> f32 {
 }
 
 /// Index of the first largest value; NaNs are ignored.
-fn argmax(logits: &[f32]) -> u32 {
+pub(crate) fn argmax(logits: &[f32]) -> u32 {
     let best = largest(logits);
     logits.iter().position(|&v| v == best).unwrap_or(0) as u32
 }

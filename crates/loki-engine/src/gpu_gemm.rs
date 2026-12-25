@@ -167,6 +167,43 @@ pub(crate) fn dense(kind: &str, groups: Groups, bindings: &str) -> String {
     )
 }
 
+/// Most tokens for which [`dense_few`] is faster than [`dense`].
+pub(crate) const FEW_TOKENS: usize = 8;
+/// Rows that a workgroup of [`dense_few`] takes.
+const FEW_GROUP_ROWS: usize = 8;
+
+/// Kernel `dense` for up to `tokens` tokens.
+fn dense_few(kind: &str, tokens: usize, bindings: &str) -> String {
+    let quads = FEW_GROUP_ROWS / 4;
+    // An invocation begins where the weights of these types begin with a unit.
+    let steps = if ["q2k", "q3k"].contains(&kind) { 4 } else { 2 };
+    let weights = weights_in(&[(String::new(), "B0".to_string())]);
+    let mut out = format!(
+        "{weights}\n{DENSE_PARAMS}{bindings}\n\
+         const TOKENS: u32 = {tokens}u;\nconst QUADS: u32 = {quads}u;\n\
+         const STEPS: u32 = {steps}u;\n"
+    );
+    for line in include_str!("shaders/gemm_few.wgsl").lines() {
+        let (line, note) = line.split_once(" // per ").unwrap_or((line, ""));
+        let (quads, tokens) = match note {
+            "quad" => (quads, 1),
+            "token" => (1, tokens),
+            "quad and token" => (quads, tokens),
+            _ => (1, 1),
+        };
+        for (quad, token) in (0..quads).flat_map(|q| (0..tokens).map(move |t| (q, t))) {
+            let line = line.replace("KIND", kind);
+            // Numbers have no underscore before them, names do.
+            let line = line.replace(" _Qu", &format!(" {quad}u"));
+            let line = line.replace(" _Tu", &format!(" {token}u"));
+            let line = line.replace("_Q", &format!("_{quad}"));
+            out.push_str(&line.replace("_T", &format!("_{token}")));
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Matrices with fewer rows leave most of the GPU without work unless they are
 /// divided by columns.
 const FEW_ROWS: usize = 512;
@@ -176,6 +213,8 @@ const FEW_ROWS: usize = 512;
 pub(crate) enum Division {
     /// In blocks of rows and tokens, which share the decoded weights.
     Blocks(Groups),
+    /// In rows and columns, for so many tokens or fewer.
+    FewTokens(usize),
     /// Every token and four rows apart. For `F32`.
     FewRows,
     /// Value by value, for `F32` matrices of any shape.
@@ -200,6 +239,21 @@ impl Division {
         }
     }
 
+    /// A division for up to [`FEW_TOKENS`] tokens at a time that gives each of them the
+    /// same results, to the last bit, with any number of others.
+    pub(crate) fn few(
+        ty: GgmlType,
+        (rows, cols): (usize, usize),
+        row_bytes: usize,
+        tokens: usize,
+    ) -> Option<Self> {
+        if ty == GgmlType::F32 && rows % 4 == 0 && cols % 4 == 0 {
+            return Some(Self::FewRows);
+        }
+        let fits = fits(ty, rows, cols, row_bytes) && rows % FEW_GROUP_ROWS == 0;
+        (fits && tokens <= FEW_TOKENS).then_some(Self::FewTokens(tokens))
+    }
+
     /// This and what is better for the same matrix with more or fewer tokens.
     pub(crate) fn variants(self) -> Vec<Self> {
         match self {
@@ -212,6 +266,7 @@ impl Division {
     pub(crate) fn source(self, kind: &str, bindings: &str) -> String {
         match self {
             Self::Blocks(groups) => dense(kind, groups, bindings),
+            Self::FewTokens(tokens) => dense_few(kind, tokens, bindings),
             Self::FewRows => {
                 let entry = include_str!("shaders/gemm_few_rows.wgsl");
                 format!("{DENSE_PARAMS}{bindings}{entry}")
@@ -231,6 +286,11 @@ impl Division {
         match self {
             Self::FewRows => (rows.div_ceil(4) as u32, tokens as u32, heads as u32),
             Self::Blocks(groups) => groups.grid(tokens, rows, heads),
+            Self::FewTokens(most) => (
+                rows.div_ceil(FEW_GROUP_ROWS) as u32,
+                tokens.div_ceil(most) as u32,
+                heads as u32,
+            ),
             Self::Single => Groups::Small.grid(tokens, rows, heads),
         }
     }
@@ -353,6 +413,7 @@ mod tests {
             [
                 (ty, 100, cols, Division::Blocks(Groups::Small)),
                 (ty, 64, 1024, Division::Blocks(Groups::Large)),
+                (ty, 104, cols, Division::FewTokens(5)),
             ]
         });
         let single = [
@@ -367,7 +428,9 @@ mod tests {
             let row_bytes = cols / ty.block_size() * ty.type_size();
             let chosen = Division::of(ty, (rows, cols), row_bytes, TOKENS);
             match division {
-                Division::Blocks(_) => assert!(matches!(chosen, Some(Division::Blocks(_)))),
+                Division::Blocks(_) | Division::FewTokens(_) => {
+                    assert!(matches!(chosen, Some(Division::Blocks(_))))
+                }
                 _ => assert_eq!(chosen, Some(division), "{ty:?}"),
             }
             let values = HEADS * rows * cols;
@@ -419,41 +482,52 @@ mod tests {
                 layout: &layout,
                 entries: &entries,
             });
-            let source = division.source(kind(ty).unwrap(), BINDINGS);
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: None,
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: "dense",
-                compilation_options: Default::default(),
-            });
-            let size = y.len() as u64 * 4;
-            let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bindings, &[]);
-                let grid = division.grid(TOKENS, rows, HEADS);
-                pass.dispatch_workgroups(grid.0, grid.1, grid.2);
+            let multiply = |division: Division| -> Vec<f32> {
+                let source = division.source(kind(ty).unwrap(), BINDINGS);
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: None,
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: None,
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: "dense",
+                    compilation_options: Default::default(),
+                });
+                let size = y.len() as u64 * 4;
+                let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &bindings, &[]);
+                    let grid = division.grid(TOKENS, rows, HEADS);
+                    pass.dispatch_workgroups(grid.0, grid.1, grid.2);
+                }
+                encoder.copy_buffer_to_buffer(buffers[3], 0, &staging, 0, size);
+                queue.submit(Some(encoder.finish()));
+                let got = crate::gpu_headless::read_mapped_buffer(&device, &staging, size as usize);
+                got.unwrap()
+                    .chunks_exact(4)
+                    .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                    .collect()
+            };
+            let got = multiply(division);
+            if let Division::FewTokens(_) = division {
+                // A token must not notice how many others there are.
+                for tokens in [1, 2, FEW_TOKENS] {
+                    let same = multiply(Division::FewTokens(tokens));
+                    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect();
+                    let [a, b]: [Vec<u32>; 2] = [bits(&got), bits(&same)];
+                    assert!(a == b, "{ty:?} differs for {tokens} tokens at a time");
+                }
             }
-            encoder.copy_buffer_to_buffer(buffers[3], 0, &staging, 0, size);
-            queue.submit(Some(encoder.finish()));
-            let got = crate::gpu_headless::read_mapped_buffer(&device, &staging, size as usize);
-            let got: Vec<f32> = got
-                .unwrap()
-                .chunks_exact(4)
-                .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-                .collect();
             for token in 0..TOKENS {
                 for head in 0..HEADS {
                     let x = &x[4 + token * x_step + head * cols..][..cols];
@@ -474,8 +548,8 @@ mod tests {
         }
     }
 
-    /// Products per second of the kernels for matrices of `SHAPES` (ROWSxCOLS,...) and
-    /// `TOKENS`.
+    /// Milliseconds that the kernels take for a billion weights, in matrices of `SHAPES`
+    /// (ROWSxCOLS,...) times `TOKENS` vectors.
     #[test]
     #[ignore = "a measurement, needs a fast GPU"]
     fn dense_speed() {
@@ -518,7 +592,16 @@ mod tests {
         for shape in shapes.split(',') {
             let (rows, cols) = shape.split_once('x').unwrap();
             let (rows, cols): (usize, usize) = (rows.parse().unwrap(), cols.parse().unwrap());
-            for ty in [T::Q4_K, T::IQ4_XS, T::Q6_K, T::Q8_0, T::IQ3_XXS] {
+            let types = [
+                T::Q4_K,
+                T::IQ4_XS,
+                T::Q5_K,
+                T::Q6_K,
+                T::Q8_0,
+                T::Q3_K,
+                T::IQ2_XXS,
+            ];
+            for ty in types {
                 let row_bytes = cols / ty.block_size() * ty.type_size();
                 // No pattern that the GPU could compress.
                 let mut state = 1u64;
@@ -571,8 +654,10 @@ mod tests {
                     entries: &entries,
                 });
                 let mut line = format!("{ty:?} {rows} x {cols}:");
-                for groups in Groups::ALL {
-                    let source = dense(kind(ty).unwrap(), groups, &bindings);
+                let blocks = Groups::ALL.map(Division::Blocks);
+                let few = Division::few(ty, (rows, cols), row_bytes, tokens);
+                for division in blocks.into_iter().chain(few) {
+                    let source = division.source(kind(ty).unwrap(), &bindings);
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: None,
                         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -591,7 +676,7 @@ mod tests {
                             let mut pass = encoder.begin_compute_pass(&Default::default());
                             pass.set_pipeline(&pipeline);
                             pass.set_bind_group(0, &group, &[]);
-                            let grid = groups.grid(tokens, rows, 1);
+                            let grid = division.grid(tokens, rows, 1);
                             pass.dispatch_workgroups(grid.0, grid.1, grid.2);
                         }
                         let start = std::time::Instant::now();
@@ -600,11 +685,11 @@ mod tests {
                         start.elapsed().as_secs_f64() / times as f64
                     };
                     // Long enough for the GPU to raise its clock.
-                    let products = (rows * cols * tokens) as f64;
-                    let times = (3e11 / products).ceil() as usize;
+                    let weights = (rows * cols) as f64;
+                    let times = (1.5e11 / weights / (tokens + 2) as f64).ceil() as usize;
                     run(times);
                     let best = (0..3).map(|_| run(times)).fold(f64::MAX, f64::min);
-                    line += &format!("  {groups:?} {:.2} T/s", products / best / 1e12);
+                    line += &format!("  {division:?} {:.3}", best * 1e12 / weights);
                 }
                 eprintln!("{line}");
             }

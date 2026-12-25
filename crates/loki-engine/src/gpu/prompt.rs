@@ -461,10 +461,7 @@ impl GpuShared {
                 kv_step: kv_dim as u32 / 4,
                 scale: 1.0 / (cfg.key_len as f32).sqrt(),
                 parts: 0,
-                span: 0,
-                window: 0,
-                start: 0,
-                tokens: 0,
+                ..Default::default()
             },
         ));
         let (attn, delta) = (layout.attn, layout.delta);

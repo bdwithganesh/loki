@@ -642,7 +642,22 @@ fn add_muse_tiny_metadata(b: &mut GgufBuilder, spec: &MuseTinySpec) {
 
 /// Tiny F32 Muse-Glimmer fixture accepted by the CPU/GPU engine loader.
 pub fn muse_glimmer_tiny_gguf_bytes() -> Vec<u8> {
-    let spec = muse_main_spec();
+    muse_gguf_bytes(muse_main_spec())
+}
+
+/// Like [`muse_glimmer_tiny_gguf_bytes`] with heads for which there are all GPU kernels.
+pub fn muse_glimmer_small_gguf_bytes() -> Vec<u8> {
+    muse_gguf_bytes(MuseTinySpec {
+        n_embd: 64,
+        n_ff: 96,
+        head_dim: 32,
+        context_length: 256,
+        sliding_window: 24,
+        ..muse_main_spec()
+    })
+}
+
+fn muse_gguf_bytes(spec: MuseTinySpec) -> Vec<u8> {
     let mut b = GgufBuilder::new();
     add_muse_tiny_metadata(&mut b, &spec);
     for (name, dims) in muse_tensor_specs(&spec) {

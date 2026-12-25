@@ -12,10 +12,11 @@
 //! guesses, for greedy and random sampling, penalties, constraints and log
 //! probabilities alike.
 //!
-//! Guesses come from two places: the draft block of the model (next-token
-//! prediction), which is right most of the time for one token, and earlier
-//! occurrences of the most recent tokens, which continue it for free and pay off
-//! when the output repeats or quotes something.
+//! Guesses come from three places: the draft block of the model (next-token
+//! prediction), which is right most of the time for one token; a small draft model,
+//! which guesses several tokens but takes time of its own; and earlier occurrences of
+//! the most recent tokens, which continue it for free and pay off when the output
+//! repeats or quotes something.
 
 use crate::EngineError;
 
@@ -49,6 +50,19 @@ pub trait SpeculativeRunner {
     fn rewind(&mut self, len: usize) -> Result<(), EngineError>;
     /// Whether the model has a usable draft block.
     fn can_draft(&self) -> bool;
+    /// Whether drafts come from a model of its own, which takes time for them but
+    /// guesses several tokens in a row.
+    fn has_draft_model(&self) -> bool {
+        false
+    }
+    /// Time that a draft of `count` tokens takes, and a pass with `tokens`, relative to
+    /// a pass with one token.
+    fn draft_time(&self, _count: usize) -> f32 {
+        0.0
+    }
+    fn pass_time(&self, tokens: usize) -> f32 {
+        1.0 + 0.2 * tokens.saturating_sub(1) as f32
+    }
     /// Predict up to `count` tokens after `anchor`, the next token of the
     /// sequence, which has not been forwarded yet.
     fn draft(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError>;
@@ -73,6 +87,95 @@ const LOOKUP_WORTH: f32 = 0.4;
 /// unused match adds to its rate, so that a bad source is tried again later.
 const LOOKUP_RATE_STEP: f32 = 0.1;
 const LOOKUP_RECOVERY: f32 = 0.01;
+/// With this hit rate, copied tokens take the place of those of a draft model.
+const LOOKUP_ALONE: f32 = 0.8;
+/// Weight of the latest pass in what is known about a draft model.
+const DRAFT_STEP: f32 = 0.06;
+/// Tokens to go without a draft model that does not pay off, at first and at most.
+const DRAFT_PAUSES: (usize, usize) = (16, 256);
+
+/// Whether a draft model is worth its time for the text at hand.
+#[derive(Debug, Clone)]
+struct DraftHabits {
+    /// Tokens to ask for.
+    count: usize,
+    /// Tokens and time of recent passes with a draft.
+    tokens: f32,
+    time: f32,
+    /// How often a guess is right, relative to the square of the probability that the
+    /// draft gives it. Drafts are too sure of themselves, and the square was close to the
+    /// truth for stories as well as for programs.
+    trust: f32,
+    /// Tokens until the next draft, and how many there will be if that one fails.
+    pause: usize,
+    next_pause: usize,
+    /// Time of the last pass and the guesses of a draft in it, with their probability.
+    last: Option<(f32, Vec<f32>)>,
+}
+
+impl Default for DraftHabits {
+    fn default() -> Self {
+        Self {
+            count: 4,
+            tokens: 2.0,
+            time: 1.5,
+            trust: 1.0,
+            pause: 0,
+            next_pause: DRAFT_PAUSES.0,
+            last: None,
+        }
+    }
+}
+
+impl DraftHabits {
+    /// How likely a guess is right that the draft gives this probability.
+    fn chance(&self, probability: f32) -> f32 {
+        (probability * probability * self.trust).min(1.0)
+    }
+
+    /// How many of `drafts` a pass should take: as many as give the most tokens in the
+    /// least time.
+    fn worth(&self, drafts: &[Draft], runner: &impl SpeculativeRunner) -> usize {
+        let mut best = (0, 0.0);
+        let (mut reached, mut tokens) = (1.0, 1.0);
+        for count in 1..=drafts.len() {
+            reached *= self.chance(drafts[count - 1].probability);
+            tokens += reached;
+            let time = runner.draft_time(drafts.len()) + runner.pass_time(count + 1);
+            if tokens / time > best.1 {
+                best = (count, tokens / time);
+            }
+        }
+        best.0
+    }
+
+    /// Learn from the last pass, of whose guesses the first `accepted` were right.
+    fn learn(&mut self, accepted: usize) {
+        let Some((time, drafts)) = self.last.take() else {
+            return;
+        };
+        // Copied tokens may follow the drafts.
+        let accepted = accepted.min(drafts.len());
+        let learn = |known: &mut f32, new: f32| *known += DRAFT_STEP * (new - *known);
+        learn(&mut self.tokens, 1.0 + accepted as f32);
+        learn(&mut self.time, time);
+        for (index, probability) in drafts.iter().enumerate().take(accepted + 1) {
+            let right = if index < accepted { 1.0 } else { 0.0 };
+            self.trust += DRAFT_STEP * (right - self.chance(*probability));
+            self.trust = self.trust.clamp(0.4, 1.2);
+        }
+        // Ask for a few more than have been of use.
+        self.count = (accepted + 3).max(self.count - 1).max(3);
+        if self.tokens < self.time {
+            self.pause = self.next_pause;
+            self.next_pause = (2 * self.next_pause).min(DRAFT_PAUSES.1);
+            // The next draft gets a new chance, but not many.
+            (self.tokens, self.time) = (1.6, 1.5);
+        } else if self.tokens > 1.2 * self.time {
+            self.next_pause = DRAFT_PAUSES.0;
+        }
+    }
+}
 
 /// See the module documentation.
 #[derive(Debug, Clone)]
@@ -89,6 +192,7 @@ pub struct Lookahead {
     copied: Option<(usize, usize)>,
     /// Hit rate of copied tokens by length of the repeated context.
     rates: [f32; 3],
+    habits: DraftHabits,
     rounds: usize,
     offered: usize,
     accepted: usize,
@@ -107,6 +211,7 @@ impl Lookahead {
             ahead: Speculation::default(),
             copied: None,
             rates: [0.35, 0.6, 0.85],
+            habits: DraftHabits::default(),
             rounds: 0,
             offered: 0,
             accepted: 0,
@@ -133,6 +238,7 @@ impl Lookahead {
             return Ok(());
         }
         self.record_lookup();
+        self.habits.learn(self.row);
 
         let follows = self.start + next == pos && self.ahead.greedy.get(self.row) == Some(&token);
         let known = self.ahead.drafts.get(self.row).filter(|_| follows).copied();
@@ -151,7 +257,9 @@ impl Lookahead {
             .max_drafts
             .min(runner.capacity().saturating_sub(pos + 1));
         let mut tokens = vec![token];
-        if room > 0 {
+        if runner.has_draft_model() {
+            tokens.extend(self.model_drafts(runner, history, token, room)?);
+        } else if room > 0 {
             let draft = match known {
                 Some(draft) => Some(draft),
                 None if runner.can_draft() => runner.draft(token, 1)?.first().copied(),
@@ -174,6 +282,37 @@ impl Lookahead {
         self.offered += tokens.len() - 1;
         self.tokens = tokens;
         Ok(())
+    }
+
+    /// Guesses of a draft model for what follows `token`, the last one of `history`.
+    fn model_drafts(
+        &mut self,
+        runner: &mut impl SpeculativeRunner,
+        history: &[u32],
+        token: u32,
+        room: usize,
+    ) -> Result<Vec<u32>, EngineError> {
+        if self.habits.pause > 0 {
+            self.habits.pause -= 1;
+            return Ok(Vec::new());
+        }
+        // Text that repeats needs no model.
+        let copied = self.look_up(history, &[], room);
+        let sure = copied.is_some_and(|(class, _)| self.rates[class] >= LOOKUP_ALONE);
+        let count = self.habits.count.min(room);
+        if sure || count == 0 || !runner.can_draft() {
+            return Ok(Vec::new());
+        }
+        let mut drafts = runner.draft(token, count)?;
+        if drafts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let time = runner.draft_time(drafts.len());
+        drafts.truncate(self.habits.worth(&drafts, runner));
+        let time = time + runner.pass_time(1 + drafts.len());
+        let sure = drafts.iter().map(|draft| draft.probability).collect();
+        self.habits.last = Some((time, sure));
+        Ok(drafts.into_iter().map(|draft| draft.token).collect())
     }
 
     /// Whether [`Self::logits`] is available.
@@ -281,6 +420,8 @@ mod tests {
         capacity: usize,
         pass: usize,
         drafting: bool,
+        /// Drafts come from a model of its own.
+        model: bool,
         rows: Vec<f32>,
         passes: Vec<usize>,
         draft_calls: usize,
@@ -297,6 +438,7 @@ mod tests {
                 seen: Vec::new(),
                 pass: MAX_PASS_TOKENS,
                 drafting: true,
+                model: false,
                 rows: Vec::new(),
                 passes: Vec::new(),
                 draft_calls: 0,
@@ -334,11 +476,25 @@ mod tests {
         fn can_draft(&self) -> bool {
             self.drafting
         }
-        fn draft(&mut self, anchor: u32, _count: usize) -> Result<Vec<Draft>, EngineError> {
+        fn has_draft_model(&self) -> bool {
+            self.model
+        }
+        fn draft_time(&self, count: usize) -> f32 {
+            0.1 + 0.02 * count as f32
+        }
+        fn pass_time(&self, tokens: usize) -> f32 {
+            0.9 + 0.1 * tokens as f32
+        }
+        fn draft(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError> {
             self.draft_calls += 1;
             let mut seen = self.seen.clone();
             seen.push(anchor);
-            Ok(vec![self.drafted(&seen)])
+            let mut drafts = Vec::new();
+            for _ in 0..if self.model { count } else { 1 } {
+                drafts.push(self.drafted(&seen));
+                seen.push(drafts[drafts.len() - 1].token);
+            }
+            Ok(drafts)
         }
         fn speculate(
             &mut self,
@@ -352,7 +508,7 @@ mod tests {
                 self.seen.push(token);
                 let greedy = self.next(&self.seen);
                 out.greedy.push(greedy);
-                if self.drafting {
+                if self.drafting && !self.model {
                     let mut seen = self.seen.clone();
                     seen.push(greedy);
                     out.drafts.push(self.drafted(&seen));
@@ -423,6 +579,30 @@ mod tests {
         assert_eq!(rounds + accepted, 40);
         assert_eq!(offered, rounds);
         assert!(rounds <= 23, "{rounds}");
+    }
+
+    #[test]
+    fn a_draft_model_guesses_more_while_it_is_right_and_rests_when_it_is_not() {
+        let mut script = Script::new(unique(45), &[20]);
+        script.model = true;
+        let mut look = Lookahead::new(7, true);
+        assert_eq!(
+            decode(&mut script, 3, 40, &mut look, |_| None),
+            unique(45)[3..43]
+        );
+        assert!(script.passes.contains(&8), "{:?}", script.passes);
+        assert!(script.passes.len() < 12, "{:?}", script.passes);
+
+        let all: Vec<usize> = (0..400).collect();
+        let text: Vec<u32> = (0..410).map(|i| (i * i * 7 + i / 3) % 48).collect();
+        let mut script = Script::new(text.clone(), &all);
+        script.model = true;
+        let mut look = Lookahead::new(7, false);
+        assert_eq!(
+            decode(&mut script, 3, 390, &mut look, |_| None),
+            text[3..393]
+        );
+        assert!(script.draft_calls < 60, "{} drafts", script.draft_calls);
     }
 
     #[test]

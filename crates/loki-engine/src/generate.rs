@@ -42,6 +42,8 @@ use crate::glm5_next::gpu::{
 use crate::glm5_next::runner::Glm5NextRunner;
 use crate::glm5_next::MAX_GLM5_EXPERT_CACHE_MIB;
 #[cfg(feature = "gpu")]
+use crate::gpu_draft::{self, DraftFile, TargetShape, DRAFT_RESERVE_MIB};
+#[cfg(feature = "gpu")]
 use crate::gpu_memory::default_vram_budget_mib_for;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 #[cfg(feature = "gpu")]
@@ -80,7 +82,7 @@ use crate::muse_glimmer::gpu::{
     shared_create_runner as muse_gpu_shared_create_runner, shared_full_gpu as muse_gpu_shared_full,
     shared_label as muse_gpu_shared_label, shared_layers as muse_gpu_shared_layers,
     storage_limit as muse_gpu_storage_limit, MuseGlimmerGpuRunner, MuseGlimmerHybridRunner,
-    DEFAULT_MUSE_VRAM_BUDGET_MIB,
+    DEFAULT_MUSE_VRAM_BUDGET_MIB, MUSE_VRAM_HEADROOM_PERCENT,
 };
 use crate::muse_glimmer::runner::MuseGlimmerRunner;
 use crate::offload::{geometry_from_gguf, plan_offload, OffloadMode, OffloadPolicy, TierPlan};
@@ -1673,7 +1675,7 @@ impl RunnerBackend {
     fn supports_lookahead(&self) -> bool {
         match self {
             #[cfg(feature = "gpu")]
-            RunnerBackend::Qwen4ExpGpu(_) => true,
+            RunnerBackend::Qwen4ExpGpu(_) | RunnerBackend::MuseGlimmerGpu(_) => true,
             _ => false,
         }
     }
@@ -1685,6 +1687,23 @@ impl RunnerBackend {
             RunnerBackend::Qwen4ExpGpu(r) => r.can_draft(),
             _ => false,
         }
+    }
+
+    /// Load a draft model that runs next to the large one on the GPU.
+    #[cfg(feature = "gpu")]
+    fn load_draft(runners: &mut [Self], file: DraftFile) -> Result<(), EngineError> {
+        let muse = |runner| match runner {
+            &mut RunnerBackend::MuseGlimmerGpu(ref mut runner) => Some(&mut **runner),
+            _ => None,
+        };
+        let slots = runners.len();
+        let runners: Vec<_> = runners.iter_mut().filter_map(muse).collect();
+        if runners.len() < slots {
+            return Err(EngineError::DraftModel(
+                "needs all layers of the large model on the GPU".into(),
+            ));
+        }
+        MuseGlimmerGpuRunner::load_draft(runners, file)
     }
 
     /// Forward the last token of `history` unless `look` already did. Its logits
@@ -1712,6 +1731,8 @@ impl RunnerBackend {
         match self {
             #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(r) => run(r.as_mut(), look, history, logits),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => run(r.as_mut(), look, history, logits),
             _ => Err(EngineError::UnsupportedFeature(
                 "this backend does not decode ahead".into(),
             )),
@@ -6400,16 +6421,19 @@ fn standard_budget_mib(config: &ModelConfig, memory: &HostMemory, low_memory: bo
 }
 
 /// Slots for [`EngineOptions::max_slots`] 0: as many as leave all layers on the GPU
-/// that are there with a single slot, be it all of the model or not.
+/// that are there with a single slot, be it all of the model or not. `beside` tells how
+/// much video memory a draft model takes for so many slots. It makes every answer faster,
+/// which is worth more than a second slot.
 fn affordable_slots(
     gguf: &GgufFile,
     config: &ModelConfig,
     options: &EngineOptions,
     memory: &HostMemory,
     low_memory: bool,
+    beside: impl Fn(usize) -> Option<u64>,
 ) -> usize {
     #[cfg(not(feature = "gpu"))]
-    let _ = low_memory;
+    let _ = (low_memory, beside);
     let context = options.context_size.unwrap_or(DEFAULT_CONTEXT_CAP);
     let context = context.min(config.context_length).min(MAX_RESERVED_CONTEXT);
     let arch = gguf.architecture().unwrap_or_default();
@@ -6433,7 +6457,7 @@ fn affordable_slots(
             }
             None => standard_budget_mib(config, memory, low_memory),
         });
-        let layers = |slots: usize| -> Option<usize> {
+        let layers = |slots: usize, budget: u64| -> Option<usize> {
             if let Some(muse) = &muse {
                 let limit = muse_gpu_storage_limit().ok()?;
                 return muse_gpu_plan_layers(gguf, muse, context, slots, budget, limit).ok();
@@ -6445,8 +6469,18 @@ fn affordable_slots(
             Some(plan.ok()?.gpu_layers)
         };
         // A layer on the CPU costs more than a second conversation is worth.
-        if let Some(alone) = layers(1).filter(|&layers| layers > 0) {
-            let fits = |&slots: &usize| layers(slots) == Some(alone);
+        if let Some(alone) = layers(1, budget).filter(|&layers| layers > 0) {
+            let fits = |&slots: &usize| layers(slots, budget) == Some(alone);
+            let fits_with_draft = |&slots: &usize| {
+                let draft = beside(slots).map_or(0, |bytes| bytes / MIB + DRAFT_RESERVE_MIB);
+                // The reserve takes the place of the one in the plan.
+                let budget = budget.saturating_sub(draft) * (100 + MUSE_VRAM_HEADROOM_PERCENT);
+                layers(slots, budget / 100) == Some(alone)
+            };
+            if beside(1).is_some() && fits_with_draft(&1) {
+                let mut most = (1..=MOST_AUTOMATIC_SLOTS).rev();
+                return most.find(fits_with_draft).unwrap_or(1);
+            }
             return (2..=MOST_AUTOMATIC_SLOTS).rev().find(fits).unwrap_or(1);
         }
     }
@@ -6999,8 +7033,52 @@ impl Engine {
         }
         options.gpu_weights =
             crate::planner::resolve_gpu_weights(&gguf, &config, options.gpu_weights);
+        // A draft model for the GPU: the one that was asked for, or one beside the model.
+        #[cfg(feature = "gpu")]
+        let target = TargetShape {
+            n_embd: config.n_embd,
+            n_layer: config.n_layer,
+            n_vocab: config.n_vocab,
+        };
+        #[cfg(feature = "gpu")]
+        let gpu_draft = {
+            let on_gpu = options.device != Device::Cpu && options.gpu_layers != GpuLayers::Fixed(0);
+            let finds = matches!(
+                options.speculative,
+                SpeculativeMode::Default | SpeculativeMode::Auto | SpeculativeMode::Draft
+            );
+            match options
+                .draft_model
+                .take_if(|path| gpu_draft::is_draft_file(path))
+            {
+                Some(_) if !muse_glimmer => {
+                    return Err(EngineError::DraftModel(
+                        "DFlash models only help Muse Glimmer".into(),
+                    ))
+                }
+                Some(path) => Some(path),
+                None if muse_glimmer && on_gpu && finds && options.draft_model.is_none() => {
+                    gpu_draft::find_beside(path, &target)
+                }
+                None => None,
+            }
+        };
+        #[cfg(feature = "gpu")]
+        if gpu_draft.is_some() && options.speculative == SpeculativeMode::Draft {
+            // Settled below.
+            options.speculative = SpeculativeMode::Auto;
+        }
         if options.max_slots == 0 {
-            options.max_slots = affordable_slots(&gguf, &config, &options, &memory, low_memory);
+            #[cfg(feature = "gpu")]
+            let draft = gpu_draft
+                .as_deref()
+                .and_then(|path| DraftFile::open(path).ok());
+            #[cfg(feature = "gpu")]
+            let beside = |slots| draft.as_ref().map(|draft| draft.bytes(slots));
+            #[cfg(not(feature = "gpu"))]
+            let beside = |_| None;
+            options.max_slots =
+                affordable_slots(&gguf, &config, &options, &memory, low_memory, beside);
         }
         // The longest context, and the positions to reserve memory for right away.
         let grows = (qwen4exp || muse_glimmer || minimaxm3 || mimo2 || glm5_next || deepseek_v41)
@@ -7506,11 +7584,30 @@ impl Engine {
                 low_memory,
             )?
         };
+        #[cfg(feature = "gpu")]
+        let gpu_draft = match gpu_draft {
+            Some(path) => match DraftFile::open(&path)
+                .and_then(|file| file.fits(&target).map(|()| file))
+                .and_then(|file| RunnerBackend::load_draft(&mut runners, file))
+            {
+                Ok(()) => Some(path),
+                Err(error) => {
+                    warnings.push(format!("no guesses by {}: {error}", path.display()));
+                    None
+                }
+            },
+            None => None,
+        };
+        #[cfg(not(feature = "gpu"))]
+        let gpu_draft: Option<PathBuf> = None;
         let first = runners.first();
         let lookahead = first.is_some_and(RunnerBackend::supports_lookahead);
         let can_draft = first.is_some_and(RunnerBackend::can_draft);
         match options.speculative {
+            SpeculativeMode::Off | SpeculativeMode::Prompt if gpu_draft.is_some() => {}
+            _ if gpu_draft.is_some() => mode = SpeculativeMode::Draft,
             SpeculativeMode::Default if can_draft => mode = SpeculativeMode::Mtp,
+            SpeculativeMode::Default if lookahead => mode = SpeculativeMode::Prompt,
             SpeculativeMode::Default => mode = SpeculativeMode::Off,
             SpeculativeMode::Auto if can_draft => mode = SpeculativeMode::Mtp,
             SpeculativeMode::Auto | SpeculativeMode::Prompt | SpeculativeMode::Draft
@@ -7521,6 +7618,13 @@ impl Engine {
                     config.arch
                 ));
                 mode = SpeculativeMode::Off;
+            }
+            SpeculativeMode::Auto | SpeculativeMode::Draft if lookahead && draft.is_some() => {
+                warnings.push(format!(
+                    "{}: on the GPU only DFlash models guess; looking up repeated text instead",
+                    config.arch
+                ));
+                mode = SpeculativeMode::Prompt;
             }
             SpeculativeMode::Mtp if !can_draft => {
                 return Err(EngineError::InvalidSpeculative(
@@ -7788,7 +7892,11 @@ impl Engine {
             max_slots: slot_count,
             kv_type: kv_label,
             speculative: mode.as_str().to_string(),
-            draft_model: draft.as_ref().map(|d| d.path.clone()),
+            draft_model: match (&draft, &gpu_draft) {
+                (Some(draft), _) => Some(draft.path.clone()),
+                (None, Some(path)) => Some(path.display().to_string()),
+                (None, None) => None,
+            },
             draft_max: options.draft_max,
             qwen4exp: qwen4exp_summary,
             muse_glimmer: muse_glimmer_summary,
@@ -10050,7 +10158,7 @@ mod tests {
                     vram_budget_mib: Some(budget),
                     ..EngineOptions::default()
                 };
-                let slots = affordable_slots(&gguf, &config, &options, &memory, false);
+                let slots = affordable_slots(&gguf, &config, &options, &memory, false, |_| None);
                 let layers = |slots| {
                     let context = config.context_length;
                     let (weights, kv_type) = (GpuWeightFormat::Auto, KvCacheType::F16);

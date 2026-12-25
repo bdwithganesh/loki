@@ -1,5 +1,7 @@
-// Attention for caches of half floats: of the tokens of a prompt (`attend`), or of a
-// single token with the positions split among many workgroups (`part` and `join`).
+// Attention for caches of half floats: of the tokens of a prompt (`attend`), of a single
+// token with the positions split among many workgroups (`part` and `join`), or of a few
+// tokens with both (`share` and `merge`), where the results of a token are the same to
+// the last bit no matter how many others there are.
 //
 // The Rust side puts these in front:
 // HD4      vec4s of a head
@@ -49,9 +51,10 @@ fn half4(words: vec2<u32>) -> vec4<f32> {
 }
 
 // Vec4 of `act` with the vector of query `i`, relative to those of the first token.
-fn vector(wg: vec3<u32>, i: u32) -> u32 {
-    let token = wg.y * BATCH + i / GROUP;
-    return ((token * p.kv_heads + wg.x) * GROUP + i % GROUP) * HD4;
+// `step` is the distance between those of two tokens.
+fn vector(head: u32, first_token: u32, i: u32, step: u32) -> u32 {
+    let each = select(step, p.kv_heads * GROUP * HD4, step == 0u);
+    return (first_token + i / GROUP) * each + (head * GROUP + i % GROUP) * HD4;
 }
 
 // Row of the caches with a position.
@@ -72,6 +75,10 @@ fn first_seen(position: u32) -> u32 {
 
 fn is_hidden(position: u32, q: u32) -> vec4<bool> {
     let later = vec4<u32>(position) > ends[q];
+    if (RING && p.both > 0u) {
+        return (!later & (ends[q] - vec4<u32>(position) >= vec4<u32>(p.window)))
+            | vec4<bool>(position >= seen_end(0u));
+    }
     if (RING) {
         return later | (ends[q] - vec4<u32>(position) >= vec4<u32>(p.window));
     }
@@ -173,6 +180,17 @@ fn sum_positions(lane: u32, kv_at: u32, from_position: u32, positions: u32) {
     workgroupBarrier();
 }
 
+// Get the queries of the tokens of this workgroup, the first of which is at `start`.
+fn take_queries(lane: u32, head: u32, first_token: u32, tokens: u32, start: u32) {
+    for (var i: u32 = lane; i < tokens * GROUP * HD4; i = i + LANES) {
+        queries[i] = act[p.q + vector(head, first_token, i / HD4, p.q_step) + i % HD4];
+    }
+    for (var q: u32 = 0u; q < QUADS; q = q + 1u) {
+        ends[q] = vec4<u32>(start)
+            + (vec4<u32>(q * 4u) + vec4<u32>(0u, 1u, 2u, 3u)) / GROUP;
+    }
+}
+
 // Grid: (key/value heads, tokens / BATCH).
 @compute @workgroup_size(LANES)
 fn attend(
@@ -182,20 +200,14 @@ fn attend(
     let first_token = wg.y * BATCH;
     let tokens = min(token_count() - first_token, BATCH);
     let start = first_position() + first_token;
-    for (var i: u32 = lane; i < tokens * GROUP * HD4; i = i + LANES) {
-        queries[i] = act[p.q + vector(wg, i / HD4) + i % HD4];
-    }
-    for (var q: u32 = 0u; q < QUADS; q = q + 1u) {
-        ends[q] = vec4<u32>(start)
-            + (vec4<u32>(q * 4u) + vec4<u32>(0u, 1u, 2u, 3u)) / GROUP;
-    }
+    take_queries(lane, wg.x, first_token, tokens, start);
     sum_positions(lane, kv_offset() + wg.x * HD4, first_seen(start), start + tokens);
     let part = lane / HD4;
     if (part < PARTS) {
         for (var i: u32 = 0u; i < PART_QUADS * 4u; i = i + 1u) {
             let query = part * PART_QUADS * 4u + i;
             if (query < tokens * GROUP) {
-                act[p.out + vector(wg, query) + lane % HD4] =
+                act[p.out + vector(wg.x, first_token, query, p.out_step) + lane % HD4] =
                     sum[i / 4u][i % 4u] / total[query / 4u][query % 4u];
             }
         }
@@ -265,8 +277,13 @@ fn join(
     let n = first_position() + 1u - first_seen(first_position());
     let positions = part_positions(n);
     let splits = (n + positions - 1u) / positions;
+    join_parts(lane, 0u, splits, wg.x, p.out + row_vectors() + wg.x * HD4);
+}
+
+// Combine `splits` parts of the results for a head, from `first` on.
+fn join_parts(lane: u32, first: u32, splits: u32, head: u32, out: u32) {
     for (var s: u32 = lane; s < splits; s = s + LANES) {
-        grid[s] = act[part_at(s, wg.x) + HD4];
+        grid[s] = act[part_at(first + s, head) + HD4];
     }
     workgroupBarrier();
     var most = LOWEST;
@@ -282,7 +299,7 @@ fn join(
     var joined = vec4<f32>(0.0);
     if (share < shares) {
         for (var s: u32 = share; s < splits; s = s + shares) {
-            joined += exp(grid[s].x - most) * act[part_at(s, wg.x) + lane % HD4];
+            joined += exp(grid[s].x - most) * act[part_at(first + s, head) + lane % HD4];
         }
     }
     red[lane] = joined;
@@ -291,6 +308,66 @@ fn join(
         for (var s: u32 = 1u; s < shares; s = s + 1u) {
             joined += red[s * HD4 + lane];
         }
-        act[p.out + row_vectors() + wg.x * HD4 + lane] = joined / weights;
+        act[out + lane] = joined / weights;
     }
+}
+
+// Parts begin at multiples of `p.part`, so that a token sums the same positions in the
+// same order whatever tokens it shares the pass with.
+fn first_shared() -> u32 {
+    return first_seen(first_position()) / p.part;
+}
+
+// One more than the last position seen by tokens that end before `end`.
+fn seen_end(end: u32) -> u32 {
+    return select(end, first_position() + token_count(), p.both > 0u);
+}
+
+// Grid: (key/value heads, parts, tokens / BATCH).
+@compute @workgroup_size(LANES)
+fn share(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let first_token = wg.z * BATCH;
+    let tokens = min(token_count() - first_token, BATCH);
+    let start = first_position() + first_token;
+    let first = (first_shared() + wg.y) * p.part;
+    let end = min(first + p.part, seen_end(start + tokens));
+    if (first >= end || first + p.part <= first_seen(start)) {
+        // Nothing that these tokens see.
+        return;
+    }
+    take_queries(lane, wg.x, first_token, tokens, start);
+    sum_positions(lane, kv_offset() + wg.x * HD4, first, end);
+    let own = lane / HD4;
+    if (own < PARTS) {
+        for (var i: u32 = 0u; i < PART_QUADS * 4u; i = i + 1u) {
+            let query = own * PART_QUADS * 4u + i;
+            if (query < tokens * GROUP) {
+                row = first_token + query / GROUP;
+                let head = wg.x * GROUP + query % GROUP;
+                act[part_at(wg.y, head) + lane % HD4] = sum[i / 4u][i % 4u];
+            }
+        }
+    }
+    if (lane < tokens * GROUP) {
+        row = first_token + lane / GROUP;
+        act[part_at(wg.y, wg.x * GROUP + lane % GROUP) + HD4] =
+            vec4<f32>(top[lane / 4u][lane % 4u], total[lane / 4u][lane % 4u], 0.0, 0.0);
+    }
+}
+
+// Grid: (heads of the queries, tokens).
+@compute @workgroup_size(LANES)
+fn merge(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    row = wg.y;
+    let position = first_position() + wg.y;
+    let first = first_seen(position) / p.part;
+    let out = p.out + vector(0u, wg.y, 0u, p.out_step) + wg.x * HD4;
+    let parts = (seen_end(position + 1u) - 1u) / p.part + 1u - first;
+    join_parts(lane, first - first_shared(), parts, wg.x, out);
 }

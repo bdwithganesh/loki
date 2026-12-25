@@ -87,20 +87,17 @@ fn nibbles(v: u32) -> vec4<f32> {
         (vec4<u32>(v << 19u, v << 11u, v << 3u, v >> 5u) & vec4<u32>(0x780000u)) | ONE);
 }
 
-// Entries of the table of the IQ4 types for the low nibbles of the bytes of `v`,
-// as 1.5 + entry / 256.
+// Entries of the table of the IQ4 types for the low nibbles of the bytes of `v`.
 //
 // The entries, -127 -104 -83 -65 -49 -35 -22 -10 1 13 25 38 53 69 89 113, are the
 // nearest integers of a polynomial of `1 + nibble / 16`. The large constant leaves no
-// bits for fractions, so that the sum ends with the integer plus 128.
+// bits for fractions.
 fn iq4_values(v: u32) -> vec4<f32> {
     let f = nibbles(v);
-    var sum = fma(vec4<f32>(103.76353), f, vec4<f32>(-287.30273));
-    sum = fma(sum, f, vec4<f32>(-112.224525));
-    sum = fma(sum, f, vec4<f32>(1058.1881));
-    sum = fma(sum, f, vec4<f32>(12582151.0));
-    return bitcast<vec4<f32>>(
-        ((bitcast<vec4<u32>>(sum) << vec4<u32>(15u)) & vec4<u32>(0x7f8000u)) | ONE);
+    var sum = fma(vec4<f32>(103.9299545288086), f, vec4<f32>(-288.36676025390625));
+    sum = fma(sum, f, vec4<f32>(-109.7056655883789));
+    sum = fma(sum, f, vec4<f32>(1055.575439453125));
+    return fma(sum, f, vec4<f32>(12582024.0)) - vec4<f32>(12582912.0);
 }
 
 // 6-bit scale and minimum of sub-block `j` of the Q4_K/Q5_K super-block that begins
@@ -437,16 +434,16 @@ fn four_q5_1(h: Head, c: u32) -> vec4<f32> {
 // IQ4_NL: like Q4_0 with the table of the IQ4 types.
 const SPAN_iq4_nl: u32 = 2u;
 fn head_iq4_nl(rb: u32, s: u32, start: u32) -> Head {
-    return head_nibbles(rb, s, start, 256.0);
+    return head_nibbles(rb, s, start, 1.0);
 }
 fn load_iq4_nl(h: ptr<function, Head>, step: u32) {
-    load_nibbles(h, step, 256.0);
+    load_nibbles(h, step, 1.0);
 }
 fn part_iq4_nl(step: u32) -> u32 {
     return step;
 }
 fn four_iq4_nl(h: Head, c: u32) -> vec4<f32> {
-    return h.scale * iq4_values(h.a[c]) + vec4<f32>(h.add);
+    return h.scale * iq4_values(h.a[c]);
 }
 
 // Q2_K: 84-byte super-blocks: 16 scales and minimums of 4 bits, values, d, dmin. Four
@@ -645,7 +642,7 @@ fn head_iq4_xs(rb: u32, s: u32, start: u32) -> Head {
     h.first = s & 7u;
     let scales = pair(at);
     h.info = vec4<u32>(scales, 0u, 0u);
-    h.d.x = 256.0 * unpack2x16float(scales.x).x;
+    h.d.x = unpack2x16float(scales.x).x;
     begin_a(&h, at + 4u + h.first * 8u, start / 2u);
     return h;
 }
@@ -659,13 +656,12 @@ fn load_iq4_xs(h: ptr<function, Head>, step: u32) {
     let info = (*h).info.xy;
     let scale = ((info.y >> (j * 4u)) & 15u) | (((info.x >> (16u + j * 2u)) & 3u) << 4u);
     (*h).scale = (*h).d.x * f32(i32(scale) - 32);
-    (*h).add = -1.5 * (*h).scale;
 }
 fn part_iq4_xs(step: u32) -> u32 {
     return step;
 }
 fn four_iq4_xs(h: Head, c: u32) -> vec4<f32> {
-    return h.scale * iq4_values(h.a[c]) + vec4<f32>(h.add);
+    return h.scale * iq4_values(h.a[c]);
 }
 
 // IQ3_XXS: 98-byte super-blocks. A byte selects four magnitudes; a word per

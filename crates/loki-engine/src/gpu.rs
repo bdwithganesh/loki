@@ -4240,10 +4240,7 @@ impl GpuShared {
                             kv_step: (kv_dim / 4) as u32,
                             scale: 1.0 / (cfg.key_len as f32).sqrt(),
                             parts: layout.scores / 4,
-                            span: 0,
-                            window: 0,
-                            start: 0,
-                            tokens: 0,
+                            ..Default::default()
                         };
                         let part = MdKind::AttnPart {
                             kv_heads: n_head_kv as u32,
@@ -5318,10 +5315,7 @@ impl GpuShared {
                             kv_step: kv_dim_u / 4,
                             scale: attn_scale,
                             parts: act_layout.scores / 4,
-                            span: 0,
-                            window: 0,
-                            start: 0,
-                            tokens: 0,
+                            ..Default::default()
                         };
                         let part = StepKind::AttnPart {
                             kv_heads: n_head_kv as u32,

@@ -6503,4 +6503,45 @@ mod tests {
         assert_eq!(cache.slot_location(1), (0, 8));
         assert_eq!(cache.slot_location(2), (1, 0));
     }
+    /// Times of passes over real text, with and without the draft block.
+    #[test]
+    #[ignore = "needs the model, MODEL=path"]
+    fn times_of_passes_in_a_real_model() {
+        let gguf = Arc::new(GgufFile::open(std::env::var("MODEL").unwrap()).unwrap());
+        let cfg = Qwen4ExpConfig::from_gguf(&gguf).unwrap();
+        let tokenizer = loki_tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
+        let text = include_str!("../lookahead.rs");
+        let tokens = tokenizer.encode(&text[..24_000]);
+        for draft in [false, true] {
+            let shared =
+                Qwen4ExpGpuShared::new(gguf.clone(), cfg.clone(), 8192, 1, None, None, draft)
+                    .unwrap();
+            let mut runner = Qwen4ExpGpuRunner::from_shared(shared, 8192).unwrap();
+            runner.prefill_batch(&tokens[..1500], 0, true).unwrap();
+            for round in 0..2 {
+                for count in 1..=PREFILL_CHUNK_TOKENS {
+                    let before = runner.shared.cache_stats();
+                    let mut times: Vec<f64> = (0..40)
+                        .map(|_| {
+                            let pos = runner.position();
+                            let begin = std::time::Instant::now();
+                            let next = &tokens[pos..pos + count];
+                            runner.speculate(next, pos, 0, false).unwrap();
+                            begin.elapsed().as_secs_f64() * 1e3
+                        })
+                        .collect();
+                    let mean = times.iter().sum::<f64>() / times.len() as f64;
+                    times.sort_by(f64::total_cmp);
+                    let after = runner.shared.cache_stats();
+                    eprintln!(
+                        "draft {draft}, round {round}, {count} tokens: median {:.1} mean {mean:.1} ms, {} experts, {} fetched, {:.1} MB",
+                        times[20],
+                        (after.0 + after.1 - before.0 - before.1) / 40,
+                        (after.1 - before.1) / 40,
+                        (after.2 - before.2) as f64 / 40e6,
+                    );
+                }
+            }
+        }
+    }
 }

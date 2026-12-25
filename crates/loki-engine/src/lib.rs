@@ -14,7 +14,7 @@ pub mod deepseek_v41;
 pub mod dense_tier;
 pub mod disk_stream;
 pub mod expert_tier;
-#[cfg(feature = "fixtures")]
+#[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 pub mod forward;
 pub mod generate;
@@ -32,11 +32,15 @@ pub mod gpu_choice;
 #[cfg(feature = "gpu")]
 mod gpu_context;
 #[cfg(feature = "gpu")]
+mod gpu_draft;
+#[cfg(feature = "gpu")]
 mod gpu_errors;
 #[cfg(feature = "gpu")]
 mod gpu_gemm;
 #[cfg(feature = "gpu")]
 pub mod gpu_headless;
+#[cfg(feature = "gpu")]
+mod gpu_layers;
 #[cfg(feature = "gpu")]
 pub mod gpu_lru;
 #[cfg(feature = "gpu")]
@@ -167,7 +171,7 @@ pub use speculative::{
     is_strong_acceptance, prompt_lookup, round_is_profitable, verify_greedy, DraftGate,
     SpeculativeMode, VerifyOutcome, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
 };
-#[cfg(feature = "fixtures")]
+#[cfg(any(test, feature = "fixtures"))]
 pub use synth_moe::{write_synthetic_moe, SyntheticMoeSpec};
 pub use vision::{
     PreparedVisionBatch, VisionRuntime, VisionTower, IMAGE_PLACEHOLDER, MINIMAX_IMAGE_TOKEN,

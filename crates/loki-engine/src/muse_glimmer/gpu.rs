@@ -16,8 +16,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bytemuck::{Pod, Zeroable};
 use loki_gguf::{GgmlType, GgufFile, Value};
@@ -27,10 +26,16 @@ use crate::config::{join_rotary_pairs, KvCacheType};
 use crate::gpu_attention::{self, AttendParams};
 use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_draft::{DraftCache, DraftFile, DraftModel};
 use crate::gpu_errors::{ErrorScope, GpuErrors};
+use crate::gpu_layers::{
+    bind_group, bind_group_layout, make_pipeline, read_floats, ParamWriter, ATTENTION,
+    UNIFORM_BYTES,
+};
 use crate::gpu_memory::WeightBuffer;
 use crate::gpu_stream::OnDemand;
 use crate::keeps::{Both, InVram, Keeps, Marks, Memory, Rows, Vram};
+use crate::lookahead::{Draft, Speculation, SpeculativeRunner};
 use crate::muse_glimmer::config::{
     source_rotary_split_half, MuseGlimmerConfig, MuseGlimmerGpuSummary,
 };
@@ -39,6 +44,7 @@ use crate::muse_glimmer::runner::MuseGlimmerRunner;
 use crate::muse_glimmer::state::SlotState;
 use crate::planner::{budget_bytes_from_mib, MIB};
 use crate::prompt_images::PromptImages;
+use crate::sampler::argmax;
 use crate::EngineError;
 
 mod prompt;
@@ -55,7 +61,7 @@ pub const DEFAULT_MUSE_VRAM_BUDGET_MIB: u64 = 15_360;
 
 /// Headroom kept inside the budget. This planner counts every buffer it will
 /// allocate exactly, so it only has to cover driver/pipeline overhead.
-const MUSE_VRAM_HEADROOM_PERCENT: u64 = 4;
+pub(crate) const MUSE_VRAM_HEADROOM_PERCENT: u64 = 4;
 
 fn align_up_u64(n: u64, align: u64) -> u64 {
     if n == 0 {
@@ -77,9 +83,6 @@ const MUSE_QUEUED_TOKENS: usize = 3;
 /// arena reserves 2 MiB for 2048 slots; alignments above 1024 bytes would
 /// exceed that reservation.
 const MUSE_UNIFORM_ALIGN_LIMIT: u32 = 1024;
-/// Uniform binding size shared by every Muse-Glimmer kernel; every parameter
-/// struct fits within this size.
-const MUSE_UNIFORM_BINDING_BYTES: u64 = 128;
 /// Uniform arena reservation accounted by the planner (2048 slots x up to
 /// 1024-byte alignment).
 const MUSE_UNIFORM_ARENA_RESERVE_BYTES: u64 = 2 * MIB;
@@ -611,7 +614,7 @@ pub(crate) fn estimate_fixed_bytes(
     let scratch_slot = align_up_u64(act.bytes, 256)
         .saturating_add(align_up_u64(readback_elems(cfg, full) * 4, 256))
         .saturating_add(MUSE_UNIFORM_ARENA_RESERVE_BYTES);
-    let prompts = prompt::estimated_bytes(cfg);
+    let prompts = prompt::estimated_bytes(cfg, full);
     let scratch_total = scratch_slot.saturating_mul(slots).saturating_add(prompts);
     let _total = weights
         .saturating_add(aux)
@@ -891,37 +894,6 @@ struct Pipelines {
     elem: wgpu::ComputePipeline,
 }
 
-fn make_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    label: &str,
-    module: &wgpu::ShaderModule,
-    entry: &str,
-) -> wgpu::ComputePipeline {
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        module,
-        entry_point: entry,
-        compilation_options: Default::default(),
-    })
-}
-
-/// The attention kernels with the bindings of this module.
-pub(super) const ATTENTION_BINDINGS: gpu_attention::Bindings = gpu_attention::Bindings {
-    source: "
-@group(0) @binding(0) var<uniform> p: AttendParams;
-@group(0) @binding(1) var<storage, read_write> act: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> kv: array<vec2<u32>>;
-
-fn first_position() -> u32 { return p.start; }
-fn token_count() -> u32 { return p.tokens; }
-fn kv_offset() -> u32 { return 0u; }
-",
-    ring: true,
-    splits: gpu_attention::SPLITS,
-};
-
 fn build_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -957,70 +929,12 @@ fn build_pipelines(
         attn: make_pipeline(device, layout, "muse-attn", &attn_mod, "main"),
         split_attn: gpu_attention::fits(cfg.head_dim, cfg.n_head / cfg.n_head_kv).then(|| {
             let group = cfg.n_head / cfg.n_head_kv;
-            let source = gpu_attention::source(cfg.head_dim, group, 1, ATTENTION_BINDINGS);
+            let source = gpu_attention::source(cfg.head_dim, group, 1, ATTENTION);
             let module = mk("muse-split-attn", &source);
             ["part", "join"].map(|entry| make_pipeline(device, layout, entry, &module, entry))
         }),
         elem: make_pipeline(device, layout, "muse-elem", &elem_mod, "main"),
     }
-}
-
-fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("muse-bind-layout"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(MUSE_UNIFORM_BINDING_BYTES),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ],
-    })
 }
 
 fn check_storage_size(
@@ -1248,48 +1162,6 @@ fn try_fuse_matrices(
     }))
 }
 
-fn make_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    label: &str,
-    uniform: &wgpu::Buffer,
-    act: &wgpu::Buffer,
-    aux: &wgpu::Buffer,
-    weight: &wgpu::Buffer,
-    kv: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: uniform,
-                    offset: 0,
-                    size: NonZeroU64::new(MUSE_UNIFORM_BINDING_BYTES),
-                }),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: act.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: aux.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: weight.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: kv.as_entire_binding(),
-            },
-        ],
-    })
-}
-
 /// Shared GPU resources for one loaded Muse-Glimmer model (one device, all
 /// GPU-resident weights, aux tables and pipelines). Engine slots share it and
 /// keep their own KV, scratch, uniform arena and bind groups.
@@ -1321,6 +1193,8 @@ pub struct MuseGlimmerGpuShared {
     full_gpu: bool,
     /// For the prompts of all slots, one chunk at a time.
     prompt: Mutex<OnDemand<prompt::PromptPass>>,
+    /// Guesses what follows. Locked after `prompt`.
+    draft: OnceLock<Mutex<DraftModel>>,
 }
 
 impl MuseGlimmerGpuShared {
@@ -1393,7 +1267,7 @@ impl MuseGlimmerGpuShared {
         let max_buffer = limits.max_buffer_size;
         let max_binding = limits.max_storage_buffer_binding_size as u64;
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment.max(1);
-        let uniform_stride = align_up_u64(MUSE_UNIFORM_BINDING_BYTES, uniform_alignment as u64);
+        let uniform_stride = align_up_u64(UNIFORM_BYTES, uniform_alignment as u64);
         let uniform_slots = (16usize).saturating_add(layers.saturating_mul(28));
         let arena_bytes = (uniform_slots as u64)
             .checked_mul(uniform_stride)
@@ -1580,6 +1454,7 @@ impl MuseGlimmerGpuShared {
                 kv_bytes_gpu_per_slot,
                 full_gpu,
                 prompt: Mutex::default(),
+                draft: OnceLock::new(),
             })
         };
         let result = build();
@@ -1679,16 +1554,8 @@ impl MuseGlimmerGpuShared {
         kv_layers: &[wgpu::Buffer],
     ) -> BindGroups {
         let bg = |label: &str, weight: &wgpu::Buffer, kv: &wgpu::Buffer| {
-            make_bind_group(
-                &self.device,
-                &self.layout,
-                label,
-                uniform,
-                act,
-                &self.aux,
-                weight,
-                kv,
-            )
+            let buffers = [uniform, act, &self.aux, weight, kv];
+            bind_group(&self.device, &self.layout, label, buffers)
         };
         BindGroups {
             plain: bg("muse-plain-bg", &self.dummy_weight, &self.dummy_kv),
@@ -1784,6 +1651,8 @@ impl MuseGlimmerGpuShared {
                 images: PromptImages::default(),
                 groups,
                 prompt_caches: None,
+                draft: None,
+                rows: Vec::new(),
             })
         })();
         let scope_result = scopes.finish();
@@ -1808,42 +1677,6 @@ impl MuseGlimmerGpuShared {
             ));
         }
         result
-    }
-}
-
-struct ParamWriter {
-    data: Vec<u8>,
-    stride: usize,
-    used: usize,
-    slots: usize,
-}
-
-impl ParamWriter {
-    fn new(data: Vec<u8>, stride: u64, slots: usize) -> Self {
-        Self {
-            data,
-            stride: stride as usize,
-            used: 0,
-            slots,
-        }
-    }
-
-    fn push<T: Pod>(&mut self, value: &T) -> Result<u32, EngineError> {
-        if self.used >= self.slots {
-            return Err(gpu_err(format!(
-                "uniform parameter arena exhausted ({} slots); model layer count exceeds the arena bound",
-                self.slots
-            )));
-        }
-        let offset = self.used * self.stride;
-        self.used += 1;
-        let bytes = bytemuck::bytes_of(value);
-        let end = offset + bytes.len();
-        if self.data.len() < end {
-            self.data.resize(end, 0);
-        }
-        self.data[offset..end].copy_from_slice(bytes);
-        u32::try_from(offset).map_err(|_| gpu_err("uniform offset exceeds u32"))
     }
 }
 
@@ -2022,29 +1855,6 @@ fn encode_elem<'a>(
     Ok(())
 }
 
-fn map_readback_f32(
-    device: &wgpu::Device,
-    buffer: &wgpu::Buffer,
-    count: usize,
-) -> Result<Vec<f32>, EngineError> {
-    let bytes = (count * 4) as u64;
-    let slice = buffer.slice(0..bytes);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    let _ = device.poll(wgpu::Maintain::Wait);
-    rx.recv()
-        .map_err(|_| gpu_err("readback map callback dropped"))?
-        .map_err(|e| gpu_err(format!("readback map failed: {e}")))?;
-    let out = {
-        let data = slice.get_mapped_range();
-        bytemuck::cast_slice::<u8, f32>(&data).to_vec()
-    };
-    buffer.unmap();
-    Ok(out)
-}
-
 /// Bind groups of one runner, which differ in the weights and the KV layer.
 struct BindGroups {
     plain: wgpu::BindGroup,
@@ -2077,6 +1887,10 @@ pub struct MuseGlimmerGpuRunner {
     groups: BindGroups,
     /// `kv_layers` for the kernels of [`prompt`].
     prompt_caches: Option<Vec<wgpu::BindGroup>>,
+    /// What the draft model knows of the sequence, if there is one.
+    draft: Option<DraftCache>,
+    /// Logits after each token of the last [`SpeculativeRunner::speculate`].
+    rows: Vec<f32>,
     /// Image rows of the current prompt.
     images: PromptImages,
 }
@@ -2119,6 +1933,7 @@ impl InVram for MuseGlimmerGpuRunner {
 
     fn go_on(&mut self, tokens: &[u32], known: usize, [high_water, ..]: Marks) {
         self.checkpoints.forget_after(known);
+        self.rewind_draft(known);
         self.images = PromptImages::default();
         self.pos = tokens.len();
         self.high_water = high_water as usize;
@@ -2153,8 +1968,16 @@ impl MuseGlimmerGpuRunner {
         Ok(())
     }
 
+    /// The draft model forgets the tokens from position `pos` on.
+    fn rewind_draft(&mut self, pos: usize) {
+        if let Some(cache) = &mut self.draft {
+            cache.rewind(pos);
+        }
+    }
+
     pub fn reset(&mut self) {
         self.checkpoints.forget_after(0);
+        self.rewind_draft(0);
         self.pos = 0;
         self.high_water = 0;
         self.images = PromptImages::default();
@@ -2196,6 +2019,7 @@ impl MuseGlimmerGpuRunner {
             return Ok(());
         }
         self.checkpoints.forget_after(pos);
+        self.rewind_draft(pos);
         self.images.truncate(pos);
         self.pos = pos;
         Ok(())
@@ -2240,6 +2064,7 @@ impl MuseGlimmerGpuRunner {
             return 0;
         };
         self.images.truncate(pos);
+        self.rewind_draft(reached);
         self.pos = reached;
         self.high_water = high_water as usize;
         reached
@@ -2293,16 +2118,10 @@ impl MuseGlimmerGpuRunner {
                 break;
             }
             // The bind groups keep the replaced buffer alive.
-            self.groups.kv[layer] = make_bind_group(
-                &shared.device,
-                &shared.layout,
-                "muse-kv-bg",
-                &self.uniform,
-                &self.act,
-                &shared.aux,
-                &shared.dummy_weight,
-                kv,
-            );
+            let (aux, weight) = (&shared.aux, &shared.dummy_weight);
+            let buffers = [&self.uniform, &self.act, aux, weight, &*kv];
+            self.groups.kv[layer] =
+                bind_group(&shared.device, &shared.layout, "muse-kv-bg", buffers);
             resize.release_replaced();
         }
         if result.is_ok() {
@@ -2357,7 +2176,21 @@ impl MuseGlimmerGpuRunner {
                 self.pos
             )));
         }
-        self.run_forward(token, pos, true)?;
+        if token as usize >= self.shared.cfg.n_vocab {
+            return Err(EngineError::InvalidToken(token));
+        }
+        if pos >= self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: pos + 1,
+                capacity: self.capacity,
+            });
+        }
+        match self.pass(&[token], pos, 1)? {
+            Some((_, logits)) => self.logits = logits,
+            None => {
+                self.run_forward(token, pos, true)?;
+            }
+        }
         Ok(&self.logits)
     }
 
@@ -2409,7 +2242,10 @@ impl MuseGlimmerGpuRunner {
         let mut done = 0;
         while done < tokens.len() {
             let (rest, pos) = (&tokens[done..], start_pos + done);
-            if let Some((count, _)) = self.prefill_chunk(rest, pos, need_last_logits)? {
+            if let Some((count, logits)) = self.pass(rest, pos, usize::from(need_last_logits))? {
+                if !logits.is_empty() {
+                    self.logits = logits;
+                }
                 done += count;
                 continue;
             }
@@ -2434,18 +2270,16 @@ impl MuseGlimmerGpuRunner {
         }
     }
 
-    /// Run the first of `tokens` through the layers together and return how many, with
-    /// their hidden states if there are layers on the processor. `None` if there are too
-    /// few, or the kernels for that cannot be used.
-    fn prefill_chunk(
+    /// Run the first of `tokens` through the layers together and return how many. With
+    /// them come the logits after the last `logits` of `tokens`, if all of them ran, or
+    /// all hidden states if there are layers on the processor. `None` if the kernels for
+    /// that cannot be used.
+    fn pass(
         &mut self,
         tokens: &[u32],
         pos: usize,
-        need_last_logits: bool,
+        logits: usize,
     ) -> Result<Option<(usize, Vec<f32>)>, EngineError> {
-        if tokens.len() < prompt::WORTH_TOKENS {
-            return Ok(None);
-        }
         let shared = Arc::clone(&self.shared);
         let mut pass = shared.prompt.lock().unwrap_or_else(PoisonError::into_inner);
         let new = |tokens| prompt::PromptPass::new(&shared, tokens);
@@ -2453,7 +2287,8 @@ impl MuseGlimmerGpuRunner {
             return Ok(None);
         };
         let count = tokens.len().min(pass.tokens);
-        let want_logits = shared.full_gpu && need_last_logits && count == tokens.len();
+        let all = shared.full_gpu && count == tokens.len();
+        let logits = if all { logits } else { 0 };
         let n_embd = shared.cfg.n_embd;
         let mut x = vec![0.0f32; count * n_embd];
         for (i, row) in x.chunks_exact_mut(n_embd).enumerate() {
@@ -2463,25 +2298,18 @@ impl MuseGlimmerGpuRunner {
             self.prompt_caches = Some(pass.cache_bindings(&shared, &self.kv_layers));
         }
         let caches = self.prompt_caches.as_deref().unwrap_or_default();
-        let finish = |encoder: &mut wgpu::CommandEncoder, scratch: &wgpu::Buffer, last: u64| {
-            if !want_logits {
-                return Ok(());
-            }
-            let to = u64::from(self.act_layout.x) * 4;
-            encoder.copy_buffer_to_buffer(scratch, last, &self.act, to, (n_embd * 4) as u64);
-            let mut writer = ParamWriter::new(Vec::new(), self.uniform_stride, self.uniform_slots);
-            self.encode_logits(encoder, &shared, &mut writer)?;
-            shared.queue.write_buffer(&self.uniform, 0, &writer.data);
-            Ok(())
-        };
         let scopes = ErrorScope::new(&shared.device);
-        let result = pass.run(&shared, caches, self.capacity, &x, pos, finish);
+        let model = shared.draft.get().map(Mutex::lock);
+        let mut model = model.map(|model| model.unwrap_or_else(PoisonError::into_inner));
+        let draft = model.as_deref_mut().zip(self.draft.as_mut());
+        let result = pass.run(&shared, caches, self.capacity, &x, pos, logits, draft);
+        drop(model);
         let scopes = scopes.finish();
         // Some layers may already have overwritten old positions.
         self.high_water = self.high_water.max(pos + count);
         scopes.map_err(|errors| {
             let message = |what: &str, err: &wgpu::Error| {
-                format!("{what} during a Muse-Glimmer prompt at position {pos}: {err}")
+                format!("{what} in a Muse-Glimmer pass at position {pos}: {err}")
             };
             scope_failure(
                 errors,
@@ -2490,16 +2318,51 @@ impl MuseGlimmerGpuRunner {
             )
         })?;
         result?;
-        if want_logits {
-            self.read_logits()?;
-        }
-        let hidden = if shared.full_gpu {
-            Vec::new()
+        let results = if shared.full_gpu {
+            logits * shared.cfg.n_vocab
         } else {
-            pass.read_hidden(&shared, count)?
+            x.len()
+        };
+        let results = if results > 0 {
+            pass.results(&shared, results)?
+        } else {
+            Vec::new()
         };
         self.pos = pos + count;
-        Ok(Some((count, hidden)))
+        Ok(Some((count, results)))
+    }
+
+    /// Guesses of the draft model for up to `count` tokens after `anchor`, the token that
+    /// comes next. None if there is no such model, or it does not know the text.
+    fn guess(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let mut pass = shared.prompt.lock().unwrap_or_else(PoisonError::into_inner);
+        let (OnDemand::Ready(pass), Some(model), Some(cache)) =
+            (&mut *pass, shared.draft.get(), &mut self.draft)
+        else {
+            return Ok(Vec::new());
+        };
+        let mut model = model.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = count.min(model.most_guesses());
+        if count == 0 || !model.knows(cache, self.pos) {
+            return Ok(Vec::new());
+        }
+        let row = |token: u32| {
+            shared
+                .gguf
+                .tensor_row_f32("token_embd.weight", token as usize)
+        };
+        let mut x = row(anchor)?;
+        x.extend(row(model.cfg.mask_token)?.repeat(count));
+        let scopes = ErrorScope::new(&shared.device);
+        let result = pass.guess(&shared, (&mut *model, cache), &x, self.pos);
+        scopes
+            .finish()
+            .map_err(|errors| gpu_err(errors.to_string()))?;
+        result?;
+        let n_vocab = shared.cfg.n_vocab;
+        let logits = pass.results(&shared, count * n_vocab)?;
+        model.choose(anchor, &logits, n_vocab)
     }
 
     /// Normalised embedding of the token at `pos`, or the row of its image.
@@ -2573,7 +2436,7 @@ impl MuseGlimmerGpuRunner {
 
     fn read_logits(&mut self) -> Result<(), EngineError> {
         let n_vocab = self.shared.cfg.n_vocab;
-        let values = map_readback_f32(&self.shared.device, &self.readback, n_vocab)?;
+        let values = read_floats(&self.shared.device, &self.readback, n_vocab)?;
         self.logits.copy_from_slice(&values);
         Ok(())
     }
@@ -2593,6 +2456,9 @@ impl MuseGlimmerGpuRunner {
                 "position mismatch: expected {pos}, runner is at {}",
                 self.pos
             )));
+        }
+        if let Some((_, hidden)) = self.pass(&[token], pos, 0)? {
+            return Ok(hidden);
         }
         let hidden = self.run_forward(token, pos, false)?;
         hidden.ok_or_else(|| gpu_err("partial GPU runner did not return a hidden state"))
@@ -2787,6 +2653,7 @@ impl MuseGlimmerGpuRunner {
                                 },
                                 start: pos as u32,
                                 tokens: 1,
+                                ..Default::default()
                             };
                             let off = writer.push(&params)?;
                             pass.set_bind_group(0, kv_bg, &[off]);
@@ -3000,7 +2867,7 @@ impl MuseGlimmerGpuRunner {
             self.read_logits()?;
             None
         } else if need_hidden_readback {
-            Some(map_readback_f32(&shared.device, &self.readback, hidden)?)
+            Some(read_floats(&shared.device, &self.readback, hidden)?)
         } else {
             self.queued.extend(submitted);
             if self.queued.len() > MUSE_QUEUED_TOKENS {
@@ -3013,6 +2880,96 @@ impl MuseGlimmerGpuRunner {
         };
         self.pos = pos + 1;
         Ok(result)
+    }
+}
+
+impl MuseGlimmerGpuRunner {
+    /// Load a draft model for all `runners`, which share a model.
+    pub(crate) fn load_draft(
+        mut runners: Vec<&mut Self>,
+        file: DraftFile,
+    ) -> Result<(), EngineError> {
+        let Some(first) = runners.first() else {
+            return Ok(());
+        };
+        let shared = Arc::clone(&first.shared);
+        let later = prompt::estimated_bytes(&shared.cfg, true);
+        file.has_room(&shared.device, runners.len(), later)?;
+        let model = DraftModel::new(&shared.device, &shared.queue, file)?;
+        let caches: Result<Vec<_>, _> = runners.iter().map(|_| model.new_cache()).collect();
+        for (runner, cache) in runners.iter_mut().zip(caches?) {
+            runner.draft = Some(cache);
+        }
+        let _ = shared.draft.set(Mutex::new(model));
+        Ok(())
+    }
+}
+
+impl SpeculativeRunner for MuseGlimmerGpuRunner {
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn position(&self) -> usize {
+        self.pos
+    }
+
+    fn rewind(&mut self, len: usize) -> Result<(), EngineError> {
+        Self::rewind(self, len)
+    }
+
+    fn can_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    fn has_draft_model(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    // Measured on an RTX 4080 with a draft model of 0.8 GiB.
+    fn draft_time(&self, count: usize) -> f32 {
+        0.13 + 0.03 * count as f32
+    }
+
+    fn pass_time(&self, tokens: usize) -> f32 {
+        let extra = tokens.saturating_sub(1) as f32;
+        1.0 + 0.08 * extra + 0.008 * extra * extra
+    }
+
+    fn draft(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError> {
+        self.guess(anchor, count)
+    }
+
+    fn speculate(&mut self, tokens: &[u32], need_logits: bool) -> Result<Speculation, EngineError> {
+        self.ensure_full()?;
+        let n_vocab = self.shared.cfg.n_vocab;
+        let room = self.capacity.saturating_sub(self.pos);
+        let tokens = &tokens[..tokens.len().min(room).min(prompt::FEW)];
+        if let Some(&token) = tokens.iter().find(|&&token| token as usize >= n_vocab) {
+            return Err(EngineError::InvalidToken(token));
+        }
+        let Some(&first) = tokens.first() else {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: self.pos + 1,
+                capacity: self.capacity,
+            });
+        };
+        self.rows = match self.pass(tokens, self.pos, tokens.len())? {
+            Some((_, rows)) => rows,
+            None => self.forward_token(first, self.pos)?.to_vec(),
+        };
+        let greedy = self.rows.chunks_exact(n_vocab).map(argmax).collect();
+        if !need_logits {
+            self.rows.clear();
+        }
+        Ok(Speculation {
+            greedy,
+            ..Speculation::default()
+        })
+    }
+
+    fn logit_rows(&self) -> &[f32] {
+        &self.rows
     }
 }
 
@@ -3288,7 +3245,7 @@ impl MuseGlimmerHybridRunner {
                 self.cpu.position()
             )));
         }
-        let Some((count, hidden)) = self.gpu.prefill_chunk(tokens, pos, false)? else {
+        let Some((count, hidden)) = self.gpu.pass(tokens, pos, 0)? else {
             return Ok(None);
         };
         let want = need_last_logits && count == tokens.len();
