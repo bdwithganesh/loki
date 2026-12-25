@@ -10,12 +10,13 @@
 A 35B model reads 1,150 and writes 160 tokens per second with one 16 GB graphics card.<br>
 No Python, no CUDA toolkit, no cloud: one program in Rust.
 
+[![Release](https://img.shields.io/github/v/release/bdwithganesh/loki?style=flat-square)](https://github.com/bdwithganesh/loki/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-B4532A?style=flat-square)](Cargo.toml)
 ![Windows, Linux, macOS](https://img.shields.io/badge/runs%20on-Windows%20%7C%20Linux%20%7C%20macOS-57606a?style=flat-square)
 ![Vulkan, Metal, Direct3D 12, CPU](https://img.shields.io/badge/uses-Vulkan%20%7C%20Metal%20%7C%20Direct3D%2012%20%7C%20CPU-57606a?style=flat-square)
 
-[Start](#start-in-two-commands) · [What it does](#what-you-can-do-with-it) · [Coding tools](#your-coding-tool-with-a-local-model) · [Speed](#speed) · [Your hardware](#what-runs-on-your-hardware) · [Models](#models) · [API](#use-it-from-your-programs) · [Questions](#questions) · [Docs](#documentation)
+[Start](#start) · [What it does](#what-you-can-do-with-it) · [Chat page](#the-chat-page) · [Coding tools](#your-coding-tool-with-a-local-model) · [Speed](#speed) · [Your hardware](#what-runs-on-your-hardware) · [Models](#models) · [API](#use-it-from-your-programs) · [Questions](#questions) · [Docs](#documentation)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.gif">
@@ -39,18 +40,26 @@ No Python, no CUDA toolkit, no cloud: one program in Rust.
 - **It stays at home.** Models, chats and files are on your computer. Loki goes online to download a
   model that you name, and to search the web if you switch that on. Nothing else.
 
-## Start in two commands
+## Start
 
-You need [Rust](https://rustup.rs) 1.89 or newer. Building takes a few minutes, once:
+Download a prebuilt binary from [Releases](https://github.com/bdwithganesh/loki/releases) (Windows
+x64 `.zip`, Linux x64/ARM64 `.tar.gz` and `.deb`, macOS Apple Silicon and Intel `.tar.gz`, with
+`SHA256SUMS`), or install from source with [Rust](https://rustup.rs) 1.89 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/bdwithganesh/loki loki-cli
+```
+
+Then start the chat page and server with one command:
+
+```sh
 loki serve Qwen/Qwen3-8B-GGUF:Q4_K_M --open
 ```
 
-The second command downloads the model (5 GB) and opens the chat page. Loki chooses the device, the
-memory split and the context by itself. Programs that are ready to run will come with the first
-release.
+This downloads the model (5 GB) and opens the chat page. Loki chooses the device, the memory split
+and the context by itself. For models that see images, `loki serve` and `loki run ... --image` find
+a sibling `mmproj` file automatically (`--mmproj none` leaves it out); Muse-Glimmer also picks up a
+sibling DFlash-2 draft file automatically.
 
 **Which model to begin with?** `loki doctor` looks at your computer and tells which models fit. As a
 rule of thumb:
@@ -124,6 +133,23 @@ The chat page and `loki agent` give every model tools, instructions for the kind
 checks, also models that were never trained to use tools. In a folder that you name, agents read,
 change and run things, and ask you before every change. They remember what you tell them about
 yourself, and you can see and delete all of it.
+
+### The chat page
+
+`loki serve MODEL --open` opens the built-in local page — embedded directly in the binary, with no
+external scripts, fonts or network requests.
+
+- **Focused composer.** An empty chat centers the prompt with quick starters. **`+`** attaches
+  pictures and files, switches web search on or off, and picks a skill; the **model menu** switches
+  installed models and thinking level directly from the box.
+- **Readable answers.** Tool steps stream live while the model works and fold into one summary line
+  afterwards. Code is syntax-highlighted, tables right-align numbers, and TeX formulas render as
+  MathML.
+- **Artifacts and versions.** Files the model writes appear as cards that open in a side-by-side
+  **Preview / Code** panel. Retries and edits to your last message keep earlier answers beside the
+  new one (`‹ 1/2 ›`), and any turn can branch into its own chat.
+- **Fast navigation.** Collapsible icon rail, rename / pin / Markdown export per chat, `Ctrl+K`
+  full-text search across chats, settings and commands, and light/dark themes.
 
 ### Does that make a model better?
 
@@ -215,12 +241,12 @@ Linux (x64 and ARM64, on the processor) and on macOS (Apple silicon, on its GPU)
 
 ## Models
 
-| Family | Models | Images |
-|---|---|:---:|
-| Llama, Mistral, Qwen2, Qwen2.5, Qwen3 | every size | |
-| Mixtral, Qwen3-MoE | every size | |
-| Qwen4 | Qwen4-35B-A3B, with next-token prediction | yes |
-| Muse-Glimmer | 1.5 30B | yes |
+| Model | Family | Images | Notes |
+|---|---|:---:|---|
+| Llama, Mistral, Qwen2, Qwen2.5, Qwen3 | dense, every size | | multi-request GPU batching |
+| Mixtral, Qwen3-MoE | MoE, every size | | quantized weights on GPU or hybrid |
+| Qwen4-35B-A3B | MoE (35B) | yes | GPU image encoder (~2 s first token on 1280×720), built-in next-token prediction |
+| Muse-Glimmer 1.5 30B | dense (30B) | yes | GPU image encoder, automatic DFlash-2 draft model (`65 tok/s` server mean vs `37` without) |
 
 **Models of 150 GB and more** have a program of their own,
 [loki-big-moe](https://github.com/bdwithganesh/loki-big-moe): GLM-5.3-Flash, MiMo-V2.6-Flash, MiniMax-M3.1-Flash and DeepSeek-V4.1-Flash,
