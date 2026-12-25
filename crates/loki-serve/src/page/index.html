@@ -8,11 +8,14 @@
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="chat.css">
 <script src="markdown.js" defer></script>
+<script src="math.js" defer></script>
+<script src="code.js" defer></script>
 <script src="store.js" defer></script>
 <script src="work.js" defer></script>
 <script src="desk.js" defer></script>
 <script src="turns.js" defer></script>
 <script src="agents.js" defer></script>
+<script src="menus.js" defer></script>
 <script src="settings.js" defer></script>
 <script src="chat.js" defer></script>
 </head>
@@ -36,81 +39,87 @@
     <path id="i-trash" d="M4 6h12M8 6V4h4v2M5.5 6l.7 10h7.600l.7-10M8.5 9v4M11.5 9v4"/>
     <path id="i-rail" d="M3 4h14v12H3zM8 4v12"/>
     <path id="i-down" d="M6 8.500l4 4 4-4"/>
+    <path id="i-left" d="M12 5.500L7.500 10l4.500 4.500"/>
+    <path id="i-right" d="M8 5.500l4.500 4.500L8 14.500"/>
+    <path id="i-end" d="M10 4v11M5.500 10.500L10 15l4.500-4.500"/>
+    <path id="i-copy" d="M7.500 7.500h8.500V16H7.500zM12.500 7.500V4H4v8.500h3.500"/>
+    <path id="i-check" d="M4.500 10.500l3.700 3.700 7.300-8"/>
+    <path id="i-again" d="M15.500 8A6 6 0 1 0 16 11.500M15.800 4.300V8h-3.700"/>
+    <path id="i-edit" d="M4 16l.8-3.400L13 4.400a1.700 1.700 0 0 1 2.500 2.500L7.400 15.200 4 16M11.700 5.700l2.500 2.500"/>
+    <path id="i-branch" d="M6 7.500v5M6 7.500a1.800 1.800 0 1 0 0-3.600 1.800 1.800 0 0 0 0 3.600M6 16.100a1.800 1.800 0 1 0 0-3.600 1.800 1.800 0 0 0 0 3.600M14 9.100a1.800 1.800 0 1 0 0-3.600 1.800 1.800 0 0 0 0 3.600M14 9.100c0 3-3.500 2.400-6.200 4"/>
+    <path id="i-more" d="M4.700 10h.1M10 10h.1M15.200 10h.1"/>
+    <path id="i-pin" d="M7.200 3.500h5.600M8.200 3.500v5L5.800 11.500h8.400L11.800 8.500v-5M10 11.500V17"/>
+    <path id="i-save" d="M10 3.500v9M6.200 9L10 12.800 13.800 9M4 16h12"/>
+    <path id="i-file" d="M5.500 3h6l3.500 3.500V17h-9.500zM11.500 3v3.500H15"/>
+    <path id="i-page" d="M3 4h14v12H3zM3 7.500h14M5.500 5.800h.1M7.500 5.800h.1"/>
+    <path id="i-picture" d="M3 4h14v12H3zM3 13.500l4-4 3.500 3.500 2.500-2.500 4 4M12.900 7.500h.1"/>
+    <path id="i-film" d="M3 5h14v10H3zM8.500 7.800v4.400L12 10z"/>
+    <path id="i-skill" d="M10 3.200l1.900 4.900 4.900 1.900-4.900 1.900L10 16.800l-1.900-4.900L3.200 10l4.900-1.900z"/>
+    <path id="i-wide" d="M11.500 4H16v4.500M16 4l-5 5M8.500 16H4v-4.500M4 16l5-5"/>
+    <path id="i-files" d="M3 5.500h5l1.500 2H17V16H3z"/>
   </defs>
 </svg>
 
 <aside id="rail" aria-label="Chats">
   <div class="brand">
-    <svg class="mark" viewBox="305 58 590 160" role="img" aria-label="Loki">
-      <use href="#mark"/>
-      <circle class="track" cx="537" cy="138" r="60.5"/>
-      <circle class="gauge" cx="537" cy="138" r="60.5" pathLength="100"/>
-    </svg>
-    <p id="fill" class="quiet"></p>
+    <button id="home" type="button" title="New chat">
+      <svg class="mark" viewBox="305 58 590 160" role="img" aria-label="Loki">
+        <use href="#mark"/>
+        <circle class="track" cx="537" cy="138" r="60.5"/>
+        <circle class="gauge" cx="537" cy="138" r="60.5" pathLength="100"/>
+      </svg>
+    </button>
+    <button id="open-rail" type="button" class="round" aria-label="Show or hide the chats" title="Show or hide the chats (Ctrl B)" aria-expanded="true" aria-controls="rail"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-rail"/></svg></button>
   </div>
   <nav aria-label="Begin">
-    <button id="new-chat" type="button"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-plus"/></svg>New chat</button>
-    <button id="open-board" type="button"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-agents"/></svg>Agents</button>
-    <button id="find" type="button"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-search"/></svg>Find<span class="hint"><kbd>Ctrl</kbd><kbd>K</kbd></span></button>
+    <button id="new-chat" type="button" title="New chat (Alt N)"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-plus"/></svg><span>New chat</span></button>
+    <button id="find" type="button" title="Find (Ctrl K)"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-search"/></svg><span>Find</span><span class="hint"><kbd>Ctrl</kbd><kbd>K</kbd></span></button>
+    <button id="open-board" type="button" title="Agents (Alt A)"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-agents"/></svg><span>Agents</span></button>
   </nav>
   <ul id="chats"></ul>
   <div class="foot">
-    <button id="open-settings" type="button"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
+    <button id="open-settings" type="button" title="Settings (Ctrl ,)"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-settings"/></svg><span>Settings</span></button>
     <p id="at-work" class="quiet" role="status"></p>
   </div>
 </aside>
 
 <main id="main">
   <header>
-    <button id="open-rail" type="button" aria-label="Show or hide the chats" aria-expanded="true" aria-controls="rail"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-rail"/></svg></button>
-    <h1><button id="model" type="button" title="Choose another model"><span>Loki</span><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-down"/></svg></button></h1>
+    <button id="show-rail" type="button" class="round" aria-label="Show the chats" aria-controls="rail"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-rail"/></svg></button>
+    <h1><button id="title" type="button" aria-haspopup="menu" title="What to do with this chat" hidden><span></span><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-down"/></svg></button></h1>
     <button id="to-group" type="button" class="plain" hidden></button>
+    <p id="fill" hidden><svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="back" cx="10" cy="10" r="6.5"/><circle class="full" cx="10" cy="10" r="6.5" pathLength="100"/></svg><span></span></p>
+    <button id="open-files" type="button" class="round" aria-label="Files of this chat" title="Files of this chat" hidden><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-files"/></svg></button>
   </header>
 
   <div id="talk">
     <div id="scroll" tabindex="-1">
       <section id="welcome">
-        <svg class="mark" viewBox="305 58 590 160" aria-hidden="true">
-          <use href="#mark"/>
-          <circle class="track" cx="537" cy="138" r="60.5"/>
-          <circle class="gauge" cx="537" cy="138" r="60.5" pathLength="100"/>
-        </svg>
-        <p id="state" role="status">Connecting to the server…</p>
+        <h2 id="state" role="status">Connecting to the server…</h2>
         <p id="facts" class="quiet"></p>
         <p id="workspace" class="quiet" hidden></p>
         <button id="pick-model" type="button" class="main" hidden>Choose a model</button>
-        <div id="examples">
-          <p>Things to try</p>
-          <ul>
-            <li><button type="button">Build a page that splits a restaurant bill between friends</button></li>
-            <li><button type="button" data-prompt="Make a video of 6 seconds: the sun rises over a calm sea, and its light spreads on the waves.">Make a short video of a sunrise over the sea</button></li>
-            <li><button type="button" data-prompt="What stands out in this table? Name the three most important findings.">Add a table and ask what stands out in it</button></li>
-            <li><button type="button" data-each="Write a short entry for a travel guide about {}: what to see, what to eat, and when to go." data-tasks="Lisbon&#10;Kyoto&#10;Jaipur&#10;Cusco&#10;Tbilisi&#10;Marrakesh&#10;Hanoi&#10;Bergen&#10;Valletta&#10;Oaxaca&#10;Luang Prabang&#10;Ljubljana">Let 12 agents write a travel guide together</button></li>
-          </ul>
-        </div>
       </section>
       <div id="turns"></div>
     </div>
 
-    <form id="composer">
-      <p id="editing" hidden>Sending replaces this message and everything after it. <button id="cancel-edit" type="button">Cancel</button></p>
-      <ul id="attached"></ul>
-      <textarea id="prompt" rows="1" placeholder="Write a message" aria-label="Message" dir="auto"></textarea>
-      <div class="actions">
-        <button id="attach" type="button" aria-label="Add files" title="Add files" hidden><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-clip"/></svg></button>
-        <input id="files" type="file" multiple hidden>
-        <button id="web" type="button" class="choice" aria-pressed="false" hidden><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-web"/></svg>Web</button>
-        <select id="effort" aria-label="Thinking">
-          <option value="">Thinking: automatic</option>
-          <option value="none">No thinking</option>
-          <option value="low">Think a little</option>
-          <option value="medium">Think</option>
-          <option value="high">Think hard</option>
-        </select>
-        <select id="skill" aria-label="Skill" hidden><option value="">Skill: automatic</option></select>
-        <button id="send" type="submit" aria-label="Send" disabled></button>
-      </div>
-    </form>
+    <div id="below">
+      <button id="to-end" type="button" aria-label="Go to the end" title="Go to the end" hidden><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-end"/></svg></button>
+      <form id="composer">
+        <p id="editing" hidden><span id="editing-what"></span> <button id="cancel-edit" type="button">Cancel</button></p>
+        <ul id="attached"></ul>
+        <textarea id="prompt" rows="1" placeholder="Ask, or describe what you need" aria-label="Message" dir="auto"></textarea>
+        <div class="actions">
+          <button id="add" type="button" class="round" aria-haspopup="menu" aria-label="Add files, search or a skill" title="Add files, search or a skill"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-plus"/></svg></button>
+          <input id="files" type="file" multiple hidden>
+          <ul id="with"></ul>
+          <button id="model" type="button" aria-haspopup="menu" title="Model and thinking"><span>Loki</span><span id="effort-now" class="quiet"></span><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-down"/></svg></button>
+          <button id="send" type="submit" aria-label="Send" disabled></button>
+        </div>
+      </form>
+      <div id="starters" role="group" aria-label="Things to try"></div>
+      <p id="caution" class="quiet">Models make mistakes. Check what matters to you.</p>
+    </div>
   </div>
 
   <section id="board" aria-labelledby="board-title" hidden>
@@ -145,15 +154,21 @@
 <section id="desk" aria-label="File" hidden>
   <div id="desk-edge" role="separator" aria-orientation="vertical" aria-label="Width of the panel" tabindex="0"></div>
   <header>
+    <div id="desk-ways" class="ways" role="group" aria-label="How to show the file">
+      <button id="desk-page" type="button">Preview</button>
+      <button id="desk-source" type="button">Code</button>
+    </div>
     <select id="desk-file" aria-label="File to show"></select>
-    <button id="desk-source" type="button" class="plain">Show code</button>
     <select id="desk-width" aria-label="Width of the page">
       <option value="0">Fill the panel</option>
       <option value="390">Phone</option>
       <option value="1200">Desktop</option>
     </select>
-    <button id="desk-save" type="button" class="plain">Download</button>
-    <button id="desk-close" type="button" aria-label="Close"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-close"/></svg></button>
+    <button id="desk-again" type="button" class="round" aria-label="Load again" title="Load again"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-again"/></svg></button>
+    <button id="desk-copy" type="button" class="round" aria-label="Copy the text" title="Copy the text"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-copy"/></svg></button>
+    <button id="desk-save" type="button" class="round" aria-label="Download" title="Download"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-save"/></svg></button>
+    <button id="desk-wide" type="button" class="round" aria-label="Use the whole window" title="Use the whole window" aria-pressed="false"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-wide"/></svg></button>
+    <button id="desk-close" type="button" class="round" aria-label="Close" title="Close (Esc)"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><use href="#i-close"/></svg></button>
   </header>
   <div id="stage"></div>
 </section>
@@ -174,6 +189,8 @@
   <input id="command" type="text" role="combobox" aria-expanded="true" aria-controls="commands" aria-label="Find a chat, command, model or setting" autocomplete="off" spellcheck="false">
   <ul id="commands" role="listbox" aria-label="Commands"></ul>
 </dialog>
+
+<div id="menu" role="menu" popover="manual"></div>
 
 <div id="toast" role="status" popover="manual"><span></span> <button type="button"></button></div>
 <noscript>This page needs JavaScript. The API works without it.</noscript>

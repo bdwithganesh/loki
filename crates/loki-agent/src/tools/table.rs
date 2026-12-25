@@ -16,6 +16,21 @@ struct Column {
     different: Vec<String>,
 }
 
+/// Names of columns that hold the price of one piece, and how many pieces there were.
+const PRICES: &[&str] = &["price", "rate", "fee", "preis", "precio", "prix"];
+const COUNTS: &[&str] = &[
+    "quantity", "qty", "count", "sold", "units", "pieces", "hours", "menge", "anzahl",
+];
+
+impl Column {
+    /// Whether one of the words is in the name, as in `unit_price`.
+    fn is_named(&self, words: &[&str]) -> bool {
+        let name = self.name.to_lowercase();
+        let mut parts = name.split(|c: char| !c.is_alphanumeric());
+        parts.any(|part| words.contains(&part))
+    }
+}
+
 #[derive(Debug)]
 pub struct Table {
     columns: Vec<Column>,
@@ -184,7 +199,19 @@ impl Table {
             (Some(column), ..) => of(column),
             (None, Some(product), _) => product,
             (None, None, Some(column)) => of(column),
-            _ => of(values.last().or(sums.last().as_ref())?),
+            _ => {
+                let last: &Column = values
+                    .last()
+                    .map(|column| **column)
+                    .or(sums.last().copied())?;
+                // Prices of one piece add up to nothing; what was sold at them does.
+                match values.iter().find(|column| column.is_named(COUNTS)) {
+                    Some(count) if last.is_named(PRICES) => {
+                        format!("{} * {}", of(count), of(last))
+                    }
+                    _ => of(last),
+                }
+            }
         };
         let mut group = None;
         for column in texts {
@@ -278,6 +305,11 @@ mod tests {
         assert_eq!(
             example("How many orders for a desk are there?"),
             "print(csv(\"o.csv\").filter(row => row[\"article\"] === \"desk\").length)"
+        );
+        // Nobody has said which column is meant: money is the count times the price.
+        assert_eq!(
+            example("What did each article bring in?"),
+            "print(totals(csv(\"o.csv\"), \"article\", row => row[\"quantity\"] * row[\"unit_price\"]))"
         );
         assert!(Table::read("just a text\nwith lines").is_none());
     }

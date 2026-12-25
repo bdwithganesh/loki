@@ -210,8 +210,9 @@ struct Cli {
         default_value_t = DEFAULT_DRAFT_MAX
     )]
     draft_max: usize,
-    /// Multimodal vision projector (`mmproj`) GGUF of the model; enables images
-    /// for Qwen4 and Muse-Glimmer.
+    /// The file with which Qwen4 and Muse-Glimmer see images (`mmproj` GGUF). It is
+    /// found by itself if it is in the folder of the model; `none` loads the model
+    /// without it.
     #[arg(
         long = "mmproj",
         global = true,
@@ -1230,11 +1231,26 @@ fn generate_streaming(
     Ok(output)
 }
 
+/// The file for pictures: the one that was named, or the one beside the model.
+fn projector(named: Option<PathBuf>, model: &Path) -> Option<PathBuf> {
+    match named {
+        Some(path) if path.as_os_str() == "none" => None,
+        Some(path) => Some(path),
+        None => serve::eyes_of(model),
+    }
+}
+
 fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     if args.question.is_none() && args.prompt.is_none() && args.messages.is_none() {
         bail!("what should the model answer? For example: loki run MODEL \"Why is the sky blue?\"");
     }
     let path = resolve_model(&args.model, models_dir)?;
+    let mut rt = rt;
+    // Without a picture its file would only take up memory.
+    rt.mmproj = match rt.mmproj.take() {
+        None if args.image.is_empty() => None,
+        given => projector(given, &path),
+    };
     let engine = load_model(&path, args.ctx_size, rt, true)?;
     let params = args.sampling.to_params()?;
     let images: Vec<Vec<u8>> = args
@@ -1358,6 +1374,7 @@ fn server_config(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result
     };
     let settings_file = args.tools.settings_file();
     let agent = args.tools.config(args.workspace)?;
+    let mmproj = projector(rt.mmproj.clone(), &path);
     Ok(ServerConfig {
         agent,
         models_dir: Some(models_dir.to_owned()),
@@ -1376,7 +1393,7 @@ fn server_config(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result
         vram_budget_mib: rt.vram_budget_mib,
         speculative: rt.spec.mode,
         draft_model: rt.spec.draft_model.clone(),
-        mmproj: rt.mmproj.clone(),
+        mmproj,
         image_max_pixels: rt.image_max_pixels,
         draft_max: rt.spec.draft_max,
         prompt_cache_dir: args.prompt_cache_dir,

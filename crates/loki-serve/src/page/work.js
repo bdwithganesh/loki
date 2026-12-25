@@ -189,7 +189,10 @@ function conversation(chat, upTo) {
 /** Get an answer to the question at `index`; what came after it is replaced. */
 async function ask(chat, index) {
   if (jobs.has(chat)) return;
-  const turn = { question: chat.turns[index].question, messages: [], done: false };
+  // Another answer to the last question does not take the place of the first one.
+  const { before = [], after = [], ...old } = chat.turns[index];
+  const others = index === chat.turns.length - 1 && old.messages.length ? [...before, old, ...after] : before;
+  const turn = { question: old.question, messages: [], done: false, ...(others.length ? { before: others } : {}) };
   chat.turns.splice(index, Infinity, turn);
   chat.news = false;
   const job = { chat, turn, thought: "", text: "", asking: null, helpers: new Map(), begun: 0, stopped: false, run: "" };
@@ -220,6 +223,7 @@ async function ask(chat, index) {
   saveChat(chat);
   redraw(turn);
   noteWork(chat);
+  if (isOpen(chat)) showTitle();
 }
 
 /** Let the server work, and do what it hands back, until there is an answer. */

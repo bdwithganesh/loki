@@ -107,7 +107,7 @@ impl Choices {
             config.model_path = model.to_owned();
         }
         if config.mmproj.is_none() {
-            config.mmproj = projector_of(model);
+            config.mmproj = eyes_of(model);
         }
         if self.vision == Some(false) {
             config.mmproj = None;
@@ -387,9 +387,25 @@ const PARTS: &str = "-00001-of-";
 fn is_model(name: &str) -> bool {
     let name = name.to_lowercase();
     let part = name.contains("-of-") && !name.contains(PARTS);
-    let other = ["mmproj", "mtp", "imatrix", "draft", "engram"];
+    let other = ["mmproj", "mtp", "imatrix", "draft", "dflash", "engram"];
     let kind = name.ends_with(".gguf") || name.ends_with(".ninfer");
     kind && !part && !other.iter().any(|word| name.contains(word))
+}
+
+/// The architectures that see with a file of their own beside the model.
+const SEEING: &[&str] = &[
+    "qwen4exp",
+    "muse-glimmer",
+    "mimo2",
+    "glm5-next",
+    "minimaxm31_sakura",
+];
+
+/// The file with which this model sees, if it can and has one.
+pub fn eyes_of(model: &Path) -> Option<PathBuf> {
+    let projector = projector_of(model)?;
+    let architecture = head_of(model).architecture?;
+    SEEING.contains(&architecture.as_str()).then_some(projector)
 }
 
 /// The file for pictures that belongs to a model: it is alone with it in a folder.
@@ -500,7 +516,7 @@ fn installed(state: &AppState) -> Vec<(PathBuf, Installed)> {
                 .map_or(name, |(name, _)| name)
                 .to_owned(),
             bytes,
-            vision: head.sees || projector_of(&path).is_some(),
+            vision: head.sees || eyes_of(&path).is_some(),
             head,
         };
         (path, installed)
@@ -1240,6 +1256,7 @@ mod tests {
             "big-00002-of-00003.gguf",
             "notes.txt",
             "x-mtp.gguf",
+            "DFlash2-x-Q8_0.gguf",
         ] {
             assert!(!is_model(other), "{other}");
         }

@@ -43,6 +43,8 @@ function openBoard(id = null) {
   board.open.clear();
   $("board").hidden = false;
   $("talk").hidden = true;
+  showTitle();
+  showFill();
   closeRail();
   showBoard();
   showChats();

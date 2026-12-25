@@ -13,15 +13,17 @@ CPU. The projected image rows replace the token embeddings at the image position
 ## Usage
 
 ```powershell
-loki run model.gguf --mmproj mmproj.gguf --image photo.png --system "Be brief." --prompt "Describe this image"
-loki run model.gguf --mmproj mmproj.gguf --image photo.jpg --messages '[{"role":"user","content":"\uFFFCWhat is shown?"}]'
-loki serve model.gguf --mmproj mmproj.gguf
+loki run model.gguf --image photo.png --system "Be brief." --prompt "Describe this image"
+loki run model.gguf --mmproj other/mmproj.gguf --image photo.jpg --messages '[{"role":"user","content":"\uFFFCWhat is shown?"}]'
+loki serve model.gguf
 ```
 
-* `--mmproj PATH` / `LOKI_MMPROJ`: the projector is validated when the model
-  loads. A projector of another model, an unknown projector type or a width that
-  differs from the text model is an error. Without the option nothing changes for
-  text.
+* A projector (`*mmproj*.gguf`) in the folder of the model is found by itself, if the
+  folder holds files of one model only. `loki run` loads it when there is an image.
+* `--mmproj PATH` / `LOKI_MMPROJ`: another projector, or `none` to load the model
+  without one, which leaves about 1 GB more of the graphics memory to the text. The
+  projector is validated when the model loads. A projector of another model, an unknown
+  projector type or a width that differs from the text model is an error.
 * `--image PATH` (`loki run`, repeatable): PNG or JPEG. Every image needs one
   `U+FFFC` in the prompt; they are added in front when the prompt has none.
 * `--image-max-pixels N` / `LOKI_IMAGE_MAX_PIXELS`: larger images are scaled down

@@ -7,8 +7,9 @@ const MAX_IMAGES = 8;
 
 /* ---------- The server ---------- */
 
-function setState(text, loading) {
+function setState(text, loading, facts = "") {
   if ($("state").textContent !== text) $("state").textContent = text;
+  $("facts").textContent = facts;
   document.body.classList.toggle("loading", loading);
 }
 
@@ -50,9 +51,13 @@ async function watchServer() {
   setTimeout(watchServer, await checkServer());
 }
 
+/** The name without what only tells how the file was packed. */
+const shortName = (name) => name.replace(/[-_.](?:UD[-_])?(?:I?Q\d\w*|BF16|F16|F32)(?=$|[-_.]).*$/i, "") || name;
+
 function showModel(name) {
   server.name = name;
-  $("model").firstChild.textContent = name;
+  $("model").firstChild.textContent = shortName(name);
+  $("model").title = `${name}: model and thinking`;
 }
 
 async function meetModel() {
@@ -72,12 +77,11 @@ async function meetModel() {
   server.capacity = props.context_capacity ?? 0;
   showModel(props.model_alias || "The model");
   document.title = `${server.name} on Loki`;
-  setState(`${server.name} is ready`, false);
   $("pick-model").hidden = true;
   await meetTools();
-  const facts = [`It remembers ${server.capacity.toLocaleString()} tokens of a chat`];
-  if (server.vision) facts.push("sees images");
-  $("facts").textContent = `${facts.join(" and ")}.`;
+  const facts = [`remembers ${server.capacity.toLocaleString()} tokens of a chat`];
+  if (server.vision) facts.unshift("sees images");
+  setState("What shall we work on?", false, `${shortName(server.name)} answers on this computer. It ${facts.join(" and ")}.`);
   showComposer();
   showFill();
   if (current?.turns.length) showTurns();
@@ -92,17 +96,15 @@ async function meetTools() {
   server.files = about.files;
   server.workspace = about.workspace;
   server.skills = about.skills;
-  $("web").title = `Let the model search ${about.search} and read web pages`;
+  $("board-web").title = `Let the agents search ${about.search} and read web pages`;
   $("workspace").hidden = !about.workspace;
   $("workspace").textContent = about.workspace ? `Works in ${about.workspace}` : "";
-  for (const id of ["skill", "board-skill"]) {
-    const was = $(id).value;
-    $(id).replaceChildren(
-      el("option", { value: "" }, "Skill: automatic"),
-      ...about.skills.map(({ name, description }) => el("option", { value: name, title: description }, titleOf(name))),
-      el("option", { value: "none" }, "No skill"));
-    $(id).value = was;
-  }
+  const was = $("board-skill").value;
+  $("board-skill").replaceChildren(
+    el("option", { value: "" }, "Skill: automatic"),
+    ...about.skills.map(({ name, description }) => el("option", { value: name, title: description }, titleOf(name))),
+    el("option", { value: "none" }, "No skill"));
+  $("board-skill").value = was;
 }
 
 /* ---------- The list of chats ---------- */
@@ -111,14 +113,17 @@ const DAY = 86400000;
 function ageOf(chat) {
   const today = new Date().setHours(0, 0, 0, 0);
   const at = chat.changed ?? Date.now();
+  if (chat.pinned) return "At the top";
   return at >= today ? "Today" : at >= today - DAY ? "Yesterday" : at >= today - 7 * DAY ? "This week" : "Before";
 }
 
 function showChats() {
+  // A name is being written there.
+  if (renaming) return;
   const shown = new Set();
   const rows = [];
   let age = "";
-  for (const chat of chats) {
+  for (const chat of [...chats.filter((each) => each.pinned), ...chats.filter((each) => !each.pinned)]) {
     const { group } = chat;
     if (group && shown.has(group.id)) continue;
     if (group) shown.add(group.id);
@@ -131,7 +136,8 @@ function showChats() {
     const state = ["asking", "working", "waiting", "news", "failed"].find((each) => states.includes(each)) ?? "idle";
     const title = group ? group.name : chat.title;
     const open = button("", () => (group ? openBoard(group.id) : openChat(chat)), "open");
-    open.append(ring(state), el("span", { className: "task", dir: "auto" }, title));
+    open.title = title;
+    open.append(el("span", { className: "task", dir: "auto" }, title), state === "idle" ? "" : ring(state));
     if (group) {
       const at = states.filter((each) => ["asking", "working", "waiting"].includes(each)).length;
       open.append(el("span", { className: "count" }, at ? `${members.length - at}/${members.length}` : String(members.length)));
@@ -140,10 +146,16 @@ function showChats() {
     }
     const isCurrent = $("board").hidden ? members.includes(current) : Boolean(group) && board.group === group.id;
     if (isCurrent) open.setAttribute("aria-current", "true");
-    const remove = button("", () => removeChats(members, group ? "Agents deleted." : "Chat deleted."), "remove");
-    remove.append(icon("trash"));
-    remove.setAttribute("aria-label", `Delete ${title}`);
-    rows.push(el("li", {}, open, remove));
+    let more;
+    if (group) {
+      more = iconButton("trash", `Delete ${title}`, () => removeChats(members, "Agents deleted."), "more");
+    } else {
+      more = iconButton("more", `What to do with ${title}`, () => openChatMenu(chat, more), "more");
+      more.setAttribute("aria-haspopup", "menu");
+    }
+    const row = el("li", {}, open, more);
+    row.chat = group ? null : chat;
+    rows.push(row);
   }
   $("chats").replaceChildren(...rows);
   const at = busy();
@@ -151,6 +163,18 @@ function showChats() {
   const parts = [asking && `${asking} ask${asking === 1 ? "s" : ""} you`, at > asking && `${at - asking} at work`, queue.length && `${queue.length} wait`];
   $("at-work").textContent = parts.filter(Boolean).join(", ");
 }
+
+/** The name of the chat above it, and what else belongs there. */
+function showTitle() {
+  const talks = $("board").hidden;
+  const has = talks && current?.turns.length > 0;
+  $("title").hidden = !has;
+  $("title").firstChild.textContent = has ? current.title : "";
+  $("open-files").hidden = !has || !server.files || !filesOf(current).length;
+}
+
+/** The files that a chat was given or that were made in it, newest first. */
+const filesOf = (chat) => [...new Set(chat.turns.flatMap((turn) => [...(turn.question.files ?? []), ...(turn.done ? readTurn(turn).made : [])]))].reverse();
 
 function closeRail() {
   document.body.classList.remove("rail-open");
@@ -168,8 +192,11 @@ function openChat(chat) {
     saveChat(current);
   }
   cancelEdit();
+  forgetSkill();
   closeRail();
   showChats();
+  showTitle();
+  showStarters();
   showTurns();
   showFill();
   showSend();
@@ -178,6 +205,12 @@ function openChat(chat) {
   follow(true);
   $("prompt").focus();
   if (!current.turns.length) readAhead();
+}
+
+/** A skill was chosen for the message that was not sent; another chat begins without it. */
+function forgetSkill() {
+  composer.skill = "";
+  showComposer();
 }
 
 /** Remove a chat for good, with its files. */
@@ -239,14 +272,17 @@ function offerNote(text, label = "", act = null) {
   noteTimer = setTimeout(() => note.hidePopover?.(), 7000);
 }
 
+const short = (count) => (count < 1000 ? String(count) : count < 999500 ? `${+(count / 1000).toFixed(count < 9950 ? 1 : 0)}k` : `${+(count / 1048576).toFixed(1)}M`);
+
 /** The O of the wordmark: the part of the model's context this chat takes up. */
 function showFill() {
   const used = current?.used ?? 0;
   const share = server.capacity ? Math.min(100, (100 * used) / server.capacity) : 0;
   document.documentElement.style.setProperty("--used", share.toFixed(2));
-  $("fill").textContent = used && server.capacity
-    ? `${used.toLocaleString()} of ${server.capacity.toLocaleString()} tokens used`
-    : "";
+  const place = $("fill");
+  place.hidden = !used || !server.capacity || !$("board").hidden;
+  place.lastElementChild.textContent = `${short(used)} of ${short(server.capacity)}`;
+  place.title = `This chat takes up ${used.toLocaleString()} of the ${server.capacity.toLocaleString()} tokens that the model can remember.`;
 }
 
 /** Keep the end in view unless the reader has scrolled away from it. */
@@ -260,24 +296,42 @@ const follow = (() => {
     if (box.scrollHeight - box.scrollTop - box.clientHeight < 60) is = true;
     if (is) box.scrollTop = box.scrollHeight;
     last = box.scrollTop;
+    showWay();
   };
 })();
+
+/** The way back to the end, for those who have scrolled up. */
+function showWay() {
+  const box = $("scroll");
+  $("to-end").hidden = !current?.turns.length || box.scrollHeight - box.scrollTop - box.clientHeight < 240;
+}
 
 /* ---------- The box for messages ---------- */
 
 /** What goes with the next message: {name, url} for pictures, {name, files} for files. */
 let attached = [];
 let editing = null;
-const composer = { note: null };
+const composer = { note: null, skill: "" };
 
 function showComposer() {
   const tools = !value("plain");
-  $("attach").hidden = !(server.vision || (server.files && tools));
-  $("web").hidden = $("skill").hidden = !tools;
-  $("web").setAttribute("aria-pressed", String(value("web")));
   $("board-web").setAttribute("aria-pressed", String(value("web")));
-  $("effort").value = value("effort");
-  for (const id of ["skill", "effort"]) $(id).classList.toggle("chosen", Boolean($(id).value));
+  const effort = value("effort");
+  $("effort-now").textContent = effort ? { none: "No thinking" }[effort] ?? EFFORTS[effort] : "";
+  // What goes with the message stays in sight, and one use of it takes it away.
+  const chip = (drawing, label, act) => {
+    const node = button("", act);
+    node.append(icon(drawing), el("span", {}, label), icon("close"));
+    node.title = `Without ${label}`;
+    node.setAttribute("aria-label", `${label}: take it away`);
+    return el("li", {}, node);
+  };
+  $("with").replaceChildren(
+    tools && value("web") ? chip("web", "Web", () => {
+      choose("web", false);
+      readAhead();
+    }) : "",
+    tools && composer.skill ? chip("skill", composer.skill === "none" ? "No skill" : titleOf(composer.skill), () => chooseSkill("")) : "");
 }
 
 function showSend() {
@@ -410,8 +464,9 @@ function startEdit(chat, index) {
     ...images.map((image) => ({ ...image, files: image.file ? [image.file] : undefined })),
     ...others.map((file) => ({ name: file, files: [file] })),
   ];
-  $("skill").value = skill ?? "";
+  composer.skill = skill ?? "";
   $("editing").hidden = false;
+  $("editing-what").textContent = index + 1 === chat.turns.length ? "The first message and its answer stay beside the new ones." : "Sending replaces this message and what came after it.";
   showAttached();
   showComposer();
   fitPrompt();
@@ -447,16 +502,22 @@ function sendMessage() {
     question.note = `[The pictures are frames of the video ${film}, at ${times}.]`;
   }
   if (composer.note) question.note = composer.note.text;
-  if ($("skill").value) question.skill = $("skill").value;
-  if (editing !== null) current.turns.splice(editing);
+  if (composer.skill) question.skill = composer.skill;
+  // The last message stays as it was beside the new one.
+  let before = [];
+  if (editing !== null) {
+    const [{ before: earlier = [], after = [], ...old }, ...rest] = current.turns.splice(editing);
+    if (!rest.length) before = [...earlier, old, ...after];
+  }
   if (!current.turns.length) current.title = titleFrom(text) || attached[0]?.name || "Image";
-  current.turns.push({ question, messages: [], done: false });
+  current.turns.push({ question, messages: [], done: false, ...(before.length ? { before } : {}) });
   chats = [current, ...chats.filter((chat) => chat !== current)];
-  $("prompt").value = $("skill").value = "";
+  $("prompt").value = composer.skill = "";
   editing = null;
   cancelEdit();
   showComposer();
   saveChat(current);
+  showTitle();
   ask(current, current.turns.length - 1);
 }
 
@@ -497,37 +558,20 @@ $("prompt").addEventListener("keydown", (event) => {
 $("prompt").addEventListener("paste", (event) => {
   if (event.clipboardData.files.length) attach(event.clipboardData.files);
 });
-$("attach").addEventListener("click", () => $("files").click());
 $("files").addEventListener("change", async () => {
   await attach($("files").files);
   $("files").value = "";
 });
-for (const id of ["web", "board-web"]) {
-  $(id).addEventListener("click", () => {
-    choose("web", !value("web"));
-    readAhead();
-  });
-}
-$("effort").addEventListener("change", () => choose("effort", $("effort").value));
-$("skill").addEventListener("change", showComposer);
-for (const example of document.querySelectorAll("#examples button")) {
-  example.addEventListener("click", () => {
-    if (example.dataset.tasks) {
-      openBoard();
-      $("each").value = example.dataset.each;
-      $("tasks").value = example.dataset.tasks;
-      fitForm();
-      $("start-agents").focus();
-      return;
-    }
-    $("prompt").value = example.dataset.prompt ?? example.textContent;
-    fitPrompt();
-    $("prompt").focus();
-  });
-}
+$("board-web").addEventListener("click", () => {
+  choose("web", !value("web"));
+  readAhead();
+});
+$("scroll").addEventListener("scroll", showWay, { passive: true });
+$("to-end").addEventListener("click", () => follow(true));
+$("open-files").addEventListener("click", () => ($("desk").hidden ? openDesk(current, filesOf(current)[0]) : closeDesk()));
 addEventListener("dragover", (event) => {
   event.preventDefault();
-  $("composer").classList.toggle("drop", !$("attach").hidden);
+  $("composer").classList.toggle("drop", server.vision || (server.files && !value("plain")));
 });
 addEventListener("dragleave", () => $("composer").classList.remove("drop"));
 addEventListener("drop", (event) => {
@@ -540,6 +584,10 @@ function toggleRail() {
   const small = matchMedia("(max-width: 46rem)").matches;
   const open = small ? document.body.classList.toggle("rail-open") : !document.body.classList.toggle("rail-shut");
   $("open-rail").setAttribute("aria-expanded", String(open));
+  if (!small) {
+    settings.railShut = !open || undefined;
+    saveSettings();
+  }
 }
 
 addEventListener("keydown", (event) => {
@@ -559,6 +607,7 @@ addEventListener("keydown", (event) => {
     if (document.body.classList.contains("rail-open")) closeRail();
     else if ($("board").hidden && jobs.has(current)) stop(current);
     else if (editing !== null) cancelEdit();
+    else if (document.body.classList.contains("desk-wide")) widenDesk(false);
     else if (!$("desk").hidden) closeDesk();
   }
 });
@@ -566,16 +615,17 @@ $("cancel-edit").addEventListener("click", cancelEdit);
 $("new-chat").addEventListener("click", () => openChat(null));
 $("open-board").addEventListener("click", () => openBoard());
 $("find").addEventListener("click", () => openPalette());
-$("open-rail").addEventListener("click", toggleRail);
+$("home").addEventListener("click", () => openChat(null));
+for (const id of ["open-rail", "show-rail"]) $(id).addEventListener("click", toggleRail);
 $("main").addEventListener("click", (event) => {
-  if (!event.target.closest("#open-rail")) closeRail();
+  if (!event.target.closest("#show-rail")) closeRail();
 });
 $("open-settings").addEventListener("click", () => openSettings());
-$("model").addEventListener("click", () => openPalette("Model"));
 $("pick-model").addEventListener("click", () => openSettings("model"));
 $("to-group").addEventListener("click", () => openBoard(current.group.id));
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", applySettings);
 
+document.body.classList.toggle("rail-shut", settings.railShut === true);
 current = newChat();
 applySettings();
 openChat(null);

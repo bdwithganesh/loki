@@ -76,7 +76,7 @@ function readTurn(turn, helpers) {
     const next = turn.messages.slice(i + 1).find((other) => other.covers === undefined);
     if (message.reasoning_content) {
       const time = message.thought_ms ? ` for ${seconds(message.thought_ms)}` : "";
-      steps.push({ label: `Thought${time}`, text: message.reasoning_content });
+      steps.push({ label: `Thought${time}`, text: message.reasoning_content, thought: message.thought_ms ?? 0 });
     }
     const calls = message.tool_calls ?? [];
     if (!calls.length) {
@@ -114,6 +114,19 @@ function readTurn(turn, helpers) {
     }
   });
   return { steps, answer, made: [...made], sources: [...sources] };
+}
+
+/** All steps in one line: how long it thought, and the first things it did. */
+function inShort(steps) {
+  const thoughts = steps.filter((step) => step.thought !== undefined);
+  const time = thoughts.reduce((sum, step) => sum + step.thought, 0);
+  const deeds = [...new Set(steps.filter((step) => step.thought === undefined && step.label && !step.failed).map((step) => step.label))];
+  const small = (text) => (/^[A-Z][a-z]/.test(text) ? text[0].toLowerCase() + text.slice(1) : text);
+  const parts = [thoughts.length ? `Thought${time ? ` for ${seconds(time)}` : ""}` : "", ...deeds.slice(0, 2)].filter(Boolean);
+  if (deeds.length > 2) parts.push(`${deeds.length - 2} more`);
+  if (!parts.length) return "What it did";
+  const line = parts.map((part, i) => (i ? small(part) : part));
+  return line.length < 2 ? line[0] : `${line.slice(0, -1).join(", ")} and ${line.at(-1)}`;
 }
 
 /** One line for a step; it opens to show the program and its result. */
@@ -160,7 +173,10 @@ function showSteps(list, steps) {
 /* ---------- Turns ---------- */
 
 function showTurns(toEnd) {
-  $("welcome").hidden = current.turns.length > 0;
+  const fresh = !current.turns.length;
+  $("welcome").hidden = $("starters").hidden = !fresh;
+  $("caution").hidden = fresh;
+  $("talk").classList.toggle("fresh", fresh);
   $("turns").replaceChildren(...current.turns.map((_, i) => turnNode(current, i)));
   if (toEnd) follow(true);
 }
@@ -170,14 +186,18 @@ function turnNode(chat, index) {
   const turn = chat.turns[index];
   const { text, images = [], files = [] } = turn.question;
   const long = text.length > 280;
-  const node = el("article", { className: "turn" },
-    el(long ? "div" : "h2", { className: long ? "question long" : "question", dir: "auto" }, text));
+  const asked = el("div", { className: "asked" });
   if (images.length || files.length) {
     const shown = files.filter((file) => !images.some((image) => image.file === file));
-    node.append(el("div", { className: "given" },
+    asked.append(el("div", { className: "given" },
       ...images.map(({ url }, n) => el("img", { src: url, alt: `Image ${n + 1} of the message` })),
-      ...shown.map((file) => button(file, () => openDesk(chat, file)))));
+      ...shown.map((file) => fileCard(chat, file))));
   }
+  if (text) asked.append(el(long ? "div" : "h2", { className: long ? "question long" : "question", dir: "auto", tabIndex: long ? 0 : -1 }, text));
+  asked.append(el("div", { className: "tools" },
+    text ? copyIcon(() => text, "Copy the message") : null,
+    iconButton("edit", "Change the message", () => startEdit(chat, index))));
+  const node = el("article", { className: "turn" }, asked);
   const steps = el("ol", { className: "steps" });
   const folded = el("details", { className: "work", open: true }, el("summary"), steps);
   const answer = el("div", { className: "answer" });
@@ -187,8 +207,8 @@ function turnNode(chat, index) {
   const asking = el("div", { className: "permission", hidden: true });
   const problem = el("p", { className: "problem", hidden: true });
   problem.setAttribute("role", "alert");
-  const side = el("div", { className: "side" });
-  node.append(folded, answer, checked, made, doubts, asking, problem, side);
+  const under = el("div", { className: "under" });
+  node.append(folded, answer, checked, made, doubts, asking, problem, under);
 
   let finished = false;
   const refresh = () => {
@@ -197,13 +217,15 @@ function turnNode(chat, index) {
     if (live && !live.begun) view.steps.push({ label: "Waits until another agent is done", running: true });
     if (live?.thought) view.steps.push({ label: "Thinking", text: live.thought, running: true, open: true });
     if (live?.checking) view.steps.push({ label: "Solving it again in another way", running: true });
+    if (live?.begun && !view.steps.length && !live.text) view.steps.push({ label: "Reading", running: true });
     showSteps(steps, view.steps);
     folded.hidden = !view.steps.length;
-    folded.classList.toggle("many", turn.done && view.steps.length > 1);
+    folded.classList.toggle("ended", turn.done);
+    node.classList.toggle("live", Boolean(live));
     if (turn.done && !finished) {
       finished = true;
-      folded.open = value("openSteps") || view.steps.length < 2;
-      folded.firstChild.textContent = `${view.steps.length} steps`;
+      folded.open = value("openSteps");
+      folded.firstChild.textContent = inShort(view.steps);
     }
     // A call that a small model writes as text is no part of the answer.
     const typed = live?.text && !/^\s*(<tool_call|\{\s*"name")/.test(live.text) ? live.text : "";
@@ -217,11 +239,24 @@ function turnNode(chat, index) {
     showAsking(asking, live?.asking);
     problem.hidden = !turn.problem;
     problem.textContent = turn.problem ?? "";
-    showSide(side, chat, index, view.answer);
+    showUnder(under, chat, index, view.answer);
   };
   refresh();
   watch(turn, node, refresh);
   return node;
+}
+
+const KINDS = [
+  [isPicture, "picture", "Picture"], [isVideo, "film", "Video"], [(path) => ending(path) === "svg", "picture", "Drawing"], [isPage, "page", "Page"],
+  [(path) => ["csv", "tsv", "xlsx", "xls"].includes(ending(path)), "file", "Table"], [(path) => ["md", "txt", "docx", "pdf"].includes(ending(path)), "file", "Text"],
+];
+
+/** A file as a card that opens it. */
+function fileCard(chat, path) {
+  const [, drawing, kind] = KINDS.find(([is]) => is(path)) ?? [null, "file", FAMILY_OF[ending(path)] ? "Code" : "File"];
+  const open = button("", () => openDesk(chat, path), "card");
+  open.append(icon(drawing), el("span", { className: "task", title: path }, path.split("/").pop()), el("span", { className: "quiet" }, kind));
+  return open;
 }
 
 /** Files that the model made, and pages it has read. */
@@ -230,12 +265,9 @@ function showMade(chat, place, { made, sources }) {
   if (place.key === key) return;
   place.key = key;
   const seen = made.filter((path) => isPicture(path) || isVideo(path));
-  const others = made.filter((path) => !seen.includes(path));
   place.replaceChildren(
-    ...seen.map((path) => el("figure", {},
-      showSource(isVideo(path) ? el("video", { controls: true, loop: true }) : el("img", { alt: path }), chat, path),
-      el("figcaption", {}, button(path, () => openDesk(chat, path)), button("Download", () => download(chat, path))))),
-    others.length ? el("p", {}, ...others.map((path) => button(path, () => openDesk(chat, path)))) : "",
+    ...seen.map((path) => el("figure", {}, showSource(isVideo(path) ? el("video", { controls: true, loop: true }) : el("img", { alt: path }), chat, path))),
+    made.length ? el("div", { className: "files" }, ...made.map((path) => fileCard(chat, path))) : "",
     sources.length ? el("p", { className: "quiet" }, "Pages read: ",
       ...sources.flatMap((url, i) => [i ? ", " : "", link(url, siteOf(url), url)])) : "");
 }
@@ -279,30 +311,55 @@ function showAsking(place, asking) {
 const isFromMemory = ({ question, messages, confirmed }) =>
   !confirmed && !question.files?.length && !question.images?.length && !messages.some((message) => message.role === "tool");
 
-function showSide(side, chat, index, answer) {
+/** What was measured, and what can be done with the answer. */
+function showUnder(place, chat, index, answer) {
   const turn = chat.turns[index];
-  const facts = el("dl", { hidden: !value("facts") });
-  const fact = (name, value, className = "") =>
-    facts.append(el("dt", { hidden: true }, name), el("dd", { className }, value));
-  if (turn.speed) fact("Speed", `${turn.speed < 20 ? turn.speed.toFixed(1) : Math.round(turn.speed)} tokens/s`, "speed");
-  if (turn.tokens) fact("Length", `${turn.tokens.toLocaleString()} tokens`);
-  if (turn.took) fact("Time", `done in ${seconds(turn.took)}`);
-  if (turn.done && answer.length > 160 && isFromMemory(turn)) {
-    fact("Source", "from the memory of the model");
-    facts.lastChild.title = "Nothing was looked up or computed for this answer. Check what matters to you, or let the model search the web.";
-  }
-  if (turn.skill) fact("Skill", `skill ${turn.skill.replaceAll("-", " ")}`);
-  if (turn.stopped) fact("End", turn.stopped);
   if (!turn.done) {
-    side.replaceChildren(facts);
+    place.replaceChildren();
     return;
   }
+  const facts = [];
+  if (value("facts")) {
+    if (turn.speed) facts.push(["Speed", `${turn.speed < 20 ? turn.speed.toFixed(1) : Math.round(turn.speed)} tokens/s`]);
+    if (turn.took) facts.push(["Time", seconds(turn.took), turn.tokens ? `${turn.tokens.toLocaleString()} tokens were written.` : ""]);
+    if (answer.length > 160 && isFromMemory(turn)) {
+      facts.push(["Source", "from memory", "Nothing was looked up or computed for this answer. Check what matters to you, or let the model search the web."]);
+    }
+    if (turn.skill) facts.push(["Skill", titleOf(turn.skill), "The skill that the model has used."]);
+  }
+  if (turn.stopped) facts.push(["End", turn.stopped]);
   const last = index + 1 === chat.turns.length;
-  side.replaceChildren(facts, ...[
-    answer ? copyButton(() => answer, "Copy answer") : null,
-    last ? button("Try again", () => ask(chat, index)) : null,
-    button("Edit message", () => startEdit(chat, index)),
-    chat.turns.length > 1 || !last ? button("Branch from here", () => branch(chat, index)) : null,
+  const { before = [], after = [] } = turn;
+  const all = before.length + after.length + 1;
+  const pager = last && all > 1 && !jobs.has(chat) ? el("div", { className: "pager" },
+    iconButton("left", "The answer before", () => showVersion(chat, -1)),
+    el("span", {}, `${before.length + 1}/${all}`),
+    iconButton("right", "The next answer", () => showVersion(chat, 1))) : null;
+  if (pager) {
+    pager.firstChild.disabled = !before.length;
+    pager.lastChild.disabled = !after.length;
+  }
+  // What has no answer says why without being asked.
+  place.classList.toggle("last", last || !answer);
+  place.replaceChildren(...[
+    pager,
+    answer ? copyIcon(() => answer, "Copy the answer") : null,
+    last ? iconButton("again", "Answer again", () => ask(chat, index)) : null,
+    chat.turns.length > 1 || !last ? iconButton("branch", "Go on from here in a new chat", () => branch(chat, index)) : null,
+    facts.length ? el("dl", {}, ...facts.flatMap(([name, text, more]) => [el("dt", {}, name), el("dd", { title: more ?? "" }, text)])) : null,
   ].filter(Boolean));
 }
 
+/** Go to another answer to the last question. The others stay beside it. */
+function showVersion(chat, step) {
+  const { before = [], after = [], ...own } = chat.turns.at(-1);
+  const to = step < 0 ? before.at(-1) : after[0];
+  if (!to || jobs.has(chat)) return;
+  chat.turns[chat.turns.length - 1] = step < 0
+    ? { ...to, before: before.slice(0, -1), after: [own, ...after] }
+    : { ...to, before: [...before, own], after: after.slice(1) };
+  saveChat(chat);
+  if (isOpen(chat)) showTurns();
+  if (!$("board").hidden) showBoard();
+  document.querySelector(`.turn:last-child .pager button:${step < 0 ? "first" : "last"}-child`)?.focus();
+}

@@ -28,6 +28,23 @@ documents, letters, writing, research, mathematics, reading images, editing phot
 The fitting one is chosen by what you ask for, or by you. A skill is a folder with a
 `SKILL.md`; put your own into `skills` of the data folder, or write them in the settings.
 
+## The chat page
+
+`loki serve MODEL --open` shows it. Nothing on it comes from the internet.
+
+- **+** beside the box adds pictures and files, lets the model search the web, and chooses a skill.
+  Files can also be dropped on the page or pasted.
+- **The name of the model** in the box opens the list of your models and how much the model thinks.
+- **What the model does** is shown while it works and folds into one line afterwards. The files it made
+  are cards below the answer; pages and pictures open beside the chat, as they look or as code.
+- **Below an answer** you copy it, ask for another one, or go on from there in a new chat. Other answers,
+  and those to a changed last message, stay beside it: `‹ 1/2 ›`.
+- **The name of a chat** opens what can be done with it: rename, keep at the top, save as Markdown, delete.
+- `Ctrl K` finds chats, also by what was said in them, as well as settings and commands. *Settings,
+  Shortcuts* lists all keys.
+
+Code is coloured, tables line up their numbers, and formulas written in TeX are drawn.
+
 ## Checks against made-up answers
 
 After an answer Loki compares it with what the conversation supports, and lists what it cannot

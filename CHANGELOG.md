@@ -15,6 +15,10 @@
 - A new chat page with agents that use tools: calculate, read and search files, make pages, pictures and
   videos, and look things up on the web. Twenty and more can work at the same time. The model and how
   it is loaded can be changed there.
+- The page is simple at first sight: a box to write in, with files, web, skills, the model and its thinking
+  in two menus. The steps of an answer fold into one line, files that were made are cards, and another
+  answer stays beside the first one. Code is coloured and formulas are drawn. Chats can be renamed, kept
+  at the top, saved as Markdown and found by what was said in them.
 - Answers are compared with what was read and computed, and what has no support is named. Large models
   proofread the sentences around their tables. Twelve
   skills hold instructions for kinds of work, and you can write your own.
@@ -50,6 +54,9 @@
 - Twenty conversations with an 8B model get 437 tokens per second together, instead of 107 for one.
 - Qwen4-35B reads prompts 3.4 times as fast: 1,157 instead of 336 tokens per second for 1,500 tokens,
   and a text of 103,694 tokens in 90 s. A new picture of 1280×720 is answered after about 2 s.
+- `loki serve MODEL` finds the file for images beside the model by itself, as the page already did, and
+  `loki run` does so when there is an image. Before, a model that can see told you that it cannot.
+  `--mmproj none` leaves the file out.
 - Muse-Glimmer guesses ahead with a DFlash-2 draft model that lies beside it: 65 instead of 37 tokens
   per second on average over seven kinds of text, 38 for a story and 85 for JSON. Answers stay the same.
 - Kernels that read prompts share more of what they unpack. Muse-Glimmer reads 331 instead of 281
@@ -61,6 +68,9 @@
   and spoiled right answers that way.
 - A model that writes Python where JavaScript runs is told so for loops as well. Checking a photo of a
   receipt took four tries and 13 s, and now two and 5 s.
+- For the question what each item of a table brought in, the agent proposed a program that added up the
+  prices instead of the sales. The question of the recording in the README now takes about 30 s
+  instead of 42 to 75.
 - Numbers like 5 136 are no longer divided between two lines on the page.
 - Qwen4-35B on the GPU could end an answer with the error "batch dispatch budget exceeded", mostly
   after an earlier answer had been cut off.

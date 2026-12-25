@@ -105,7 +105,7 @@ function drawingPage(text) {
   const drawing = page.querySelector("svg");
   const [width, height] = ["width", "height"].map((name) => parseFloat(drawing?.getAttribute(name)));
   if (width && height && !drawing.hasAttribute("viewBox")) drawing.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  const style = "body{margin:0}body>svg{display:block;max-width:100%;height:auto;margin:0 auto}";
+  const style = "body{display:grid;align-content:center;min-height:100vh;margin:0}body>svg{display:block;max-width:100%;height:auto;margin:0 auto}";
   return `<!doctype html><style>${style}</style>${page.body.innerHTML}`;
 }
 
@@ -174,6 +174,7 @@ function closeDesk() {
   desk.run++;
   desk.path = "";
   document.body.classList.remove("desk-open");
+  widenDesk(false);
   $("desk").hidden = true;
   $("stage").replaceChildren();
 }
@@ -194,10 +195,20 @@ async function showDeskHead() {
   if (path && !files.includes(path)) files.unshift(path);
   pick.replaceChildren(...files.slice(0, 500).map((name) => el("option", { value: name }, name)));
   pick.value = path;
-  $("desk-source").hidden = !isPage(path);
-  $("desk-source").textContent = desk.source ? "Show page" : "Show code";
+  $("desk-ways").hidden = !isPage(path);
+  $("desk-page").setAttribute("aria-pressed", String(!desk.source));
+  $("desk-source").setAttribute("aria-pressed", String(desk.source));
+  $("desk-copy").hidden = isBinary(path) || (isPage(path) && !desk.source);
+  $("desk-again").hidden = !isPage(path) || desk.source;
   $("desk-width").hidden = !isPage(path) || desk.source;
   $("desk-width").value = String([0, 390, 1200].includes(desk.width) ? desk.width : 0);
+}
+
+/** The panel over the whole window, and back. */
+function widenDesk(wide) {
+  document.body.classList.toggle("desk-wide", wide);
+  $("desk-wide").setAttribute("aria-pressed", String(wide));
+  $("desk-wide").title = wide ? "Show the chat again" : "Use the whole window";
 }
 
 /** Show the file, and tell what a page reports about itself. */
@@ -220,7 +231,7 @@ async function showStage(wantsPicture = false) {
       const text = await (await readFile(chat, path)).text();
       if (run !== desk.run) return null;
       const shown = text.length > 400000 ? `${text.slice(0, 400000)}\n…` : text;
-      stage.replaceChildren(el("pre", { tabIndex: 0 }, el("code", {}, shown)));
+      stage.replaceChildren(el("pre", { tabIndex: 0 }, el("code", {}, ...colored(shown, ending(path)))));
     }
   } catch (error) {
     if (run === desk.run) stage.replaceChildren(el("p", { className: "problem" }, error.message));
@@ -338,7 +349,18 @@ async function toolMakeImage(chat, { path, width, height, code, inputs, seconds 
 /* ---------- Its buttons ---------- */
 
 $("desk-file").addEventListener("change", () => openDesk(desk.chat, $("desk-file").value));
-$("desk-source").addEventListener("click", () => openDesk(desk.chat, desk.path, { source: !desk.source }));
+$("desk-page").addEventListener("click", () => openDesk(desk.chat, desk.path));
+$("desk-source").addEventListener("click", () => openDesk(desk.chat, desk.path, { source: true }));
+$("desk-again").addEventListener("click", () => showStage());
+$("desk-wide").addEventListener("click", () => widenDesk(!document.body.classList.contains("desk-wide")));
+$("desk-copy").addEventListener("click", async () => {
+  try {
+    const copied = await copy(await (await readFile(desk.chat, desk.path)).text());
+    offerNote(copied ? "Copied." : "Copying failed.");
+  } catch (error) {
+    offerNote(error.message);
+  }
+});
 $("desk-width").addEventListener("change", () => openDesk(desk.chat, desk.path, { width: Number($("desk-width").value) }));
 $("desk-save").addEventListener("click", () => download(desk.chat, desk.path));
 $("desk-close").addEventListener("click", closeDesk);

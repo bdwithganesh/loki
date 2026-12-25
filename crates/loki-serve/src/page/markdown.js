@@ -26,11 +26,34 @@ function icon(name) {
   return node;
 }
 
+/** A button that is only a drawing; what it does is said to those who point at it or cannot see it. */
+function iconButton(name, label, onclick, className = "") {
+  const node = button("", onclick, `round ${className}`.trim());
+  node.append(icon(name));
+  node.title = label;
+  node.setAttribute("aria-label", label);
+  return node;
+}
+
 function copyButton(text, label = "Copy") {
   const node = button(label, async () => {
     const copied = await copy(text());
     node.textContent = copied ? "Copied" : "Copying failed";
     setTimeout(() => (node.textContent = label), 1500);
+  });
+  return node;
+}
+
+/** The same as a drawing, which becomes a check mark for a moment. */
+function copyIcon(text, label) {
+  const node = iconButton("copy", label, async () => {
+    const copied = await copy(text());
+    node.replaceChildren(icon(copied ? "check" : "close"));
+    node.title = copied ? "Copied" : "Copying failed";
+    setTimeout(() => {
+      node.replaceChildren(icon("copy"));
+      node.title = label;
+    }, 1500);
   });
   return node;
 }
@@ -56,7 +79,12 @@ const FENCE = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*)/;
 const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(\s+|$)/;
 const HEADING = /^#{1,6}\s+/;
 const RULE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
+const FORMULA = /^\s*(?:\$\$|\\\[)/;
+const FORMULA_END = /(?:\$\$|\\\])\s*$/;
 const DIVIDER = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+
+/** A formula of its own begins here: nothing but it stands on its lines. */
+const isFormulaStart = (line) => FORMULA.test(line) && !/(?:\$\$|\\\])\s*\S/.test(line.replace(FORMULA, ""));
 
 const isTableStart = (lines, i) =>
   lines[i].includes("|") && i + 1 < lines.length && lines[i + 1].includes("-") && DIVIDER.test(lines[i + 1]);
@@ -82,6 +110,10 @@ function splitBlocks(text) {
       const close = new RegExp(`^\\s*${fence[2][0]}{${fence[2].length},}\\s*$`);
       while (end < lines.length && !close.test(lines[end])) end++;
       take(Math.min(end + 1, lines.length));
+    } else if (isFormulaStart(line)) {
+      const alone = FORMULA_END.test(line.replace(FORMULA, "")) && line.trim().length > 3;
+      while (!alone && end < lines.length && !FORMULA_END.test(lines[end])) end++;
+      take(alone ? end : Math.min(end + 1, lines.length));
     } else if (HEADING.test(line) || RULE.test(line)) {
       take(end);
     } else if (/^\s*>/.test(line)) {
@@ -103,7 +135,7 @@ function splitBlocks(text) {
       take(end);
     } else {
       while (
-        end < lines.length && lines[end].trim() && !FENCE.test(lines[end]) && !HEADING.test(lines[end]) &&
+        end < lines.length && lines[end].trim() && !FENCE.test(lines[end]) && !HEADING.test(lines[end]) && !isFormulaStart(lines[end]) &&
         !/^\s*>/.test(lines[end]) && !ITEM.test(lines[end]) && !RULE.test(lines[end]) && !isTableStart(lines, end)
       ) end++;
       take(end);
@@ -116,6 +148,9 @@ function renderBlock(source) {
   const lines = source.split("\n");
   const fence = lines[0].match(FENCE);
   if (fence) return codeBlock(lines, fence);
+  if (FORMULA.test(source) && FORMULA_END.test(source.replace(FORMULA, ""))) {
+    return el("div", { className: "formula", tabIndex: 0 }, formula(source.replace(FORMULA, "").replace(FORMULA_END, "").trim(), true));
+  }
   if (HEADING.test(lines[0])) {
     const level = Math.min(lines[0].match(/^#+/)[0].length + 1, 4);
     return el(`h${level}`, {}, ...inline(lines[0].replace(HEADING, "").replace(/\s+#+\s*$/, "")));
@@ -136,7 +171,7 @@ function codeBlock(lines, fence) {
   const code = lines.slice(1, closed ? -1 : undefined).map((line) => line.replace(indent, "")).join("\n");
   return el("div", { className: "block" },
     el("div", {}, el("span", {}, fence[3] || "Text"), copyButton(() => code)),
-    el("pre", { tabIndex: 0 }, el("code", {}, code)));
+    el("pre", { tabIndex: 0 }, el("code", {}, ...colored(code, fence[3] ?? ""))));
 }
 
 function list(lines) {
@@ -160,10 +195,16 @@ function list(lines) {
   return node;
 }
 
+const AMOUNT = /^[~≈<>≤≥±+−–-]?\s?[€$£¥₹]?\s?\d[\d.,\s'’]*\s?(?:[%‰€$£¥₹°×x]|[A-Za-zµ°]{1,4}(?:\/[A-Za-z]{1,3})?[²³]?)?$|^[–—-]$/;
+
 function table(lines) {
   const cells = (line) =>
     line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((cell) => cell.trim().replaceAll("\\|", "|"));
-  const row = (tag, line) => el("tr", {}, ...cells(line).map((cell) => el(tag, { dir: "auto" }, ...inline(cell))));
+  // Numbers stand below each other, whether or not the model has thought of it.
+  const [marks, body] = [cells(lines[1]), lines.slice(2).map(cells)];
+  const isNumber = marks.map((mark, i) => (/-:$/.test(mark) && !mark.startsWith(":"))
+    || (body.some((row) => row[i]) && body.every((row) => !row[i] || AMOUNT.test(row[i].replaceAll("**", "")))));
+  const row = (tag, line) => el("tr", {}, ...cells(line).map((cell, i) => el(tag, { dir: "auto", className: isNumber[i] ? "number" : "" }, ...inline(cell))));
   return el("div", { className: "table" },
     el("table", {},
       el("thead", {}, row("th", lines[0])),
@@ -171,15 +212,19 @@ function table(lines) {
 }
 
 const INLINE = new RegExp([
-  /\\([\\`*_{}[\]()#+\-.!|~>])/, // 1 escaped character
-  /(`+)([^]*?[^`])\2(?!`)/, // 2, 3 code
-  /\*\*(?=\S)([^]*?\S)\*\*/, // 4 bold
-  /(?<![\w])__(?=\S)([^]*?\S)__(?![\w])/, // 5 bold
-  /(?<![\w*])\*(?=[^\s*])([^*]*?[^\s*])\*(?![\w*])/, // 6 italic
-  /(?<![\w])_(?=[^\s_])([^_]*?[^\s_])_(?![\w])/, // 7 italic
-  /~~(?=\S)([^]*?\S)~~/, // 8 struck out
-  /!?\[([^\]]*)\]\(\s*<?((?:[^\s()<>]|\([^\s()]*\))+)>?(?:\s+"[^"]*")?\s*\)/, // 9, 10 link or image
-  /(https?:\/\/[^\s<>"'`)\]]*[^\s<>"'`)\].,;:!?])/, // 11 bare address
+  /\\\(([^]+?)\\\)/, // 1 formula
+  /\$\$([^$]+?)\$\$/, // 2 formula
+  // A sum of money is no formula: "$5 and $10" has a space or a digit where one ends.
+  /(?<![\w$\\])\$(?=[^\s$])([^$\n]*?[^\s$\\])\$(?![\w$])/, // 3 formula
+  /\\([\\`*_{}[\]()#+\-.!|~>$])/, // 4 escaped character
+  /(?<ticks>`+)([^]*?[^`])\k<ticks>(?!`)/, // 5, 6 code
+  /\*\*(?=\S)([^]*?\S)\*\*/, // 7 bold
+  /(?<![\w])__(?=\S)([^]*?\S)__(?![\w])/, // 8 bold
+  /(?<![\w*])\*(?=[^\s*])([^*]*?[^\s*])\*(?![\w*])/, // 9 italic
+  /(?<![\w])_(?=[^\s_])([^_]*?[^\s_])_(?![\w])/, // 10 italic
+  /~~(?=\S)([^]*?\S)~~/, // 11 struck out
+  /!?\[([^\]]*)\]\(\s*<?((?:[^\s()<>]|\([^\s()]*\))+)>?(?:\s+"[^"]*")?\s*\)/, // 12, 13 link or image
+  /(https?:\/\/[^\s<>"'`)\]]*[^\s<>"'`)\].,;:!?])/, // 14 bare address
 ].map((part) => part.source).join("|"), "g");
 
 function inline(text) {
@@ -188,8 +233,9 @@ function inline(text) {
   for (const match of text.matchAll(INLINE)) {
     out.push(...plain(text.slice(last, match.index)));
     last = match.index + match[0].length;
-    const [whole, escaped, , code, bold, bold2, italic, italic2, struck, label, target, address] = match;
-    if (escaped !== undefined) out.push(escaped);
+    const [whole, tex, tex2, tex3, escaped, , code, bold, bold2, italic, italic2, struck, label, target, address] = match;
+    if (tex ?? tex2 ?? tex3) out.push(formula(tex ?? tex2 ?? tex3));
+    else if (escaped !== undefined) out.push(escaped);
     else if (code !== undefined) out.push(el("code", {}, code.replace(/^ (.*) $/, "$1")));
     else if (bold ?? bold2) out.push(el("strong", {}, ...inline(bold ?? bold2)));
     else if (italic ?? italic2) out.push(el("em", {}, ...inline(italic ?? italic2)));

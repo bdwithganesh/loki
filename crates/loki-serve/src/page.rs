@@ -18,7 +18,7 @@ const PREVIEW_POLICY: &str = "sandbox allow-scripts allow-forms allow-pointer-lo
     font-src data:; worker-src blob:; base-uri 'none'; form-action 'none'; \
     frame-ancestors 'self'";
 
-const FILES: [(&str, &str, &str); 12] = [
+const FILES: [(&str, &str, &str); 15] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -33,6 +33,21 @@ const FILES: [(&str, &str, &str); 12] = [
         "/markdown.js",
         "text/javascript; charset=utf-8",
         include_str!("page/markdown.js"),
+    ),
+    (
+        "/math.js",
+        "text/javascript; charset=utf-8",
+        include_str!("page/math.js"),
+    ),
+    (
+        "/code.js",
+        "text/javascript; charset=utf-8",
+        include_str!("page/code.js"),
+    ),
+    (
+        "/menus.js",
+        "text/javascript; charset=utf-8",
+        include_str!("page/menus.js"),
     ),
     (
         "/store.js",
@@ -157,7 +172,8 @@ mod tests {
                 .split("http")
                 .skip(1)
                 .filter(|rest| rest.starts_with("://") || rest.starts_with("s://"))
-                .filter(|rest| !rest.starts_with("://www.w3.org/2000/svg"))
+                // The names of SVG and MathML.
+                .filter(|rest| !rest.starts_with("://www.w3.org/"))
                 .count();
             assert_eq!(outside, 0, "{path}");
         }

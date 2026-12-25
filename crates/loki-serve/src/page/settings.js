@@ -277,6 +277,7 @@ async function useModel(id, choices) {
     await answerOf(await send("POST", "v1/server", choices ? { model: id, choices } : { model: id }));
     server.ready = false;
     setState("Loading the model…", true);
+    $("model").firstChild.textContent = shortName(id);
     showSend();
     if (panel.about) panel.about.changing = true;
     delete panel.drafts[id];
@@ -610,9 +611,7 @@ function commands(scope) {
     })),
     ...server.skills.map(({ name, description }) => ({ kind: "Skill", name: titleOf(name), hint: description, act: () => {
       if (!$("board").hidden) openChat(null);
-      $("skill").value = name;
-      showComposer();
-      $("prompt").focus();
+      chooseSkill(name);
     } })),
     ...OPTIONS.map((option) => option.kind === "switch"
       ? { kind: "Setting", name: option.label, hint: value(option.key) ? "on" : "off", act: () => {
@@ -622,7 +621,7 @@ function commands(scope) {
       } }
       : { kind: "Setting", name: option.label, act: () => openSettings(option.section, option.key) }),
     ...groups().map((group) => ({ kind: "Agents", name: group.name, hint: `${group.chats.length} agents`, act: () => openBoard(group.id) })),
-    ...chats.filter((chat) => !chat.group).map((chat) => ({ kind: "Chat", name: chat.title, act: () => openChat(chat) })),
+    ...chats.filter((chat) => !chat.group).map((chat) => ({ kind: "Chat", name: chat.title, chat, act: () => openChat(chat) })),
   ];
   return scope ? list.filter((item) => item.kind === scope) : list;
 }
@@ -642,9 +641,25 @@ function openPalette(scope = "") {
   }
 }
 
+/** Where a chat has all of the words, in short, or nothing. */
+function findInside(chat, words) {
+  for (const { question, messages } of chat.turns) {
+    for (const text of [question.text, ...messages.filter((message) => message.role === "assistant").map((message) => message.content)]) {
+      const line = String(text ?? "").replace(/[*`#|]+/g, " ").replace(/\s+/g, " ");
+      const small = line.toLowerCase();
+      if (!words.every((word) => small.includes(word))) continue;
+      const at = Math.max(0, small.indexOf(words[0]) - 24);
+      return `${at ? "…" : ""}${line.slice(at, at + 70)}`;
+    }
+  }
+  return "";
+}
+
 function showCommands() {
   const words = $("command").value.toLowerCase().split(/\s+/).filter(Boolean);
-  const found = palette.items.filter((item) => words.every((word) => `${item.kind} ${item.name}`.toLowerCase().includes(word)));
+  const named = palette.items.filter((item) => words.every((word) => `${item.kind} ${item.name}`.toLowerCase().includes(word)));
+  const inside = words.join("").length < 3 ? [] : palette.items.filter((item) => item.chat && !named.includes(item)).map((item) => ({ ...item, hint: findInside(item.chat, words) })).filter((item) => item.hint);
+  const found = [...named, ...inside];
   // Without words: what can be done, and the last chats.
   const idle = !words.length && !palette.scope;
   palette.shown = (idle ? [...found.filter((item) => item.kind === "Do"), ...found.filter((item) => ["Chat", "Agents"].includes(item.kind)).slice(0, 6), ...found.filter((item) => item.kind === "Model")] : found).slice(0, 60);

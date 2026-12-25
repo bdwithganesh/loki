@@ -226,7 +226,8 @@ pub(crate) fn hint(request: &Value, tools: &Toolbox) -> Option<String> {
     let code = example(request, tools).filter(|_| tools.has("run_code"))?;
     Some(format!(
         "[A program for run_code of the kind that may fit: {code}. Check whether it does exactly \
-         what is asked, and change it if not. Then answer from what it prints.]"
+         what is asked, and change it if not. Then answer from what it prints. The user does \
+         not see this note: do not speak of it.]"
     ))
 }
 

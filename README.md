@@ -70,7 +70,7 @@ A model is a file, a folder, a Hugging Face repository like `owner/name:Q4_K_M`,
 
 ```sh
 loki run qwen3-0.6b "Why is the sky blue?"       # one answer in the terminal
-loki run model.gguf "What is this?" --mmproj vision.gguf --image photo.png
+loki run model.gguf "What is this?" --image photo.png     # with the mmproj file beside the model
 loki agent model.gguf "Why does the test fail?" --folder .    # with tools, in the terminal
 loki project search "where is the queue limited"              # knows your code, without a model
 loki bench model.gguf --prompt-tokens 1500       # measure your own speed
@@ -98,7 +98,7 @@ It reads the receipt and computes every line instead of trusting it. This took 5
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="assets/page-dark.png"><img src="assets/page-light.png" alt="A tip calculator beside the chat, with fields for the bill, the tip and the number of people."></picture>
 
-It writes the page, clicks and types in it to see whether it works, and then shows it to you. This took 61 seconds.
+It writes the page, clicks and types in it to see whether it works, and then shows it to you. This took 54 seconds.
 
 </td>
 </tr>
