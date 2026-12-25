@@ -16,10 +16,13 @@ You need Rust 1.89 or newer. On Linux, `libvulkan` is only needed to use a GPU.
 
 ```sh
 cargo build --release -p loki-cli          # target/release/loki
-cargo fmt --all -- --check
-cargo test --release --workspace           # a few minutes
+bash scripts/check.sh                      # format, pages and all tests, about five minutes
+bash scripts/check.sh quick                # the same without tests that compute on a GPU
 cargo check -p loki-engine --no-default-features   # without the GPU code
 ```
+
+With several GPUs name the one for the tests in `LOKI_GPU_ADAPTER`, best not the one that draws the
+screen. On Windows the script stops at the first error of a display driver.
 
 The tests use tiny models that they make themselves, so nothing is downloaded. GPU tests run on
 the best GPU they find and are skipped without one. Tests with real models only run if you name

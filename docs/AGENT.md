@@ -15,6 +15,9 @@ use tools.
 | Look up | Web search (Wikipedia, or your own SearXNG or Brave Search) and reading pages. Off until you switch it on. Addresses inside your own network are refused. |
 | Make | Files, web pages that your browser tests and shows, pictures and short videos. |
 | Work in a folder | With `loki serve --workspace DIR` or `loki agent --folder DIR` it reads, changes and runs things there. Every change and every command waits for your yes. |
+| Know the project | A map of all files and definitions, a search, and what was asked, changed and noted before. See [`CODING_TOOLS.md`](CODING_TOOLS.md). |
+| Remember | What you tell about yourself and your wishes is noted and given to later chats. *Settings, Memory* shows all of it, and there you can add and delete notes. |
+| Go on for long | Before a conversation fills the context, its older part is replaced by a summary for the model: facts taken from the messages themselves, and the model's own notes as far as they pass the checks. You still see everything. |
 | Share work | A model can give parts of a large task to helpers that work at the same time. |
 
 Pictures and videos are drawn by programs that the model writes. There is no image model
@@ -35,6 +38,10 @@ confirm:
 - numbers that come from neither the question nor a file, a page or a program
 - code with syntax errors, or examples that do not give what the text says
 - tests that are said to have passed and never ran
+- in a project: files, functions and line numbers that do not exist, and names in the wrong file
+
+An answer about a project for which nothing was looked up is sent back, and so is one about functions
+whose text was not read.
 
 Questions with one right result are solved a second time in another way. If both agree, the
 answer says so.

@@ -4,15 +4,16 @@ use serde_json::{json, Value};
 
 use crate::tools::Toolbox;
 
-/// The system message. It stays the same during a day, so the model reads it once.
-pub fn instructions(tools: &Toolbox, today: &str, own: &str) -> String {
-    let mut text = format!(
-        "You are a capable assistant on the user's own computer. Today is {today}.\n\n\
+/// The system message. It is always the same for the same tools, so the model reads it once:
+/// the date is told with a request.
+pub fn instructions(tools: &Toolbox, own: &str) -> String {
+    let mut text = String::from(
+        "You are a capable assistant on the user's own computer.\n\n\
          How you work:\n\
          - Find out what a good result is, then produce it. Do not stop halfway and do not ask \
          about things that you can decide or look up.\n\
          - You make mistakes when you calculate, count or compare in your head. Use run_code for \
-         that and take the numbers from its output.\n"
+         that and take the numbers from its output.\n",
     );
     if tools.folder.is_some() {
         text.push_str(
@@ -100,9 +101,10 @@ pub(crate) fn short_instructions(tools: &Toolbox, today: &str, own: &str) -> Str
 }
 
 /// Messages as the model gets them: `skill` names instructions that belong to the message,
-/// `files` lists what the user has attached, `project` is what was known when the
-/// conversation began. They stay the same on every later turn, so
-/// what the model has read can be reused. Without `bodies` skills are left out.
+/// `files` lists what the user has attached, `project` and `memory` are what was known when
+/// the conversation began. They stay the same on every later turn, so what the model has read
+/// can be reused. `today` is the date, if it was not told before. Without `bodies` skills, the
+/// project and the date are left out.
 pub fn expand(messages: &[Value], tools: &Toolbox, bodies: bool) -> Vec<Value> {
     let expanded = messages.iter().map(|message| {
         let mut message = message.clone();
@@ -111,11 +113,20 @@ pub fn expand(messages: &[Value], tools: &Toolbox, bodies: bool) -> Vec<Value> {
         };
         let skill = fields.remove("skill");
         let files = fields.remove("files");
-        let project = fields.remove("project");
-        let project = project.as_ref().and_then(Value::as_str);
+        let project = fields.remove("project").filter(|_| bodies);
+        let memory = fields.remove("memory");
+        let today = fields.remove("today").filter(|_| bodies);
         // First, because other conversations about the project begin with the same.
-        if let Some(project) = project.filter(|_| bodies) {
-            let known = format!("<project>\n{}\n</project>\n\n", project.trim_end());
+        let mut known = String::new();
+        for (name, text) in [("project", project), ("memory", memory)] {
+            if let Some(text) = text.as_ref().and_then(Value::as_str) {
+                known.push_str(&format!("<{name}>\n{}\n</{name}>\n\n", text.trim_end()));
+            }
+        }
+        if let Some(today) = today.as_ref().and_then(Value::as_str) {
+            known.push_str(&format!("[Today is {today}.]\n\n"));
+        }
+        if !known.is_empty() {
             match &mut message["content"] {
                 Value::String(text) => text.insert_str(0, &known),
                 Value::Array(parts) => parts.insert(0, json!({"type": "text", "text": known})),

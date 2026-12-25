@@ -135,7 +135,12 @@ const SEARCH_FILES: Spec = Spec {
     name: "search_files",
     about: "Find the passages in all files that fit a question or some words best. \
             Better than reading long documents from start to end.",
-    parameters: &[("query", "string", true, "Words that the passage contains")],
+    parameters: &[(
+        "query",
+        "string",
+        true,
+        "Words that the passage contains, or several searches separated by |",
+    )],
 };
 const FIND_CODE: Spec = Spec {
     name: "find_code",

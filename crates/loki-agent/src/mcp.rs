@@ -21,8 +21,9 @@ const PAUSE: Duration = Duration::from_secs(30);
 const INSTRUCTIONS: &str = "Knows this project without reading it again: a map of its files and \
 definitions that is always up to date, and what was noted and changed in earlier sessions. Begin \
 work in a project with project_overview. Before you name or use a function, type or file that you \
-have not seen, look it up with find_definition, and never guess. Keep decisions, commands that \
-work and wishes of the user with remember.";
+have not seen, look it up with find_definition, and never guess. Give an explanation of the code to \
+check_names before the user gets it. Keep decisions, commands that work and wishes of the user \
+with remember.";
 
 /// Name, description, and its parameters: name, whether it is needed, and description.
 type Tool = (
@@ -31,7 +32,7 @@ type Tool = (
     &'static [(&'static str, bool, &'static str)],
 );
 
-const TOOLS: [Tool; 5] = [
+const TOOLS: [Tool; 6] = [
     (
         "project_overview",
         "What is in this project: its folders, the files that matter most with what they define, \
@@ -50,7 +51,19 @@ const TOOLS: [Tool; 5] = [
         "search_project",
         "The passages of all files that fit some words or a question best, with the function they \
          stand in. Also finds names whose parts fit.",
-        &[("query", true, "Words, or text that occurs exactly like this")],
+        &[(
+            "query",
+            true,
+            "Words, or text that occurs exactly like this. Several searches at once, separated \
+             by |, find more: acquire slot | wait queue | too many requests",
+        )],
+    ),
+    (
+        "check_names",
+        "Compares what you are about to tell the user with the project, and lists what is wrong: \
+         files, functions and types that do not exist or stand in another file, and line numbers \
+         after the end of a file.",
+        &[("text", true, "Your answer, with names in `backticks`")],
     ),
     (
         "project_memory",
@@ -66,6 +79,11 @@ const TOOLS: [Tool; 5] = [
         &[("text", true, "One or two sentences that can be understood alone")],
     ),
 ];
+
+/// The names of all tools.
+pub fn tools() -> impl Iterator<Item = &'static str> {
+    TOOLS.iter().map(|(name, ..)| *name)
+}
 
 /// Answer the requests of `input` until it ends.
 pub fn serve(
@@ -225,6 +243,7 @@ fn call(project: &Project, params: &Value) -> Result<Value, Value> {
         "find_definition" => project.find(given, LONGEST),
         "search_project" => project.search(given, LONGEST),
         "project_memory" => project.memory(given, LONGEST),
+        "check_names" => project.checked(given),
         _ => match project.remember(given) {
             Ok(true) => "Kept for later sessions.".to_owned(),
             Ok(false) => "This is known already.".to_owned(),
@@ -290,6 +309,19 @@ mod tests {
         let found = call("find_definition", json!({"name": "grow_tree"}));
         assert!(found.0 && found.1.contains("src/a.rs:1-3"), "{}", found.1);
         assert!(!call("find_definition", json!({})).0);
+        let right = "`grow_tree` in `src/a.rs:1` does it.";
+        assert!(call("check_names", json!({"text": right}))
+            .1
+            .starts_with("Nothing"));
+        let wrong = call(
+            "check_names",
+            json!({"text": "`cut_tree` in `src/b.rs` does it."}),
+        );
+        assert!(
+            wrong.1.contains("cut_tree") && wrong.1.contains("src/b.rs"),
+            "{}",
+            wrong.1
+        );
         assert!(call("remember", json!({"text": "Trees grow in spring."})).0);
         assert!(call("project_memory", json!({})).1.contains("in spring"));
     }

@@ -1,13 +1,14 @@
 //! What a model gets to read about a project. Everything has a limit in characters, and says
 //! what was left out.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::index::{parallel, text_of, File, Index};
 use super::memory::{ago, begin, Changed, Memory};
 use super::symbols::{language, Kind, Symbol};
 use super::Project;
-use crate::rank::{words, Query};
+use crate::rank::{is_note, topic, words, Part, Passage, Query};
 
 /// Lines of the uses of a name.
 const MOST_USES: usize = 24;
@@ -220,52 +221,104 @@ impl Project {
     }
 
     /// The definitions and passages that fit some words best.
+    ///
+    /// Several searches at once are separated by `|`.
     pub fn search(&self, query: &str, most: usize) -> String {
         let state = self.look("", false);
         let index = &state.index;
         let files: Vec<(&String, &File)> = index.files.iter().collect();
-        let wanted = Query::new(query);
+        let parts = query
+            .split('|')
+            .map(|part| part.trim().trim_end_matches('\\'))
+            .filter(|part| !part.trim().is_empty());
+        let parts: Vec<&str> = parts.take(5).collect();
+        let queries: Vec<Query> = parts.iter().map(|part| Query::new(part)).collect();
         let found = parallel(&files, |(path, file)| {
-            file.facts.as_ref()?;
+            let facts = file.facts.as_ref().filter(|_| !is_made(path))?;
             let source = text_of(&self.root, path, file.bytes)?;
             let program = language(path).is_some_and(|language| language != "Markdown");
-            Some(wanted.read(path, &source, program))
+            let parts = parts_of(facts, &source);
+            let read = |query: &Query| query.read(path, &source, program, &parts);
+            Some(queries.iter().map(read).collect::<Vec<_>>())
         });
-        let count = (most / 1100).clamp(3, 8);
-        let mut passages = wanted.best(found.into_iter().flatten().collect(), 3 * count);
-        // How something works stands in the program, and only then in its tests.
-        if !query.to_lowercase().contains("test") {
-            for passage in &mut passages {
-                if in_tests(index, &passage.path, passage.line + 5) {
-                    passage.score *= 0.6;
+        let count = (most / 500).clamp(3, 6 + queries.len().min(3));
+        let mut found: Vec<_> = found.into_iter().flatten().map(Vec::into_iter).collect();
+        let tests = query.to_lowercase().contains("test");
+        let each: Vec<Vec<Passage>> = queries
+            .iter()
+            .map(|query| {
+                let found = found.iter_mut().filter_map(Iterator::next).collect();
+                let mut passages = query.best(found, 4 * count);
+                // How something works stands in the program, and only then in its tests.
+                for passage in passages.iter_mut().filter(|_| !tests) {
+                    if in_tests(index, &passage.path, passage.line + 5) {
+                        passage.score *= 0.5;
+                    } else if language(&passage.path) == Some("Markdown") {
+                        passage.score *= 0.7;
+                    } else if is_foreign(&passage.path) {
+                        passage.score *= 0.5;
+                    }
+                }
+                passages.sort_by(|a, b| b.score.total_cmp(&a.score));
+                passages
+            })
+            .collect();
+        // The best of each search by turns.
+        let mut passages: Vec<Passage> = Vec::new();
+        for place in 0..count {
+            for passage in each.iter().filter_map(|passages| passages.get(place)) {
+                let same = |other: &Passage| {
+                    other.path == passage.path
+                        && if passage.part.is_some() {
+                            other.part == passage.part
+                        } else {
+                            other.line == passage.line
+                        }
+                };
+                if passages.len() < count && !passages.iter().any(same) {
+                    passages.push(passage.clone());
                 }
             }
-            passages.sort_by(|a, b| b.score.total_cmp(&a.score));
         }
-        passages.truncate(count);
-        let named = named_like(index, query, 8);
+        let alike: Vec<_> = parts
+            .iter()
+            .map(|part| named_like(index, part, 6))
+            .collect();
+        let by_turns =
+            (0..6).flat_map(|place| alike.iter().filter_map(move |found| found.get(place)));
+        let mut named: Vec<(&String, &Symbol)> = Vec::new();
+        for found in by_turns {
+            if !named
+                .iter()
+                .any(|(path, symbol)| *path == found.0 && *symbol == found.1)
+            {
+                named.push(*found);
+            }
+        }
+        named.retain(|(path, symbol)| {
+            let mut shown = passages.iter().filter(|passage| passage.path == **path);
+            !shown.any(|passage| {
+                let part = passage.part.as_ref();
+                part.is_some_and(|(name, _)| **name == *symbol.name)
+            })
+        });
+        named.truncate(6);
         if passages.is_empty() && named.is_empty() {
             return "No file contains any of these words. Try others.".to_owned();
         }
         let mut text = String::new();
-        if !named.is_empty() {
-            text.push_str("Definitions with such names:\n");
-            for (path, symbol) in named {
-                text.push_str(&format!("{}\n", head_of(index, path, symbol)));
-            }
-            text.push('\n');
-        }
         for (at, passage) in passages.iter().enumerate() {
-            let within = index.around(&passage.path, passage.line + 5);
-            let within = within.map_or(String::new(), |symbol| format!(" (in {})", symbol.name));
-            let entry = format!(
-                "{}, from line {}{within}:\n{}\n\n",
-                passage.path, passage.line, passage.text
-            );
-            if at > 0 && text.len() + entry.len() > most {
+            let entry = format!("{}\n{}\n\n", head_of_passage(index, passage), passage.text);
+            if at > 0 && text.len() + entry.len() > most * 4 / 5 {
                 break;
             }
             text.push_str(&entry);
+        }
+        if !named.is_empty() {
+            text.push_str("Other definitions with such names:\n");
+            for (path, symbol) in named {
+                text.push_str(&format!("{}\n", head_of(index, path, symbol)));
+            }
         }
         text.trim_end().to_owned()
     }
@@ -281,23 +334,26 @@ impl Project {
         text
     }
 
+    /// The notes for a conversation that begins with `request`, those about it first.
+    /// `fitting` leaves out the others.
+    pub fn wishes(&self, request: &str, most: usize, fitting: bool) -> String {
+        let mut state = self.look("", false);
+        state.memory.reload();
+        notes(&state.memory, request, most, fitting)
+    }
+
     /// What a new conversation about `request` should know of the project.
     pub fn briefing(&self, request: &str, most: usize) -> String {
-        if self.only_notes {
-            let state = self.look("", false);
-            return remembered(&state.memory, request, most.min(3000));
-        }
         let memory = {
             let mut state = self.look("", false);
             state.memory.reload();
             remembered(&state.memory, request, most / 2)
         };
-        let map = self.overview("", most.saturating_sub(memory.len()));
-        if memory.is_empty() {
-            map
-        } else {
-            format!("{map}\n{memory}")
+        let mut text = self.overview("", most.saturating_sub(memory.len()));
+        if !memory.is_empty() {
+            text.push_str(&format!("\n{memory}"));
         }
+        text
     }
 
     /// Names that a wrong one may have meant.
@@ -472,6 +528,55 @@ fn head_of(index: &Index, path: &str, symbol: &Symbol) -> String {
     )
 }
 
+/// Where a passage stands.
+fn head_of_passage(index: &Index, passage: &Passage) -> String {
+    let facts = index
+        .files
+        .get(&passage.path)
+        .and_then(|file| file.facts.as_ref());
+    let symbol = passage.part.as_ref().and_then(|(name, from)| {
+        let mut symbols = facts?.symbols.iter();
+        symbols.find(|symbol| symbol.line as usize >= *from && *symbol.name == **name)
+    });
+    match symbol {
+        Some(symbol) => head_of(index, &passage.path, symbol),
+        None => {
+            let within = index.around(&passage.path, passage.line + 5);
+            let within = within.map_or(String::new(), |symbol| format!(" (in {})", symbol.name));
+            format!("{}, from line {}{within}:", passage.path, passage.line)
+        }
+    }
+}
+
+/// The definitions of a file with the comments above them, as far as they do not hold others.
+fn parts_of(facts: &super::symbols::Facts, source: &str) -> Vec<Part> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut symbols: Vec<&Symbol> = facts.symbols.iter().collect();
+    symbols.retain(|symbol| !matches!(symbol.kind, Kind::Module | Kind::Part));
+    let mut parts: Vec<Part> = Vec::new();
+    for (at, symbol) in symbols.iter().enumerate() {
+        let before = parts.last().map_or(0, |part| part.to);
+        let line = symbol.line as usize - 1;
+        let holds = symbols
+            .get(at + 1)
+            .is_some_and(|next| next.line <= symbol.end);
+        // What is defined inside of a function belongs to it.
+        if line < before || line >= lines.len() || (holds && symbol.kind != Kind::Function) {
+            continue;
+        }
+        let mut from = line;
+        while symbol.kind != Kind::Heading && from > before && is_note(lines[from - 1]) {
+            from -= 1;
+        }
+        parts.push(Part {
+            from,
+            to: (symbol.end as usize).clamp(line + 1, lines.len()),
+            name: symbol.name.to_string(),
+        });
+    }
+    parts
+}
+
 /// The text of a definition with the comment above it, and whether that is all.
 fn body(source: &str, symbol: &Symbol, room: usize) -> (String, bool) {
     let lines: Vec<&str> = source.lines().collect();
@@ -551,6 +656,27 @@ fn line_of(path: &str, file: &File) -> String {
         format!(": {}", names.join(", "))
     };
     format!("{path} ({} lines){names}\n", facts.lines)
+}
+
+/// Written by programs, and long.
+fn is_made(path: &str) -> bool {
+    let ends = [
+        ".lock",
+        "-lock.json",
+        "-lock.yaml",
+        ".sum",
+        ".min.js",
+        ".min.css",
+        ".map",
+        ".svg",
+    ];
+    ends.iter().any(|end| path.ends_with(end))
+}
+
+/// From others, and only copied into the project.
+fn is_foreign(path: &str) -> bool {
+    let names = ["vendor", "third_party", "third-party", "external", "deps"];
+    path.split('/').any(|folder| names.contains(&folder))
 }
 
 fn is_tests(symbol: &Symbol) -> bool {
@@ -692,20 +818,7 @@ fn named_like<'a>(index: &'a Index, query: &str, most: usize) -> Vec<(&'a String
         parts.append(&mut words(&word));
         parts
     };
-    // Words of questions are in no name.
-    const COMMON: [&str; 40] = [
-        "the", "a", "an", "is", "are", "in", "of", "to", "and", "or", "for", "with", "where",
-        "what", "how", "does", "do", "which", "when", "why", "who", "this", "that", "it", "on",
-        "by", "from", "file", "function", "code", "project", "all", "find", "show", "me", "use",
-        "us", "add", "fix", "change",
-    ];
-    let mut wanted = parts(query);
-    wanted.sort();
-    wanted.dedup();
-    wanted.retain(|word| word.len() > 1 && !COMMON.contains(&word.as_str()));
-    if wanted.is_empty() {
-        return Vec::new();
-    }
+    let wanted = Query::new(query);
     let mut known: HashMap<&str, f64> = HashMap::new();
     let mut found: Vec<(f64, &String, &Symbol)> = Vec::new();
     for (path, file) in &index.files {
@@ -715,9 +828,13 @@ fn named_like<'a>(index: &'a Index, query: &str, most: usize) -> Vec<(&'a String
             }
             let score = *known.entry(&symbol.name).or_insert_with(|| {
                 let parts = parts(&symbol.name);
-                let common = wanted.iter().filter(|word| parts.contains(word)).count() as f64;
+                let (common, all) = wanted.in_name(&parts);
+                // One word of several says little.
+                if common * 3.0 < all as f64 || (all > 1 && common < 1.6) {
+                    return 0.0;
+                }
                 // Of the name and of the question.
-                common * common / (parts.len().max(1) as f64).sqrt() / wanted.len() as f64
+                common * common / (parts.len().max(1) as f64).sqrt() / all.max(1) as f64
             });
             if score > 0.0 {
                 let test = in_tests(index, path, symbol.line as usize);
@@ -760,48 +877,58 @@ fn change_line(change: &Changed) -> String {
     line
 }
 
-/// Notes, requests and changes. Those that have words of `query` come first.
-fn remembered(memory: &Memory, query: &str, most: usize) -> String {
-    let wanted: HashSet<String> = words(query)
-        .into_iter()
-        .filter(|word| word.len() > 2)
-        .collect();
-    let fits = |text: &str| {
+/// How many telling words of a query are in a text, the best first.
+fn fits(query: &str) -> impl Fn(&str) -> Reverse<usize> {
+    let wanted: HashSet<String> = topic(query).into_iter().collect();
+    move |text| {
         let words: HashSet<String> = words(text).into_iter().collect();
-        std::cmp::Reverse(words.intersection(&wanted).count().min(4))
-    };
+        Reverse(words.intersection(&wanted).count().min(4))
+    }
+}
+
+/// Add as many `lines` with their `title` as there is room for, in characters.
+fn section(text: &mut String, title: &str, lines: &[String], room: usize) {
+    let until = text.len() + room;
+    let mut shown = 0;
+    for line in lines {
+        if text.len() + line.len() > until {
+            break;
+        }
+        if shown == 0 {
+            text.push_str(title);
+        }
+        text.push_str(line);
+        text.push('\n');
+        shown += 1;
+    }
+    if shown > 0 && shown < lines.len() {
+        text.push_str(&format!("… and {} older ones\n", lines.len() - shown));
+    }
+}
+
+/// What the user or a model has noted. Notes with words of `query` come first, and are the
+/// only ones if `fitting`.
+fn notes(memory: &Memory, query: &str, most: usize, fitting: bool) -> String {
+    let fits = fits(query);
+    let mut notes: Vec<(Reverse<usize>, &str)> =
+        memory.notes().map(|(_, note)| (fits(note), note)).collect();
+    notes.retain(|(fits, _)| !fitting || fits.0 > 0);
+    notes.sort_by_key(|(fits, _)| *fits);
+    let notes: Vec<String> = notes.iter().map(|(_, note)| format!("- {note}")).collect();
     let mut text = String::new();
-    let section = |text: &mut String, title: &str, lines: Vec<String>, room: usize| {
-        let until = text.len() + room;
-        let count = lines.len();
-        let mut shown = 0;
-        for line in lines {
-            if text.len() + line.len() > until.min(most) {
-                break;
-            }
-            if shown == 0 {
-                text.push_str(title);
-            }
-            text.push_str(&line);
-            text.push('\n');
-            shown += 1;
-        }
-        if shown > 0 && shown < count {
-            text.push_str(&format!("… and {} older ones\n", count - shown));
-        }
-    };
-    let mut notes: Vec<(u64, &str)> = memory.notes().collect();
-    notes.sort_by_key(|(_, note)| fits(note));
-    let notes = notes
-        .into_iter()
-        .map(|(_, note)| format!("- {note}"))
-        .collect();
     section(
         &mut text,
         "Notes from earlier conversations:\n",
-        notes,
-        most / 2,
+        &notes,
+        most,
     );
+    text
+}
+
+/// Notes, requests and changes. Those that have words of `query` come first.
+fn remembered(memory: &Memory, query: &str, most: usize) -> String {
+    let fits = fits(query);
+    let mut text = notes(memory, query, most / 2, false);
     // The same request is often repeated.
     let mut seen = HashSet::new();
     let mut tasks: Vec<(u64, &str, &str)> = memory.tasks().collect();
@@ -809,28 +936,88 @@ fn remembered(memory: &Memory, query: &str, most: usize) -> String {
     tasks.truncate(40);
     tasks.sort_by_key(|(_, asked, answer)| fits(&format!("{asked} {answer}")));
     tasks.truncate(4);
-    let tasks = tasks.into_iter().map(|(at, asked, answer)| {
-        format!(
-            "- {}: \"{}\" → {}",
-            ago(at),
-            begin(asked, 140),
-            begin(answer, 160)
-        )
-    });
-    section(
-        &mut text,
-        "What was asked before:\n",
-        tasks.collect(),
-        most / 4,
-    );
+    let tasks: Vec<String> = tasks
+        .into_iter()
+        .map(|(at, asked, answer)| {
+            let answer = match begin(answer, 160) {
+                answer if answer.is_empty() => String::new(),
+                answer => format!(" → {answer}"),
+            };
+            format!("- {}: \"{}\"{answer}", ago(at), begin(asked, 140))
+        })
+        .collect();
+    section(&mut text, "What was asked before:\n", &tasks, most / 4);
     let mut changes = memory.changed();
     changes.truncate(60);
     let last = changes.first().map_or(0, |change| change.at);
     changes.sort_by_key(|change| fits(&format!("{} {}", change.path, change.why.join(" "))));
     changes.truncate(12);
     let title = format!("Files that were changed last ({}):\n", ago(last));
-    let changes = changes.iter().map(change_line).collect();
+    let changes: Vec<String> = changes.iter().map(change_line).collect();
     let room = most.saturating_sub(text.len());
-    section(&mut text, &title, changes, room);
+    section(&mut text, &title, &changes, room);
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::files::tests::Temporary;
+
+    #[test]
+    fn a_search_finds_the_program_and_a_new_chat_knows_the_project() {
+        let folder = Temporary::new("project-view");
+        let write = |path: &str, text: &str| folder.0.write(path, text).unwrap();
+        write(
+            "README.md",
+            "# Kettle\n\nKettle is a server that boils water for many people at the same time.\n",
+        );
+        write(
+            "src/queue.rs",
+            "/// Waits until a stove is free.\npub fn acquire_stove() {\n    wait();\n}\n\n\
+             #[cfg(test)]\nmod tests {\n    #[test]\n    fn a_stove_is_free_again() {\n        \
+             acquire_stove();\n    }\n}\n",
+        );
+        write(
+            "src/heat.rs",
+            "/// Turns the heat off when the water boils.\npub fn end_heat() {}\n",
+        );
+        write("vendor/other/stove.rs", "pub fn acquire_stove_too() {}\n");
+        let data = Temporary::new("project-view-data");
+        let project = Project::of(folder.0.root(), Some(data.0.root()));
+
+        let found = project.search("Where does it wait for a free stove? | heat off", 6000);
+        let place = |name: &str| found.find(name).unwrap_or(usize::MAX);
+        assert!(
+            found.starts_with("src/queue.rs:2-4 function acquire_stove"),
+            "{found}"
+        );
+        assert!(place("src/heat.rs") < place("vendor/other"), "{found}");
+        assert!(found.contains("2: pub fn acquire_stove()"), "{found}");
+        let nothing = project.search("zebra | giraffe", 6000);
+        assert!(nothing.starts_with("No file contains"), "{nothing}");
+
+        project.remember("Tests run with: cargo test").unwrap();
+        project.done(
+            "Why does it whistle?",
+            "Because `end_heat` in src/heat.rs is late.",
+        );
+        write("src/tea.rs", "pub fn make_tea() {}\n");
+        project.refresh("Make tea as well");
+        let known = project.briefing("How do I test the tea?", 4000);
+        for part in [
+            "boils water",
+            "acquire_stove",
+            "cargo test",
+            "Why does it whistle?",
+            "src/tea.rs new: +make_tea (for: Make tea as well)",
+        ] {
+            assert!(known.contains(part), "{part} is not in {known}");
+        }
+        assert!(project.briefing("", 1000).len() <= 1100);
+        // The next chat about the same begins with the same map.
+        let other = project.briefing("What is for lunch?", 4000);
+        let same = known.bytes().zip(other.bytes()).take_while(|(a, b)| a == b);
+        assert!(same.count() > known.find("Notes from").unwrap());
+    }
 }

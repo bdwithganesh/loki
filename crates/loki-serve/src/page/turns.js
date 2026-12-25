@@ -19,6 +19,8 @@ const DEEDS = {
   list_files: () => ["Looking at the files", "Looked at the files"],
   read_file: ({ path }) => [`Reading ${path}`, `Read ${path}`],
   search_files: ({ query }) => [`Searching the files for ${quoted(query)}`, `Searched the files for ${quoted(query)}`],
+  find_code: ({ name }) => [`Looking up ${name}`, `Looked up ${name}`],
+  remember: ({ text }) => [`Noting ${quoted(text)}`, `Noted ${quoted(text)}`],
   write_file: ({ path }) => [`Writing ${path}`, `Wrote ${path}`],
   edit_file: ({ path }) => [`Changing ${path}`, `Changed ${path}`],
   run_command: ({ command }) => [`Running ${quoted(command)}`, `Ran ${quoted(command)}`],
@@ -48,6 +50,8 @@ const REASONS = [
   ["[You said what you will do", "Announced the work, and was told to do it"],
   ["[This has been solved carefully", "Got another result in two other ways, and took it"],
   ["[You have not looked at", "Was told to look at the page after the change"],
+  ["[You have looked up nothing", "Answered without looking, and was told to look it up"],
+  ["[Your answer is about functions", "Was told to read the code that it names"],
 ];
 
 const textOf = (message) => typeof message.content === "string"
@@ -60,9 +64,16 @@ function readTurn(turn, helpers) {
   const made = new Set();
   const sources = new Set();
   let answer = "";
+  if (turn.memory) steps.push({ label: "Read its notes from earlier chats", text: turn.memory });
+  if (turn.project) steps.push({ label: "Read what it knows of the project", text: turn.project });
+  // A summary takes the place of older messages for the model only: here they all stay.
   turn.messages.forEach((message, i) => {
+    if (message.covers !== undefined) {
+      steps.push({ label: "The chat got too long to read it all, so it went on with a summary", text: textOf(message) });
+      return;
+    }
     if (message.role !== "assistant") return;
-    const next = turn.messages[i + 1];
+    const next = turn.messages.slice(i + 1).find((other) => other.covers === undefined);
     if (message.reasoning_content) {
       const time = message.thought_ms ? ` for ${seconds(message.thought_ms)}` : "";
       steps.push({ label: `Thought${time}`, text: message.reasoning_content });

@@ -2,6 +2,7 @@
 //! definitions, a search, and a memory of what was noted and changed. Several programs can
 //! work on the same project; each sees what the others did.
 
+mod claims;
 pub mod index;
 pub mod memory;
 pub mod symbols;
@@ -139,6 +140,16 @@ impl Project {
     /// Whether this can be a project, and not everything that a user or a disk has.
     pub fn is_one(&self) -> bool {
         is_project(&self.root)
+    }
+
+    /// A project with programs in it, and not only notes or texts.
+    pub fn is_code(&self) -> bool {
+        if self.only_notes || !self.is_one() {
+            return false;
+        }
+        let state = self.look("", false);
+        let mut files = state.index.files.keys();
+        files.any(|path| symbols::language(path).is_some_and(|language| language != "Markdown"))
     }
 
     /// See what has changed, unless that was done lately.

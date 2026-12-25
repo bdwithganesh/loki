@@ -52,6 +52,10 @@ impl Model for Taught<'_> {
         self.0.context()
     }
 
+    fn pace(&self) -> Option<f64> {
+        self.0.pace()
+    }
+
     fn count(&self, ask: &Ask) -> Option<usize> {
         let messages = translate(ask.messages, ask.tools);
         self.0.count(&Ask {

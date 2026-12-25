@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{middleware, Router};
 use loki_engine::{GpuLayers, KvCacheType, DEFAULT_VRAM_BUDGET_MIB};
 
@@ -86,6 +86,12 @@ pub fn router(state: AppState) -> Router {
             "/v1/skills/{name}",
             put(control::put_skill).delete(control::delete_skill),
         )
+        .route("/v1/memory", get(control::memories))
+        .route(
+            "/v1/memory/{name}",
+            post(control::remember).delete(control::forget_all),
+        )
+        .route("/v1/memory/{name}/{id}", delete(control::forget_one))
         .route("/v1/messages/count_tokens", post(messages::count_tokens))
         // Doubled `/v1/v1/...` aliases for clients that append `/v1` to an
         // OpenAI-style base URL.
@@ -1025,6 +1031,7 @@ mod tests {
         let state = AppState::new(ServerConfig {
             agent: agent::AgentConfig {
                 chats: Some(root.join("chats")),
+                data: Some(root.join("data")),
                 ..agent::AgentConfig::default()
             },
             ..config_for_test(&model, Device::Cpu)
@@ -1094,6 +1101,26 @@ mod tests {
         assert_eq!(state.counters_snapshot().2, 0, "no request is left over");
         let (status, ..) = ask("POST", "/v1/agent", r#"{"messages": []}"#).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let note = r#"{"text": "The user likes tea."}"#;
+        for is_new in [true, false] {
+            let (status, .., kept) = ask("POST", "/v1/memory/chats", note).await;
+            assert_eq!((status, &kept["is_new"]), (StatusCode::OK, &is_new.into()));
+        }
+        let (status, ..) = ask("POST", "/v1/memory/project", note).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "there is no workspace");
+        let (.., known) = ask("GET", "/v1/memory", "").await;
+        let known = &known["memories"][0];
+        assert_eq!(
+            (&known["name"], &known["count"]),
+            (&"chats".into(), &1.into())
+        );
+        assert_eq!(known["entries"][0]["text"], "The user likes tea.");
+        let entry = known["entries"][0]["id"].as_str().unwrap();
+        for forgotten in [true, false] {
+            let (.., gone) = ask("DELETE", &format!("/v1/memory/chats/{entry}"), "").await;
+            assert_eq!(gone["forgotten"], forgotten);
+        }
 
         let (.., gone) = ask("DELETE", files, "").await;
         assert_eq!(gone["deleted"], true);

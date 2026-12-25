@@ -228,6 +228,10 @@ fn evidence(messages: &[Value]) -> Evidence {
                 used.clear();
                 text.push_str(&request);
                 text.push_str(&earlier);
+                for known in ["project", "memory", "today"] {
+                    text.push('\n');
+                    text.push_str(message[known].as_str().unwrap_or_default());
+                }
             }
             Some("assistant") => {
                 // Answers to earlier requests can be referred to, drafts of this one not.
@@ -410,7 +414,22 @@ pub fn doubts(messages: &[Value], answer: &str, tools: &Toolbox) -> Vec<String> 
             claims.take(1).map(|claim| format!("\"{claim}\"")).collect(),
         );
     }
+    // Only where the project was looked at: other answers may be about anything.
+    let looked = ["read_file", "search_files", "find_code", "list_files"];
+    let looked = looked.iter().any(|tool| evidence.used.contains(*tool));
+    if let Some(project) = tools.project.as_ref().filter(|_| looked) {
+        doubts.extend(project.doubts(answer, &|name| evidence.text.contains(&plain(name))));
+    }
     doubts
+}
+
+/// Functions of the project that `answer` describes without having read them.
+pub(crate) fn unread(messages: &[Value], answer: &str, tools: &Toolbox) -> Vec<String> {
+    let Some(project) = &tools.project else {
+        return Vec::new();
+    };
+    let evidence = evidence(messages);
+    project.unread(answer, &|line| evidence.text.contains(&plain(line)))
 }
 
 /// Text without its blocks of code, whose numbers are not claims.

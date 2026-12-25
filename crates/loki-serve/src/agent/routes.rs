@@ -4,6 +4,7 @@
 
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
@@ -80,6 +81,25 @@ impl AgentConfig {
         folder
             .map(Some)
             .map_err(|error| format!("The folder {} cannot be used: {error}", root.display()))
+    }
+
+    /// The project in the workspace, if it is one.
+    fn project(&self) -> Option<Arc<Project>> {
+        let folder = Folder::open(self.workspace.as_ref()?).ok()?;
+        let project = Project::of(folder.root(), self.data.as_deref());
+        Some(project).filter(|project| project.is_one())
+    }
+
+    /// What is remembered, by the names that the interface has for it: `project` is about the
+    /// workspace, `chats` for all conversations.
+    pub(crate) fn memories(&self) -> Vec<(&'static str, Arc<Project>)> {
+        let project = self.project().filter(|_| self.data.is_some());
+        let chats = self.data.as_deref().map(Project::notes);
+        let project = project.map(|project| ("project", project));
+        project
+            .into_iter()
+            .chain(chats.map(|notes| ("chats", notes)))
+            .collect()
     }
 
     /// Every skill, whatever tools a request allows.
@@ -177,9 +197,7 @@ fn toolbox(state: &AppState, body: &AgentRequest) -> Result<Toolbox, String> {
         None => None,
     };
     let own_folder = config.workspace.is_none();
-    let project = folder.as_ref().filter(|_| !own_folder);
-    let project = project.map(|folder| Project::of(folder.root(), config.data.as_deref()));
-    let project = project.filter(|project| project.is_one());
+    let project = config.project();
     let notes = config.data.as_deref().map(Project::notes);
     let mut tools = Toolbox {
         commands: !own_folder,
@@ -235,6 +253,8 @@ impl User for Client {
             Event::Text(text) => json!({"type": "text", "text": text}),
             Event::Skill(name) => json!({"type": "skill", "name": name}),
             Event::Project(text) => json!({"type": "project", "text": text}),
+            Event::Memory(text) => json!({"type": "memory", "text": text}),
+            Event::Today(text) => json!({"type": "today", "text": text}),
             Event::Checking => json!({"type": "checking"}),
             Event::Call(call) => json!({"type": "call", "call": call_json(call)}),
             Event::Result(call, Outcome { ok, text, images }) => json!({

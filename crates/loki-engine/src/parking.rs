@@ -110,7 +110,7 @@ impl Parking {
         Reading { parking: self, id }
     }
 
-    fn speed(&self) -> Option<f64> {
+    pub(crate) fn speed(&self) -> Option<f64> {
         let speed = f64::from_bits(self.speed.load(Ordering::Relaxed));
         Some(speed).filter(|speed| *speed > 0.0)
     }

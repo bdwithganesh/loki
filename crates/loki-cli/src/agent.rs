@@ -368,9 +368,10 @@ impl User for Terminal {
                 self.written |= !text.is_empty();
             }
             Event::Skill(name) => self.note(&format!("Skill: {name}")),
-            Event::Project(_) => {}
+            Event::Project(_) | Event::Memory(_) | Event::Today(_) => {}
             Event::Call(call) => self.note(&format!("• {}", line(call))),
             Event::Result(_, Outcome { ok, text, .. }) => {
+                tracing::debug!("result of {} characters", text.len());
                 let first = printable(text.trim().lines().next().unwrap_or_default());
                 let short: String = first.chars().take(100).collect();
                 let more = text.trim().lines().count().saturating_sub(1);
@@ -397,7 +398,12 @@ impl User for Terminal {
                 }
             }
             Event::Checking => self.note("Solving it again in another way, to compare"),
-            Event::Reply(_) => {}
+            Event::Reply(reply) => tracing::debug!(
+                "read {} tokens, wrote {} in {:.1} s",
+                reply.read,
+                reply.written,
+                reply.milliseconds / 1000.0
+            ),
         }
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();

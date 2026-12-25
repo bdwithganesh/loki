@@ -1,7 +1,7 @@
 //! `loki project` and `loki mcp`: what Loki knows about a project, for people and for
 //! other programs. No model is needed.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -56,6 +56,9 @@ pub enum What {
         #[arg(required = true)]
         words: Vec<String>,
     },
+    /// Check a text about the project: which files and names in it do not exist? Ends with an
+    /// error if there are some. Without words the text is read from the standard input.
+    Check { text: Vec<String> },
     /// Notes, requests and changes of earlier sessions.
     Memory { words: Vec<String> },
     /// Keep a fact for all later sessions.
@@ -87,6 +90,17 @@ pub fn run(args: &ProjectArgs) -> Result<()> {
         What::Map { path } => project.overview(path.as_deref().unwrap_or_default(), MOST),
         What::Find { name } => project.find(name, MOST),
         What::Search { words } => project.search(&words.join(" "), MOST),
+        What::Check { text } => {
+            let mut text = text.join(" ");
+            if text.is_empty() {
+                io::stdin().read_to_string(&mut text)?;
+            }
+            let doubts = project.doubts(&text, &|_| false);
+            if !doubts.is_empty() {
+                bail!("{}", doubts.join("\n"));
+            }
+            project.checked(&text)
+        }
         What::Memory { words } => project.memory(&words.join(" "), MOST),
         What::Remember { text } => match project.remember(&text.join(" "))? {
             true => "Kept.".to_owned(),

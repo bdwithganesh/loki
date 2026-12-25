@@ -268,6 +268,10 @@ impl EngineModel {
 }
 
 impl Model for EngineModel {
+    fn pace(&self) -> Option<f64> {
+        self.engine.reading_speed()
+    }
+
     fn count(&self, ask: &Ask) -> Option<usize> {
         let chat = self.request(ask).ok()?;
         let (messages, images) = build_chat_messages_with_images(&chat).ok()?;

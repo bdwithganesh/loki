@@ -69,6 +69,11 @@ pub trait Model: Sync {
         None
     }
 
+    /// Tokens that it reads in a second, if that is known by now.
+    fn pace(&self) -> Option<f64> {
+        None
+    }
+
     /// The model was trained to call tools, and its template has a place for them.
     /// Others are taught it with words.
     fn knows_tools(&self) -> bool {

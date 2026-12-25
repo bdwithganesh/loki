@@ -7,6 +7,7 @@ const SECTIONS = {
   answers: ["Answers", "How the model writes."],
   tools: ["Tools", "What the model may use."],
   checks: ["Checks", "Against made-up facts and wrong results."],
+  memory: ["Memory", "What new chats know of earlier ones. It is kept on the computer that runs Loki."],
   agents: ["Agents", "Work of many at the same time."],
   skills: ["Skills", "Instructions for kinds of work. The fitting one is chosen by itself; you can write your own."],
   look: ["Appearance", "How this page looks and behaves."],
@@ -119,10 +120,11 @@ function showPane(key) {
   }
   const [title, about] = SECTIONS[panel.section];
   const own = { model: modelPane, skills: skillsPane, server: serverPane, data: dataPane, keys: keysPane }[panel.section];
+  const more = { tools: searchLines, memory: memoryPane }[panel.section];
   pane.replaceChildren(el("h2", {}, title), el("p", { className: "quiet about" }, about),
     ...(own ? own() : []),
     ...OPTIONS.filter((option) => option.section === panel.section).map(optionLine),
-    ...(panel.section === "tools" ? searchLines() : []));
+    ...(more ? more() : []));
   pane.scrollTop = top;
   if (key) {
     const node = pane.querySelector(`[data-key="${CSS.escape(key)}"]`);
@@ -436,6 +438,64 @@ function skillForm(skill) {
   ];
 }
 
+/* ---------- Memory ---------- */
+
+const daysAgo = (at) => {
+  const days = Math.floor((new Date().setHours(0, 0, 0, 0) - 1000 * at) / DAY) + 1;
+  return days <= 0 ? "today" : days === 1 ? "yesterday" : `${days} days ago`;
+};
+
+function memoryPane() {
+  const place = el("div", {}, el("p", { className: "quiet" }, "Reading the memory…"));
+  const show = () => request("v1/memory", { cache: "no-store" }).then(answerOf)
+    .then(({ memories }) => place.replaceChildren(...(memories.length ? memories.flatMap((memory) => memoryNodes(memory, show))
+      : [el("p", { className: "quiet" }, "This server has no folder where it could keep something.")])))
+    .catch((error) => place.replaceChildren(el("p", { className: "problem" }, error.message)));
+  show();
+  return [place];
+}
+
+/** One memory: a box for a new note, the notes, and what was asked and changed in a workspace. */
+function memoryNodes({ name, folder, count, entries }, show) {
+  const call = async (method, path, body) => {
+    try {
+      const options = body ? { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : { method };
+      await answerOf(await request(`v1/memory/${name}${path}`, options));
+      await show();
+    } catch (error) {
+      offerNote(error.message);
+    }
+  };
+  const row = (entry, words, more) => {
+    const forget = button("Forget", () => call("DELETE", `/${entry.id}`));
+    forget.setAttribute("aria-label", `Forget: ${words.slice(0, 60)}`);
+    return el("li", {}, el("div", {}, el("p", { dir: "auto" }, words), el("p", { className: "quiet" }, more)), forget);
+  };
+  const of = (kind) => entries.filter((entry) => entry.kind === kind);
+  const text = el("input", { type: "text", id: `note-${name}`, dir: "auto", placeholder: folder ? "Tests run with: make check" : "I write in Hindi and like short answers" });
+  const add = () => text.value.trim() && call("POST", "", { text: text.value });
+  text.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) add();
+  });
+  const list = (rows, nothing) => rows.length ? el("ul", { className: "entries" }, ...rows) : el("p", { className: "quiet" }, nothing);
+  const folded = (title, rows) => rows.length
+    ? el("details", { className: "entries-of" }, el("summary", {}, `${title} (${rows.length})`), el("ul", { className: "entries" }, ...rows)) : "";
+  const did = { new: "New file", gone: "Deleted", changed: "Changed" };
+  const names = (label, list) => (list?.length ? `${label} ${list.join(", ")}` : "");
+  return [
+    el("h3", {}, folder ? `Project ${folder.split(/[\\/]/).filter(Boolean).at(-1)}` : "All chats"),
+    line(folder ? "A note about this project" : "A note for all chats", folder ? "Chats in this workspace and coding tools that Loki has started get it."
+      : "The model also notes by itself what you tell it about you and your wishes.",
+    el("div", { className: "pair" }, text, button("Keep note", add)), { wide: true }),
+    list(of("note").map((note) => row(note, note.text, daysAgo(note.at))), "No notes yet."),
+    folded("What was asked", of("task").map((task) => row(task, task.asked, [daysAgo(task.at), task.answer].filter(Boolean).join(": ")))),
+    folded("What was changed", of("change").map((change) => row(change, `${did[change.how] ?? change.how}: ${change.path}`,
+      [daysAgo(change.at), names("added", change.added), names("changed", change.altered), names("removed", change.removed), change.why && `for: ${change.why}`].filter(Boolean).join("; ")))),
+    count ? el("p", { className: "buttons" }, button(folder ? "Forget all about this project" : "Forget all notes", () =>
+      confirmed("This cannot be undone. Use the button again to go on.") && call("DELETE", ""), "plain")) : "",
+  ];
+}
+
 /* ---------- Server, data and keys ---------- */
 
 function serverPane() {
@@ -468,6 +528,18 @@ function serverPane() {
     ["Graphics processors", about.gpus.join(", ")],
   ].filter(([, fact]) => fact !== undefined && fact !== "" && fact !== null);
   nodes.push(el("dl", { className: "facts" }, ...facts.flatMap(([name, fact]) => [el("dt", {}, name), el("dd", {}, String(fact))])));
+  if (parked?.disk_bytes || parked?.bytes) {
+    nodes.push(line("What was read and kept", "Chats, files and instructions that the model does not have to read again. Without it the next answers take longer once.",
+      button("Clear", async () => {
+        try {
+          await answerOf(await request("v1/cache/clear", { method: "POST" }));
+          offerNote("Cleared.");
+          followServer();
+        } catch (error) {
+          offerNote(error.message);
+        }
+      })));
+  }
   return nodes;
 }
 

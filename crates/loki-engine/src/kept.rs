@@ -28,6 +28,12 @@ pub(crate) const FEWEST_TOKENS: usize = 128;
 /// for a prompt that leaves out what the model thought, or asks again.
 const LATEST_ENDS: usize = 2;
 
+/// Of the ends before them, the first one in each stretch of so many tokens stays, for a
+/// conversation that is changed further up. The stretches are longer if a state is large:
+/// all of them take no more than a [`STATE_SHARE`]th of what the rows take.
+const STRETCH: usize = 8192;
+const STATE_SHARE: usize = 4;
+
 /// Bytes per second from the memory into a slot, as slow as it may be on a common computer.
 const COPY_SPEED: f64 = 4e9;
 
@@ -480,6 +486,17 @@ impl Pieces {
         after.iter().find(same).copied()
     }
 
+    /// Tokens between the ends that stay in a conversation with this one.
+    fn stretch(&self, end: u64) -> usize {
+        let sizes = self.by_id.get(&end).and_then(|end| {
+            let row = self.by_id.get(&end.before)?.bytes / BLOCK;
+            Some((end.bytes.saturating_sub(row * end.tokens.len()), row))
+        });
+        let (state, row) = sizes.unwrap_or_default();
+        let fair = (state * STATE_SHARE).checked_div(row).unwrap_or(0);
+        STRETCH.max(fair.next_power_of_two())
+    }
+
     /// `id` and all before it are used now.
     fn touch(&mut self, mut id: u64) {
         self.clock += 1;
@@ -561,32 +578,38 @@ impl Adding<'_> {
             return;
         };
         let mut pieces = self.kept.pieces();
+        // All ends that this conversation has passed: where, which, and whether others need it.
+        let mut passed = Vec::new();
         let mut before = self.before;
-        let mut newer = 1;
-        let most = if state { LATEST_ENDS } else { 1 };
         loop {
-            let depth = pieces.by_id.get(&before).map_or(0, |piece| piece.depth + 1);
-            let rest = &self.tokens[(depth as usize * BLOCK).min(tokens)..tokens];
-            let ends = pieces.after.get(&before).into_iter().flatten();
-            let mut ends: Vec<(usize, u64)> = ends
-                .filter(|&&other| other != id)
-                .filter_map(|&other| {
-                    let piece = &pieces.by_id[&other];
-                    let mine = piece.end && !piece.shared && rest.starts_with(&piece.tokens);
-                    mine.then_some((piece.tokens.len(), other))
-                })
-                .collect();
-            ends.sort_unstable_by(|a, b| b.cmp(a));
-            for (_, other) in ends {
-                if newer >= most {
-                    self.kept.forget(&mut pieces, other);
+            let block = pieces.by_id.get(&before);
+            let depth = block.map_or(0, |piece| piece.depth + 1) as usize;
+            let rest = &self.tokens[(depth * BLOCK).min(tokens)..tokens];
+            for &other in pieces.after.get(&before).into_iter().flatten() {
+                let piece = &pieces.by_id[&other];
+                if other != id && piece.end && rest.starts_with(&piece.tokens) {
+                    passed.push((depth * BLOCK + piece.tokens.len(), other, piece.shared));
                 }
-                newer += 1;
             }
-            let Some(piece) = pieces.by_id.get(&before) else {
+            let Some(block) = block else {
                 break;
             };
-            before = piece.before;
+            before = block.before;
+        }
+        passed.sort_unstable_by(|a, b| b.cmp(a));
+        let stretch = pieces.stretch(id);
+        let most = if state { LATEST_ENDS } else { 1 };
+        let mut newer = 1;
+        for (index, &(at, other, shared)) in passed.iter().enumerate() {
+            if shared {
+                continue;
+            }
+            let older = passed.get(index + 1).map_or(0, |older| older.0);
+            let first = state && at / stretch > older / stretch;
+            if newer >= most && !first {
+                self.kept.forget(&mut pieces, other);
+            }
+            newer += 1;
         }
     }
 
@@ -1065,6 +1088,23 @@ mod tests {
         let at = |tokens: usize| kept.find(&long[..tokens]).tokens;
         assert_eq!([at(3000), at(2599), at(1999)], [2600, 2000, 100]);
         assert_eq!(at(99), 0);
+    }
+
+    #[test]
+    fn a_long_conversation_can_be_changed_further_up() {
+        let long = talk(0, 40_000);
+        let turns: Vec<usize> = (1..=20).map(|turn| turn * 2000).collect();
+        let ends = |state: usize| {
+            let kept = Kept::new(1 << 30, true, None);
+            add(&kept, &long, &turns, state);
+            let places = turns.iter().map(|&at| kept.find(&long[..at]).tokens);
+            let mut places: Vec<_> = places.filter(|&at| at > 0).collect();
+            places.dedup();
+            places
+        };
+        assert_eq!(ends(100), [10_000, 18_000, 26_000, 34_000, 38_000, 40_000]);
+        // A state as large as the rows of 8000 tokens is worth it four times less often.
+        assert_eq!(ends(8000), [34_000, 38_000, 40_000]);
     }
 
     #[test]

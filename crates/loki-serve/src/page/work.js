@@ -174,6 +174,8 @@ function questionMessage(turn) {
   if (files.length) message.files = files;
   const skill = turn.question.skill || turn.skill;
   if (skill && skill !== "none") message.skill = skill;
+  // As it was when the chat began, so that the model does not have to read everything again.
+  for (const known of ["project", "memory", "today"]) if (turn[known]) message[known] = turn[known];
   return message;
 }
 
@@ -270,6 +272,7 @@ function bodyFor(chat, turn, index, decided) {
     plain: value("plain"),
     check: value("check"),
     opinions: value("check") && value("opinions"),
+    memory: value("memory"),
     helpers: value("helpers"),
     without,
     trust_changes: chat.trustChanges === true || value("trustChanges"),
@@ -308,6 +311,11 @@ function takeEvent(job, event) {
     }
     case "skill":
       turn.skill = event.name;
+      break;
+    case "project":
+    case "memory":
+    case "today":
+      turn[event.type] = event.text;
       break;
     case "call":
       job.calling = event.call;

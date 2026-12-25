@@ -65,6 +65,10 @@ pub enum Event<'a> {
     Skill(&'a str),
     /// What is known about the project, which now belongs to the request.
     Project(&'a str),
+    /// What the user wanted to be remembered, which now belongs to the request.
+    Memory(&'a str),
+    /// The date, which now belongs to the request.
+    Today(&'a str),
     /// A tool begins.
     Call(&'a Call),
     Result(&'a Call, &'a Outcome),
@@ -136,8 +140,12 @@ pub fn run(
     }
     let mut tools = tools.clone();
     tools.request = request(messages).map(text_of).unwrap_or_default();
+    // Once there they stay: with other tools the model would have to read everything again.
     tools.helpers &= !model.is_small()
-        && request(messages).is_some_and(|request| helpers::may_help(request, &tools.request));
+        && messages
+            .iter()
+            .filter(|message| is_request(message))
+            .any(|request| helpers::may_help(request, &text_of(request)));
     let system = if options.plain {
         tools.only = Some(Vec::new());
         own
@@ -152,7 +160,8 @@ pub fn run(
             own
         }
     } else {
-        instructions(&tools, &options.today, &own)
+        tell_date(&options.today, messages, user);
+        instructions(&tools, &own)
     };
     let tools = &tools;
     let mut work = Work {
@@ -162,14 +171,15 @@ pub fn run(
         system,
         options,
         tight: 0,
-        longest: model.context().clamp(1500, 14_000),
     };
     if !options.plain {
         work.look(messages, user);
+        work.search_first(messages, user)?;
     }
     // Reminders are limited, so that the work ends.
     let mut finish = usize::from(!options.plain);
     let mut program = 2;
+    let mut compare_code = true;
     let mut corrections = 1;
     let mut forms = 4;
     let mut endless = 2;
@@ -219,6 +229,24 @@ pub fn run(
                 if let Some(note) = unfinished(tools, before, &text) {
                     finish -= 1;
                     push(messages, note_message(note), user);
+                    continue;
+                }
+            }
+            if open && compare_code && !options.plain && options.check && tools.has("find_code") {
+                let unread = check::unread(before, &text, tools);
+                if !unread.is_empty() {
+                    compare_code = false;
+                    let calls = unread.into_iter().enumerate().map(|(at, name)| {
+                        let call = Call {
+                            id: format!("{}{}_{at}", first::LOOK, before.len()),
+                            name: "find_code".to_owned(),
+                            arguments: json!({"name": name}),
+                        };
+                        (call, None)
+                    });
+                    let calls: Vec<_> = calls.collect();
+                    push(messages, note_message(COMPARE.to_owned()), user);
+                    push(messages, reply_message("", "", &calls), user);
                     continue;
                 }
             }
@@ -305,7 +333,10 @@ pub fn run(
             }
             doubts.append(&mut mistakes);
             if let (Some(project), true, false) = (&tools.project, tools.is_first, options.plain) {
-                project.done(&tools.request, &text);
+                // An answer that may be wrong would mislead later conversations.
+                let sure = doubts.is_empty()
+                    && turn(before).iter().any(|message| message["role"] == "tool");
+                project.done(&tools.request, if sure { &text } else { "" });
             }
             return Ok(Finished {
                 end: End::Done,
@@ -351,9 +382,10 @@ struct Work<'a> {
     options: &'a Options,
     /// How much of old results is left out, because the context is full.
     tight: usize,
-    /// Characters of a result.
-    longest: usize,
 }
+
+/// Seconds that a model may read one result.
+const READING: f64 = 5.0;
 
 const TIGHTEST: usize = 4;
 /// All instructions and tools take about 2000 tokens. In a shorter context than this, which
@@ -366,20 +398,133 @@ const SEEN: &str =
     "This gives only what you have seen already. If the request is about everything \
                     in a file, compute it with run_code from lines(path) or csv(path).";
 
+/// Comes with the code of functions that an answer is about.
+const COMPARE: &str =
+    "[Your answer is about functions whose code you have not read. Read it now, and \
+                       compare. If they do not do what you said, search for those that do. Then \
+                       write the whole answer again, without mentioning this check.]";
+
+/// Asks for the words of the first search.
+const SEARCH: &str = "[First, a search in the code of the project. Which technical terms do \
+                      programmers use for what the request describes? Reply with one line: eight to \
+                      ten single words that are likely in names and comments of exactly this code, \
+                      the most telling first. No call, no explanation. For a request that has \
+                      nothing to do with programs, such as a poem or a greeting, reply with: other]";
+
 const UNCHANGED: &str =
     "[This is the same text that you have read further above. It has not changed since.]";
 
 impl Work<'_> {
+    /// Characters of a result. A slow model gets on faster with several short ones.
+    fn longest(&self) -> usize {
+        let read = |pace: f64| (pace * READING * 3.5) as usize;
+        let patient = self.model.pace().map_or(10_000, read).clamp(5000, 14_000);
+        patient.min(self.model.context().max(1500))
+    }
+
+    /// A model without a plan looks up things for ever.
+    fn knows_enough(&self, messages: &[Value]) -> bool {
+        let (mut count, mut size) = (0, 0);
+        for result in lookups(messages) {
+            count += 1;
+            size += result.len();
+        }
+        let read = |pace: f64| size as f64 / 3.5 / pace > LOOKING;
+        self.tools.project.is_some()
+            && count >= FEWEST_LOOKUPS
+            && self.model.pace().is_some_and(read)
+    }
+
+    /// Make one call. Lookups that were asked for together share what the model reads.
+    fn call(&self, messages: &[Value], seen: &[Value], call: &Call) -> Outcome {
+        let longest = self.longest();
+        let finds = |name: &str| matches!(name, "search_files" | "find_code" | "list_files");
+        if self.tools.project.is_none() || !finds(&call.name) {
+            return self.tools.run(&call.name, &call.arguments, longest);
+        }
+        let asked = messages
+            .iter()
+            .rfind(|message| message["role"] == "assistant");
+        let together = asked.into_iter().flat_map(calls_of);
+        let together = together.filter(|call| finds(&call.name)).count().max(1);
+        let most = (longest * 3 / 2 / together).clamp(longest.min(2500), longest);
+        if call.name != "search_files" {
+            return self.tools.run(&call.name, &call.arguments, most);
+        }
+        // What was found before makes room for other passages.
+        let mut outcome = self.tools.run(&call.name, &call.arguments, most * 2);
+        if outcome.ok {
+            outcome.text = without_seen(seen, &outcome.text, most);
+        }
+        outcome
+    }
+
     /// Look at the files of a new request.
     fn look(&self, messages: &mut Vec<Value>, user: &mut dyn User) {
         let new = messages.last().filter(|message| message["role"] == "user");
         let Some(request) = new else { return };
-        let calls = first::looks(self.tools, request, self.longest, messages.len());
+        let calls = first::looks(self.tools, request, self.longest(), messages.len());
         if calls.is_empty() {
             return;
         }
         let calls: Vec<_> = calls.into_iter().map(|call| (call, None)).collect();
         push(messages, reply_message("", "", &calls), user);
+    }
+
+    /// Search the project for a new request. Its words are seldom those of the code, but the
+    /// model knows what such code is made of.
+    fn search_first(
+        &self,
+        messages: &mut Vec<Value>,
+        user: &mut dyn User,
+    ) -> Result<(), ModelError> {
+        let new = messages.last().filter(|message| is_request(message));
+        let project = self
+            .tools
+            .project
+            .as_ref()
+            .filter(|project| project.is_code());
+        let fits = project.is_some()
+            && self.tools.has("search_files")
+            && !self.model.is_small()
+            && self.model.context() >= ROOM_FOR_ALL;
+        // Greetings and thanks are about nothing in the project.
+        if !fits || new.is_none_or(|request| crate::rank::topic(&text_of(request)).len() < 3) {
+            return Ok(());
+        }
+        let mut asked = self.compose(messages, false).0;
+        asked.push(json!({"role": "user", "content": SEARCH}));
+        let ask = Ask {
+            messages: &asked,
+            // The same as always, so that nothing has to be read again.
+            tools: Some(&self.schema),
+            effort: Some("none"),
+            temperature: Some(0.2),
+            seed: self.options.seed,
+            tokens: 80,
+        };
+        let reply = match self.model.ask(&ask, &mut |_| {}) {
+            Ok(reply) => reply,
+            Err(ModelError::Stopped) => return Err(ModelError::Stopped),
+            // It can still search by itself.
+            Err(_) => return Ok(()),
+        };
+        user.on(Event::Reply(&reply));
+        let Some(terms) = search_words(&reply.text) else {
+            return Ok(());
+        };
+        // The words of the user are searched for as well, and the best of both are shown.
+        let asked = request(messages).map(text_of).unwrap_or_default();
+        let mut searches = crate::rank::questions(&asked, 3);
+        searches.push(terms);
+        let query = searches.join(" | ");
+        let call = Call {
+            id: format!("{}{}_search", first::LOOK, messages.len()),
+            name: "search_files".to_owned(),
+            arguments: json!({"query": query}),
+        };
+        push(messages, reply_message("", "", &[(call, None)]), user);
+        Ok(())
     }
 
     /// Make the calls that have no result yet, until one needs someone else.
@@ -423,12 +568,24 @@ impl Work<'_> {
                             && skill.is_some_and(|skill| *skill == call.arguments["name"])
                         {
                             Outcome::good("You have these instructions: they are in the request.")
+                        } else if looks_up(&call.name) && self.knows_enough(messages) {
+                            Outcome::bad(format!(
+                                "{ENOUGH} Now do what the request asks for, or answer it with what \
+                                 you know. Say what you could not find out."
+                            ))
                         } else {
                             let mut outcome = if call.name == "delegate" {
                                 let (model, options) = (self.model, self.options);
-                                helpers::run(model, self.tools, options, &call, self.longest, user)
+                                helpers::run(
+                                    model,
+                                    self.tools,
+                                    options,
+                                    &call,
+                                    self.longest(),
+                                    user,
+                                )
                             } else {
-                                self.tools.run(&call.name, &call.arguments, self.longest)
+                                self.call(messages, seen, &call)
                             };
                             if user.stopped() {
                                 return Err(ModelError::Stopped);
@@ -441,6 +598,9 @@ impl Work<'_> {
                                 && was_read(seen, &call, &outcome)
                             {
                                 outcome.text = UNCHANGED.to_owned();
+                            }
+                            if let Some(hint) = enough(messages, &call) {
+                                outcome.text.push_str(&hint);
                             }
                             outcome
                         }
@@ -884,28 +1044,69 @@ fn note_files(tools: &Toolbox, messages: &mut [Value]) {
     }
 }
 
-/// Tell the model at the beginning of a conversation what is known about the project.
-fn brief(model: &dyn Model, tools: &Toolbox, messages: &mut [Value], user: &mut dyn User) {
-    let Some(project) = &tools.project else {
+/// The date goes with the first request, and with the first one after it has changed. In the
+/// instructions it would make the model read a long conversation again every day.
+fn tell_date(today: &str, messages: &mut [Value], user: &mut dyn User) {
+    let told = messages
+        .iter()
+        .rev()
+        .find_map(|message| message["today"].as_str());
+    if today.is_empty() || told == Some(today) {
         return;
-    };
+    }
+    let last = messages.iter().rposition(is_request);
+    let first = messages.iter().position(is_request);
+    // Clients that do not send it back get it at the same place every time.
+    let place = if told.is_some() { last } else { first };
+    if let Some(at) = place {
+        messages[at]["today"] = today.into();
+        if place == last {
+            user.on(Event::Today(today));
+        }
+    }
+}
+
+/// Tell the model at the beginning of a conversation what is known about the project, and
+/// what the user wanted to be remembered.
+fn brief(model: &dyn Model, tools: &Toolbox, messages: &mut [Value], user: &mut dyn User) {
     let first = messages
         .iter()
         .filter(|message| is_request(message))
         .count()
         == 1;
-    if !first || model.is_small() || model.context() < 2 * ROOM_FOR_ALL {
+    let Some(request) = messages.last_mut().filter(|message| is_request(message)) else {
+        return;
+    };
+    if !first {
         return;
     }
-    let Some(request) = messages.last_mut().filter(|message| is_request(message)) else {
+    let text = text_of(request);
+    let small = model.is_small() || model.context() < 2 * ROOM_FOR_ALL;
+    if let Some(notes) = tools
+        .notes
+        .as_ref()
+        .filter(|_| request.get("memory").is_none())
+    {
+        let most = match (small, &tools.project) {
+            (true, _) => 400,
+            (false, Some(_)) => 800,
+            (false, None) => 3000,
+        };
+        // Many notes about other things lead a small model astray.
+        let known = notes.wishes(&text, most, small);
+        if !known.is_empty() {
+            user.on(Event::Memory(&known));
+            request["memory"] = known.into();
+        }
+    }
+    let Some(project) = tools.project.as_ref().filter(|_| !small) else {
         return;
     };
     if request.get("project").is_some() {
         return;
     }
     // About a tenth of the context, in characters.
-    let most = (model.context() * 3 / 10).min(6000);
-    let known = project.briefing(&text_of(request), most);
+    let known = project.briefing(&text, (model.context() * 3 / 10).min(6000));
     if !known.trim().is_empty() {
         user.on(Event::Project(&known));
         request["project"] = known.into();
@@ -1098,7 +1299,105 @@ fn was_read(messages: &[Value], call: &Call, outcome: &Outcome) -> bool {
     call.name == "read_file"
         && outcome.ok
         && outcome.text.len() > 400
-        && results.any(|message| message["content"] == outcome.text.as_str())
+        && results.any(|message| text_of(message).starts_with(&outcome.text))
+}
+
+/// The words for a search in a reply, if there are any.
+fn search_words(reply: &str) -> Option<String> {
+    let line = reply.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let parts = line.split(|c: char| !c.is_alphanumeric() && c != '_');
+    let mut words: Vec<&str> = parts
+        .filter(|word| (2..=40).contains(&word.len()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    words.retain(|word| seen.insert(word.to_lowercase()));
+    words.truncate(14);
+    let nothing = |word: &&str| ["other", "none"].contains(&word.to_lowercase().as_str());
+    let other = words.is_empty() || words.len() < 3 && nothing(&words[0]);
+    (!other).then(|| words.join(" "))
+}
+
+/// Passages of a search without those that an earlier one has shown, up to `most` characters.
+fn without_seen(seen: &[Value], found: &str, most: usize) -> String {
+    let earlier: Vec<String> = seen
+        .iter()
+        .filter(|message| message["role"] == "tool" && message["name"] == "search_files")
+        .map(text_of)
+        .collect();
+    let (mut text, mut before) = (String::new(), Vec::new());
+    for passage in found.split("\n\n") {
+        let head = passage.lines().next().unwrap_or_default();
+        if earlier.iter().any(|earlier| earlier.contains(passage)) {
+            before.push(head.trim_end_matches(':'));
+        } else if text.is_empty() || text.len() + passage.len() <= most {
+            text.push_str(passage);
+            text.push_str("\n\n");
+        }
+    }
+    if !before.is_empty() {
+        let before = before.join("\n");
+        text.push_str(&format!("Shown to you by an earlier search:\n{before}"));
+    }
+    text.trim_end().to_owned()
+}
+
+/// Lookups after which a model is asked whether it knows enough.
+const LOOKUPS: usize = 8;
+/// As many it always gets, and more until it has read their results for so many seconds.
+const FEWEST_LOOKUPS: usize = 12;
+const LOOKING: f64 = 60.0;
+const ENOUGH: &str = "Not looked up: you have looked up enough.";
+
+fn looks_up(name: &str) -> bool {
+    ["read_file", "search_files", "find_code", "list_files"].contains(&name)
+}
+
+/// The results of the lookups since the model has done something else.
+fn lookups(messages: &[Value]) -> impl Iterator<Item = String> + '_ {
+    let results = turn(messages).iter().rev();
+    // What a note asks for has to be looked up.
+    let results = results.take_while(|message| message.get("note").is_none());
+    let results = results.filter(|message| message["role"] == "tool");
+    let results = results.take_while(|message| message["name"].as_str().is_some_and(looks_up));
+    results
+        .map(text_of)
+        .filter(|text| !text.starts_with(ENOUGH))
+}
+
+/// A hint for a model that looks up one thing after the other and does nothing with it.
+fn enough(messages: &[Value], call: &Call) -> Option<String> {
+    let asked = messages
+        .iter()
+        .rfind(|message| message["role"] == "assistant")?;
+    // Once for each reply, after the last of its calls.
+    if !looks_up(&call.name) || calls_of(asked).last()?.id != call.id {
+        return None;
+    }
+    let count = lookups(messages).count() + 1;
+    (count >= LOOKUPS).then(|| {
+        format!(
+            "\n\n[{count} lookups in a row. If you know enough for the request, do it or answer \
+             it now. Otherwise look up only what is still missing.]"
+        )
+    })
+}
+
+/// The last two replies only asked for lookups that they did not get.
+fn only_looks(messages: &[Value]) -> bool {
+    let turn = turn(messages);
+    let replies = turn.iter().enumerate().rev();
+    let mut replies = replies.filter(|(_, message)| message["role"] == "assistant");
+    let refused = |at: usize, end: usize| {
+        let mut results = turn[at..end]
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .peekable();
+        results.peek().is_some() && results.all(|result| text_of(result).starts_with(ENOUGH))
+    };
+    let (Some((last, _)), Some((before, _))) = (replies.next(), replies.next()) else {
+        return false;
+    };
+    refused(last, turn.len()) && refused(before, last)
 }
 
 /// A program only shows again what the harness has shown of a file, or another search finds
@@ -1154,11 +1453,20 @@ fn stuck(messages: &[Value]) -> bool {
     let results = results.filter(|message| message["role"] == "tool");
     let again = |message: &&Value| {
         let text = text_of(message);
-        text.starts_with(AGAIN) || text == SEEN
+        [AGAIN, SEEN, UNCHANGED]
+            .iter()
+            .any(|note| text.starts_with(note))
     };
     let failed = |message: &&Value| message.get("failed").is_some();
     results.clone().take(3).filter(again).count() == 3
-        || results.take(6).filter(failed).count() == 6
+        || results.clone().take(10).filter(again).count() >= 5
+        || only_looks(messages)
+        || results
+            .filter(|message| !text_of(message).starts_with(ENOUGH))
+            .take(6)
+            .filter(failed)
+            .count()
+            == 6
 }
 
 /// The answer leaves out a step that belongs to the work.
@@ -1181,6 +1489,21 @@ fn unfinished(tools: &Toolbox, messages: &[Value], text: &str) -> Option<String>
                 "[You have not looked at {path} since you changed it. Call show_page for it and \
                  correct what it reports.]"
             ));
+        }
+    }
+    let looked = turn(messages)
+        .iter()
+        .flat_map(calls_of)
+        .any(|call| call.name != "run_code" && call.name != "use_skill");
+    if let Some(project) = tools.project.as_ref().filter(|_| !looked) {
+        if project.names_in(text) {
+            return Some(
+                "[You have looked up nothing for this. How the project works has to come from its \
+                 code: call search_files with names and words that the code for this probably uses, \
+                 read the functions that do it with find_code, then answer. Only if the request is \
+                 about earlier work, give the same answer again.]"
+                    .to_owned(),
+            );
         }
     }
     // The programs of the model are not part of what the user reads.
@@ -1541,6 +1864,243 @@ mod tests {
         );
         assert!(finished.doubts.is_empty(), "{:?}", finished.doubts);
         assert_eq!(text_of(&messages[2]), "Tuesday\n");
+    }
+
+    #[test]
+    fn a_new_request_in_a_project_begins_with_a_search() {
+        let folder = crate::tools::files::tests::Temporary::new("first-search");
+        let code = "/// The adapter that is used.\npub fn pick_adapter() {}\n";
+        folder.0.write("src/gpu.rs", code).unwrap();
+        let project = crate::project::Project::of(folder.0.root(), None);
+        let tools = Toolbox {
+            folder: Some(folder.0.clone()),
+            project: Some(project),
+            is_first: true,
+            ..with_skills()
+        };
+        let request = "Where is it decided which graphics card is used?";
+        let answer = "`pick_adapter` in `src/gpu.rs:2` decides it.";
+        let script = Script::new(vec![
+            says("adapter, device, select, adapter\nand more"),
+            says(answer),
+        ]);
+        let mut messages = asks(request);
+        let mut user = Someone::default();
+        let finished = work(&script, &tools, &mut messages, &mut user);
+        assert_eq!(finished.text, answer);
+        assert!(finished.doubts.is_empty(), "{:?}", finished.doubts);
+        let call = messages.iter().flat_map(calls_of).next().unwrap();
+        assert_eq!(
+            call.arguments["query"],
+            "decided graphics card | adapter device select"
+        );
+        assert!(
+            user.results[0].contains("src/gpu.rs:2"),
+            "{:?}",
+            user.results
+        );
+
+        // One about something else is answered at once.
+        let script = Script::new(vec![says("other"), says("The sea is wide.")]);
+        let mut messages = asks("Write a short poem about the sea in the evening.");
+        work(&script, &tools, &mut messages, &mut Someone::default());
+        assert_eq!(messages.iter().flat_map(calls_of).count(), 0);
+    }
+
+    #[test]
+    fn a_new_day_and_other_work_leave_what_was_read_as_it_is() {
+        let tools = Toolbox {
+            helpers: true,
+            ..with_skills()
+        };
+        let ask = |messages: &mut Vec<Value>, today: &str| {
+            let script = Script::new(vec![says("So it is.")]);
+            let options = Options {
+                today: today.to_owned(),
+                ..Options::default()
+            };
+            run(&script, &tools, messages, &options, &mut Someone::default()).unwrap();
+            let asked = script.asked.lock().unwrap();
+            asked[0].clone()
+        };
+        let mut messages = asks("Compare tea and coffee, water and milk.");
+        let first = ask(&mut messages, "Friday, 25 December 2026");
+        assert!(!text_of(&first[0]).contains("December"));
+        assert!(text_of(&first[1]).starts_with("[Today is Friday, 25 December 2026.]"));
+        messages.push(json!({"role": "user", "content": "Thanks, and good night!"}));
+        let same_day = ask(&mut messages, "Friday, 25 December 2026");
+        messages.push(json!({"role": "user", "content": "Good morning!"}));
+        let next_day = ask(&mut messages, "Saturday, 26 December 2026");
+        for later in [&same_day, &next_day] {
+            assert_eq!(later[..first.len()], first[..]);
+        }
+        let last = |asked: &[Value]| text_of(asked.last().unwrap());
+        assert!(!last(&same_day).contains("Today is"));
+        assert!(last(&next_day).starts_with("[Today is Saturday"));
+    }
+
+    #[test]
+    fn a_long_conversation_goes_on_with_a_summary() {
+        let long = "All of the apples in the garden are red, and nobody knows why. ".repeat(130);
+        let mut messages = Vec::new();
+        for (request, answer) in [
+            (
+                "The password of the garden gate is tulip-77. Keep that in mind.",
+                "I will.",
+            ),
+            ("Here is the first report.", &long),
+            ("Here is the second report.", &long),
+            ("Here is the third report.", &long),
+        ] {
+            messages.push(json!({"role": "user", "content": request}));
+            messages.push(json!({"role": "assistant", "content": answer}));
+        }
+        let question = json!({"role": "user", "content": "What is the password of the gate?"});
+        messages.push(question.clone());
+        let before = messages.clone();
+        let script = Script::new(vec![
+            says("- The password of the garden gate is tulip-77."),
+            says("It is tulip-77."),
+        ]);
+        let finished = work(
+            &script,
+            &with_skills(),
+            &mut messages,
+            &mut Someone::default(),
+        );
+        assert_eq!(finished.text, "It is tulip-77.");
+        assert!(finished.doubts.is_empty(), "{:?}", finished.doubts);
+        // Nothing is taken away from the conversation itself.
+        assert_eq!(messages[..before.len()], before);
+        let summary = &messages[before.len()];
+        let covers = summary["covers"].as_u64().unwrap() as usize;
+        assert!((2..before.len()).contains(&covers), "{covers}");
+        let asked = script.asked.lock().unwrap();
+        let size = |at: usize| asked[at].iter().map(|m| text_of(m).len()).sum::<usize>();
+        assert!(size(1) < size(0) / 2, "{} of {}", size(1), size(0));
+        assert!(text_of(&asked[1][1]).contains("tulip-77"));
+        let last = text_of(asked[1].last().unwrap());
+        assert!(last.contains("What is the password"), "{last}");
+        drop(asked);
+
+        // The next request goes on from the summary, without another one.
+        messages.push(json!({"role": "user", "content": "Thank you!"}));
+        let script = Script::new(vec![says("You are welcome.")]);
+        work(
+            &script,
+            &with_skills(),
+            &mut messages,
+            &mut Someone::default(),
+        );
+        let asked = script.asked.lock().unwrap();
+        assert!(text_of(&asked[0][1]).contains("tulip-77"));
+    }
+
+    #[test]
+    fn what_one_chat_noted_the_next_one_knows() {
+        let folder = crate::tools::files::tests::Temporary::new("notes");
+        let data = folder.0.root().join("data");
+        let tools = Toolbox {
+            notes: Some(crate::project::Project::notes(&data)),
+            ..with_skills()
+        };
+        let wish = "The user has a dog named Bruno.";
+        let script = Script::new(vec![
+            calls("remember", json!({"text": wish})),
+            says("I will remember that."),
+        ]);
+        let mut messages = asks("My dog is called Bruno, please remember that.");
+        work(&script, &tools, &mut messages, &mut Someone::default());
+
+        // Another chat, and later its second question: what was read stays the same.
+        let script = Script {
+            context: 16_384,
+            ..Script::new(vec![says("Your dog is called Bruno."), says("Yes.")])
+        };
+        let mut messages = asks("What is my dog called?");
+        work(&script, &tools, &mut messages, &mut Someone::default());
+        messages.push(json!({"role": "assistant", "content": "Your dog is called Bruno."}));
+        messages.push(json!({"role": "user", "content": "Are you sure?"}));
+        work(&script, &tools, &mut messages, &mut Someone::default());
+        let asked = script.asked.lock().unwrap();
+        let first = text_of(&asked[0][1]);
+        assert!(first.starts_with("<memory>\nNotes from"), "{first}");
+        assert!(first.contains(wish), "{first}");
+        assert_eq!(asked[0][1], asked[1][1]);
+
+        // In a short context only what fits the question is worth its room.
+        for (question, known) in [
+            ("What is my dog called?", true),
+            ("What is a volcano?", false),
+        ] {
+            let script = Script::new(vec![says("So it is.")]);
+            work(
+                &script,
+                &tools,
+                &mut asks(question),
+                &mut Someone::default(),
+            );
+            let asked = script.asked.lock().unwrap();
+            assert_eq!(asked[0].iter().any(|m| text_of(m).contains(wish)), known);
+        }
+    }
+
+    #[test]
+    fn a_search_shows_what_is_new_and_many_lookups_end_with_a_hint() {
+        let seen = [json!({
+            "role": "tool", "name": "search_files",
+            "content": "a.rs:1-2 function a\n1: fn a() {}\n\nb.rs:4 constant B\n4: const B",
+        })];
+        let found = "b.rs:4 constant B\n4: const B\n\nc.rs:9 type C\n9: struct C;";
+        assert_eq!(
+            without_seen(&seen, found, 100),
+            "c.rs:9 type C\n9: struct C;\n\nShown to you by an earlier search:\nb.rs:4 constant B"
+        );
+        assert_eq!(
+            without_seen(&[], found, 30),
+            "b.rs:4 constant B\n4: const B"
+        );
+
+        let mut messages = asks("Where is it?");
+        let mut hints = Vec::new();
+        for at in 0..LOOKUPS {
+            let call = Call {
+                id: format!("call_{at}"),
+                name: "find_code".to_owned(),
+                arguments: json!({"name": format!("name{at}")}),
+            };
+            messages.push(reply_message("", "", &[(call.clone(), None)]));
+            hints.push(enough(&messages, &call).is_some());
+            messages.push(json!({"role": "tool", "name": "find_code", "tool_call_id": call.id}));
+        }
+        assert_eq!(hints.iter().filter(|hint| **hint).count(), 1);
+        assert!(hints[LOOKUPS - 1]);
+
+        // Two replies that only ask for more are the end of it, one is not.
+        assert_eq!(lookups(&messages).count(), LOOKUPS);
+        for at in 0..2 {
+            assert!(!stuck(&messages));
+            let calls = [1, 2, 3].map(|part| Call {
+                id: format!("more_{at}_{part}"),
+                name: "find_code".to_owned(),
+                arguments: json!({"name": "more"}),
+            });
+            messages.push(reply_message(
+                "",
+                "",
+                &calls.clone().map(|call| (call, None)),
+            ));
+            for call in calls {
+                answer(
+                    &mut messages,
+                    &call,
+                    &Outcome::bad(ENOUGH),
+                    &mut Someone::default(),
+                );
+            }
+        }
+        assert!(stuck(&messages));
+        assert_eq!(lookups(&messages).count(), LOOKUPS);
     }
 
     #[test]

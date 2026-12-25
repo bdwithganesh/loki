@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.0, not released yet
+
+### Agents and the chat page
+
+- A new chat page with agents that use tools: calculate, read and search files, make pages, pictures and
+  videos, and look things up on the web. Twenty and more can work at the same time. The model and how
+  it is loaded can be changed there.
+- Answers are compared with what was read and computed, and what has no support is named. Twelve
+  skills hold instructions for kinds of work, and you can write your own.
+- `loki agent` does the same in the terminal, `POST /v1/agent` for programs, and `loki quality` measures
+  how much it helps a model.
+- A memory across chats, and summaries for conversations that get too long. See
+  [`docs/AGENT.md`](docs/AGENT.md).
+
+### Coding tools
+
+- `loki launch claude`, `codex`, `opencode`, `qwen`, `copilot`, `crush`, `pi` and others start with the
+  model of this computer.
+- `loki project` and `loki mcp` know a project of any size: a map, a search, a memory of what was
+  changed and why, and a check for files and functions that do not exist. See
+  [`docs/CODING_TOOLS.md`](docs/CODING_TOOLS.md).
+- The OpenAI Responses interface.
+
+### Speed
+
+- What was read once is kept in memory and on the disk, and is not read again after a restart or in
+  another conversation that begins alike. A long conversation that is changed further up goes on from
+  the last place before the change.
+- Twenty conversations with an 8B model get 437 tokens per second together, instead of 107 for one.
+
 ## 0.1.0
 
 The first release.

@@ -360,6 +360,11 @@ dialog[open], dialog[open]::backdrop { animation: come .14s ease-out; }
 #downloading { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .3rem 1rem; align-items: center; margin: .7rem 0; }
 #downloading .bar { grid-row: 2; }
 #downloading button { grid-column: 2; grid-row: 1 / span 2; }
+.entries { margin: 0 0 1rem; padding: 0; list-style: none; }
+.entries li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 0 1.2rem; padding: .6rem 0; border-bottom: 1px solid var(--line); }
+.entries p { margin: 0; overflow-wrap: anywhere; }
+.entries .quiet { font-size: .9rem; }
+.entries-of summary { width: fit-content; padding: .5rem 0; cursor: pointer; }
 .facts { display: grid; grid-template-columns: minmax(10rem, 18rem) minmax(0, 1fr); gap: .5rem 1.5rem; margin: 1rem 0; }
 .facts dt { color: var(--quiet); }
 .facts dd { display: flex; flex-wrap: wrap; gap: .25rem; margin: 0; overflow-wrap: anywhere; }

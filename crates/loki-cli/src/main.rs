@@ -2210,9 +2210,8 @@ async fn start() -> Result<()> {
     };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("loki_serve=info,loki_engine=info,loki_cli=info")
-            }),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("loki=info")),
         )
         .with_writer(log)
         .with_ansi(false)

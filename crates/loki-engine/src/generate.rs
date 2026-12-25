@@ -1484,6 +1484,10 @@ impl RunnerBackend {
             if copies && (due || unread >= CHECKPOINT_SPACING) {
                 self.checkpoint();
                 checkpoint = pos;
+                // The runner itself has room for a few of them only.
+                if stops.at_the_tail && unread >= CHECKPOINT_SPACING {
+                    (stops.arrived)(self, pos);
+                }
             }
             let mut next = end.min(pos + piece_tokens);
             let tail = Some(tail).filter(|&tail| {
@@ -8148,6 +8152,11 @@ impl Engine {
         if let Some(keeper) = &self.inner.keeper {
             keeper.keep_now();
         }
+    }
+
+    /// Prompt tokens per second, once it has read a prompt.
+    pub fn reading_speed(&self) -> Option<f64> {
+        self.inner.parking.speed()
     }
 
     /// Conversations that wait in the main memory for a slot.

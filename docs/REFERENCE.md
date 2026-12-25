@@ -1323,6 +1323,7 @@ curl http://127.0.0.1:8080/completion \
 | `POST /v1/completions` | OpenAI legacy completions (`echo`, stop, legacy `logprobs`, `logit_bias`, SSE) |
 | `POST /completion`, `/completions` | llama.cpp native completion (string or token prompt, SSE) |
 | `POST /v1/messages` | Anthropic Messages (text/thinking/image blocks, SSE, stop sequences); image blocks accept base64/url data URLs or local paths when the model has a vision tower |
+| `POST /v1/responses` | OpenAI Responses, JSON or SSE: text, images, reasoning, function and custom tools. The latest conversations are kept in memory for `previous_response_id`, unless `store` is false |
 | `POST /v1/messages/count_tokens` | token count of the rendered Anthropic prompt |
 | `POST /tokenize`, `POST /detokenize` | tokenizer in llama.cpp shape |
 | `POST /apply-template` | renders a chat body to `{"prompt": ...}` |
@@ -1380,7 +1381,7 @@ The server keeps nothing: send all `messages` of the conversation (as for
 |---|---|
 | `chat` | Name of the folder with the files of this conversation. |
 | `web`, `page` | Allow the web; the client can show pages and draw. |
-| `skills`, `check`, `opinions`, `helpers` | Switch these parts on or off. |
+| `skills`, `check`, `opinions`, `helpers`, `memory` | Switch these parts on or off. |
 | `plain` | The model alone. |
 | `without` | Names of tools and skills that must not be used. |
 | `trust_changes`, `trust_commands` | Do not ask before changes of files, before commands. |
@@ -1388,10 +1389,14 @@ The server keeps nothing: send all `messages` of the conversation (as for
 | `steps`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `reasoning_effort` | Limits and sampling. |
 | `listener`, `run` | Send the events to a listener instead, see below. |
 
-The answer is a stream of `data: {"type": ...}`: `thought`, `text`, `skill`, `call`, `result`,
-`message` (add it to the conversation), `usage`, `checking`, `helper`, and at the end one of
+The answer is a stream of `data: {"type": ...}`: `thought`, `text`, `skill`, `project`, `memory`,
+`today`, `call`, `result`, `message` (add it to the conversation), `usage`, `checking`, `helper`, and at the
+end one of
 `done` (`text`, `doubts`, `confirmed`), `ask` (the client has to do a call or the user has to
-agree), `stopped` and `error`.
+agree), `stopped` and `error`. Keep the text of `project`, `memory` and `today` and the name of `skill` in
+fields of the same name of the last user message, so that the next request begins with the same
+text and nothing has to be read again. A message with `covers` is a summary: it stands for that many
+messages at the beginning, which stay in the list all the same.
 
 Browsers allow few connections, so many agents can share one: `GET /v1/agent/events` begins with
 `{"type":"hello","listener":...}`. Requests with that `listener` and a `run` of your choice are
@@ -1402,9 +1407,12 @@ closing the connection ends all of them.
 
 `GET /v1/server` tells the models on this computer, the one in use and how it is loaded.
 `POST /v1/server` with `model` and `choices` (`context`, `slots`, `device`, `gpu_layers`,
-`vram_mib`, `kv_type`, `parking_mib`, `vision`) loads another one; if that fails, the one from
+`vram_mib`, `kv_type`, `parking_mib`, `disk_mib`, `vision`) loads another one; if that fails, the one from
 before comes back and `problem` says why. `POST` and `DELETE /v1/server/download` get a model from
 Hugging Face. `GET /v1/skills`, `PUT` and `DELETE /v1/skills/{name}` are for your own skills.
+`GET /v1/memory` lists what is remembered, `POST /v1/memory/{name}` with `text` keeps a note, and
+`DELETE /v1/memory/{name}` or `/v1/memory/{name}/{id}` forgets it all or one entry; `name` is `chats`, or
+`project` for the workspace.
 
 Changes need a server that only this computer can reach, or an `--api-key`. They are kept in
 `server.json` of the data folder. What the command line says for itself comes first at the next
@@ -2470,8 +2478,8 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `VERIFY_MAX` staging/logits and the MoE/batch uniform arena at the supported 4096-byte alignment
   bound (all GPU runners reject `min_uniform_buffer_offset_alignment > 4096` bytes up front in
   `GpuShared::new`).
-- No KV quantization beyond f16/int8 (no fp8/fp4/KIVI), slot save/restore, speculative decoding,
-  LoRA, reranking, video/audio, Responses API, embeddings, multi-model router, or WebUI.
+- No KV quantization beyond f16/int8 (no fp8/fp4/KIVI), LoRA, reranking, audio, embeddings, or
+  several models at the same time. Of a video the chat page gives single pictures to the model.
   Image input covers Qwen4, GLM-5.3-Flash, MiniMax-M3.1, MiMo-V2.6, Muse-Glimmer (`--mmproj`/`--image`) and DeepSeek-V4.1 (`--image`,
   OpenAI/Anthropic image content); other models and the llama-compatible completion endpoint
   are text-only.

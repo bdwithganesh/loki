@@ -52,7 +52,12 @@ pub(crate) fn fold(messages: &[Value]) -> Vec<Value> {
         .filter(|message| !is_summary(message));
     let mut rest: Vec<Value> = rest.cloned().collect();
     let text = text_of(summary);
+    let mut told = messages[..from].iter().rev();
+    let today = told.find_map(|message| message.get("today"));
     if let Some(first) = rest.first_mut().filter(|first| is_request(first)) {
+        if let (Some(today), None) = (today, first.get("today")) {
+            first["today"] = today.clone();
+        }
         // Templates want the roles to take turns.
         match &mut first["content"] {
             Value::String(content) => content.insert_str(0, &format!("{text}\n\n")),
@@ -62,6 +67,9 @@ pub(crate) fn fold(messages: &[Value]) -> Vec<Value> {
         return rest;
     }
     let mut head = json!({"role": "user", "content": text});
+    if let Some(today) = today {
+        head["today"] = today.clone();
+    }
     // The work on the last request goes on, so its instructions are still needed.
     if let Some(request) = messages[..from].iter().rfind(|message| is_request(message)) {
         if !rest.iter().any(is_request) {

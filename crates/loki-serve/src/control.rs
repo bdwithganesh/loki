@@ -13,7 +13,7 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use loki_agent::{Search, Skill};
+use loki_agent::{Project, Search, Skill};
 use loki_engine::{Device, GpuLayers, KvCacheType};
 use loki_registry::hub::{self, RepoSpec};
 use serde::{Deserialize, Serialize};
@@ -1029,6 +1029,117 @@ pub async fn delete_skill(
         Ok(()) => Json(json!({"deleted": name})).into_response(),
         Err(error) => bad_request("not_deleted", error, &rid),
     }
+}
+
+/* ---------- Memory ---------- */
+
+/// Entries of a memory that are shown, the latest of them.
+const ENTRIES: usize = 400;
+
+/// The memory with this name, or the answer that there is none.
+fn memory(state: &AppState, name: &str, rid: &RequestId) -> Result<Arc<Project>, Box<Response>> {
+    if let Some(refused) = refuse(state, rid) {
+        return Err(Box::new(refused));
+    }
+    let memories = state.config().agent.memories();
+    let found = memories.into_iter().find(|(place, _)| *place == name);
+    found.map(|(_, project)| project).ok_or_else(|| {
+        Box::new(bad_request(
+            "invalid_memory",
+            "There is no such memory: 'chats' has notes for all chats, 'project' is there if the \
+             server was started with --workspace.",
+            rid,
+        ))
+    })
+}
+
+/// `GET /v1/memory`: what is remembered for later chats, the latest first.
+pub async fn memories(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+) -> Response {
+    if let Some(refused) = refuse(&state, &rid) {
+        return refused;
+    }
+    // A large project may have to be read first.
+    let read = tokio::task::spawn_blocking(move || {
+        let memories = state.config().agent.memories().into_iter();
+        let memories = memories.map(|(name, project)| {
+            let entries = project.entries();
+            let latest = entries.iter().rev().take(ENTRIES).map(|entry| {
+                let mut shown = serde_json::to_value(entry).unwrap_or_default();
+                shown["id"] = entry.id().into();
+                shown
+            });
+            json!({
+                "name": name,
+                "folder": (name == "project").then(|| {
+                    let folder = project.root().display().to_string();
+                    folder.trim_start_matches(r"\\?\").to_owned()
+                }),
+                "count": entries.len(),
+                "entries": latest.collect::<Vec<_>>(),
+            })
+        });
+        memories.collect::<Vec<_>>()
+    });
+    match read.await {
+        Ok(memories) => Json(json!({ "memories": memories })).into_response(),
+        Err(error) => bad_request("not_read", error.to_string(), &rid),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewNote {
+    text: String,
+}
+
+/// `POST /v1/memory/{name}`: keep a note.
+pub async fn remember(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    UrlPath(name): UrlPath<String>,
+    body: Result<Json<NewNote>, JsonRejection>,
+) -> Response {
+    let Json(NewNote { text }) = match body {
+        Ok(body) => body,
+        Err(rejection) => return json_rejection_response(rejection, false, &rid),
+    };
+    match memory(&state, &name, &rid) {
+        Ok(memory) => match memory.remember(&text) {
+            Ok(is_new) => Json(json!({"kept": true, "is_new": is_new})).into_response(),
+            Err(error) => bad_request("not_saved", error.to_string(), &rid),
+        },
+        Err(refused) => *refused,
+    }
+}
+
+fn forget(state: &AppState, name: &str, id: Option<&str>, rid: &RequestId) -> Response {
+    match memory(state, name, rid) {
+        Ok(memory) => match memory.forget(id) {
+            Ok(found) => Json(json!({"forgotten": found})).into_response(),
+            Err(error) => bad_request("not_deleted", error.to_string(), rid),
+        },
+        Err(refused) => *refused,
+    }
+}
+
+/// `DELETE /v1/memory/{name}`: forget everything in it.
+pub async fn forget_all(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    UrlPath(name): UrlPath<String>,
+) -> Response {
+    forget(&state, &name, None, &rid)
+}
+
+/// `DELETE /v1/memory/{name}/{id}`
+pub async fn forget_one(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    UrlPath((name, id)): UrlPath<(String, String)>,
+) -> Response {
+    forget(&state, &name, Some(&id), &rid)
 }
 
 #[cfg(test)]

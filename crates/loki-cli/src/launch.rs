@@ -57,7 +57,7 @@ pub struct LaunchArgs {
 
 const AFTER_HELP: &str = "\
 Programs: claude (Claude Code), codex, opencode, qwen (Qwen Code), copilot (GitHub Copilot
-CLI), aider, goose, openhands. Any other one gets the address in the variables that most of
+CLI), crush, pi, aider, goose, openhands. Any other one gets the address in the variables that most of
 them read, such as OPENAI_BASE_URL. Without a program, the settings for others are shown.
 
   loki launch claude
@@ -93,8 +93,8 @@ struct Setup {
     without: Vec<&'static str>,
     /// Arguments before those of the user.
     args: Vec<String>,
-    /// A file that it reads, in the folder of Loki.
-    file: Option<(Told, Value)>,
+    /// Files that it reads, in the folder of Loki: their names and texts.
+    files: Vec<(Told, &'static str, String)>,
 }
 
 /// How a program learns where its file is.
@@ -103,6 +103,19 @@ enum Told {
     Var(&'static str),
     /// The end of this argument.
     Arg(&'static str),
+    /// The argument after this one.
+    Next(&'static str),
+    /// Its folder is in this variable.
+    Folder(&'static str),
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_default()
+}
+
+/// A word for a shell, whatever is in it.
+fn quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 const FOR_ANTHROPIC: [&str; 5] = [
@@ -149,7 +162,7 @@ fn setup(program: &str, place: &Place, version: impl FnOnce() -> Option<u32>) ->
             if let Some([program, args @ ..]) = place.tools.as_deref() {
                 let server = json!({"type": "stdio", "command": program, "args": args});
                 let servers = json!({"mcpServers": {NAME: server}});
-                setup.file = Some((Told::Arg("--mcp-config="), servers));
+                setup.files = vec![(Told::Arg("--mcp-config="), "claude.json", pretty(&servers))];
                 // They only read, and write to the memory of Loki.
                 setup.args.push(format!("--allowedTools=mcp__{NAME}"));
             }
@@ -244,15 +257,129 @@ fn setup(program: &str, place: &Place, version: impl FnOnce() -> Option<u32>) ->
                 ..Setup::default()
             }
         }
-        "qwen" => Setup {
-            vars: vec![
-                ("OPENAI_BASE_URL", api),
-                ("OPENAI_API_KEY", key),
-                ("OPENAI_MODEL", NAME.to_owned()),
-            ],
-            args: words(&["--auth-type", "openai"]),
-            ..Setup::default()
-        },
+        "qwen" => {
+            // The settings with the lowest rank: what the user has set for all models stays.
+            let mut settings = json!({"model": {"generationConfig": {
+                "contextWindowSize": place.context,
+                "modalities": if place.vision { json!({"image": true}) } else { json!({}) },
+            }}});
+            if let Some([program, args @ ..]) = place.tools.as_deref() {
+                // They only read, and write to the memory of Loki.
+                let server = json!({"command": program, "args": args, "trust": true});
+                settings["mcpServers"] = json!({NAME: server});
+            }
+            Setup {
+                vars: vec![
+                    ("OPENAI_BASE_URL", api),
+                    ("OPENAI_API_KEY", key),
+                    ("OPENAI_MODEL", NAME.to_owned()),
+                    // A long prompt may take a computer some minutes to read.
+                    ("QWEN_CODE_API_TIMEOUT_MS", "3600000".to_owned()),
+                    ("QWEN_STREAM_IDLE_TIMEOUT_MS", "3600000".to_owned()),
+                    ("QWEN_STREAM_MAX_LIFETIME_MS", "0".to_owned()),
+                ],
+                args: words(&["--auth-type", "openai", "--model", NAME]),
+                files: vec![(
+                    Told::Var("QWEN_CODE_SYSTEM_DEFAULTS_PATH"),
+                    "qwen.json",
+                    pretty(&settings),
+                )],
+                ..Setup::default()
+            }
+        }
+        "crush" => {
+            // Its settings are a script, so those of the user can be read first.
+            let mut lines = vec![
+                "mine=\"${XDG_CONFIG_HOME:-$HOME/.config}/crush/crushrc\"".to_owned(),
+                "if [ -f \"$mine\" ]; then source \"$mine\"; fi".to_owned(),
+                format!(
+                    "provider add {NAME} --name Loki --type openai-compat --base-url {} --api-key \"$LOKI_API_KEY\"",
+ quoted(&api),
+                ),
+                format!(
+                    "model add {NAME}/{NAME} --name Loki --context-window {} \
+                     --default-max-tokens {} --supports-images {}",
+                    place.context,
+                    place.answer(),
+                    place.vision
+                ),
+                format!("model large {NAME}/{NAME}"),
+                format!("model small {NAME}/{NAME}"),
+            ];
+            if let Some([program, args @ ..]) = place.tools.as_deref() {
+                let args: Vec<String> = args
+                    .iter()
+                    .map(|arg| format!(" --args {}", quoted(arg)))
+                    .collect();
+                lines.push(format!(
+                    "mcp add {NAME} --command {}{}",
+                    quoted(program),
+                    args.concat()
+                ));
+                let names: Vec<String> = loki::agent::mcp::tools()
+                    .map(|tool| format!("mcp_{NAME}_{tool}"))
+                    .collect();
+                lines.push(format!("permissions allow {}", names.join(" ")));
+            }
+            Setup {
+                vars: vec![("LOKI_API_KEY", key)],
+                files: vec![(
+                    Told::Folder("CRUSH_GLOBAL_CONFIG"),
+                    "crushrc",
+                    lines.join("\n") + "\n",
+                )],
+                ..Setup::default()
+            }
+        }
+        "pi" => {
+            let provider = json!({
+                "name": "Loki",
+                "baseUrl": api,
+                // The name of a variable, so that the key is in no file.
+                "apiKey": "LOKI_API_KEY",
+                "api": "openai-completions",
+                "models": [{
+                    "id": NAME,
+                    "name": "Loki",
+                    "reasoning": false,
+                    "input": if place.vision { json!(["text", "image"]) } else { json!(["text"]) },
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                    "contextWindow": place.context,
+                    "maxTokens": place.answer(),
+                }],
+            });
+            let mut args = words(&["--model", "loki/loki"]);
+            let mut vars = vec![("LOKI_API_KEY", key)];
+            if let Some([program, rest @ ..]) = place.tools.as_deref() {
+                // It has no tools of others, but a shell.
+                let loki = quoted(&program.replace('\\', "/"));
+                args.push("--append-system-prompt".to_owned());
+                args.push(format!(
+                    "This project is known already. In the shell, `{loki} project map` shows its \
+                     files and definitions, `{loki} project find NAME` a definition and its uses, \
+                     `{loki} project search WORDS` the passages that fit best, and `{loki} project \
+                     memory` what was asked, changed and noted before. Keep a decision or a command \
+                     that works with `{loki} project remember TEXT`. Use these before you read \
+                     files, and never guess a name."
+                ));
+                if let [_, _, data] = rest {
+                    vars.push(("LOKI_DATA_DIR", data.clone()));
+                }
+            }
+            Setup {
+                vars,
+                args,
+                files: vec![(
+                    Told::Next("--extension"),
+                    "pi.js",
+                    format!(
+                        "export default function (pi) {{\n  pi.registerProvider(\"{NAME}\", {});\n}}\n",
+                        pretty(&provider)
+                    ),
+                )],
+                ..Setup::default()
+            }
+        }
         "copilot" => {
             let mut provider = json!({"name": NAME, "type": "openai", "baseUrl": api});
             if place.key.is_some() {
@@ -264,12 +391,28 @@ fn setup(program: &str, place: &Place, version: impl FnOnce() -> Option<u32>) ->
                 "maxPromptTokens": place.context - place.answer(),
                 "maxOutputTokens": place.answer(),
             });
+            let mut args = vec!["--model".to_owned(), format!("{NAME}/{NAME}")];
+            let mut files = vec![(
+                Told::Var("COPILOT_PROVIDERS_CONFIG"),
+                "copilot.json",
+                pretty(&json!({"providers": [provider], "models": [model]})),
+            )];
+            if let Some([program, rest @ ..]) = place.tools.as_deref() {
+                let server =
+                    json!({"type": "local", "command": program, "args": rest, "tools": ["*"]});
+                let servers = json!({"mcpServers": {NAME: server}});
+                files.push((
+                    Told::Arg("--additional-mcp-config=@"),
+                    "copilot-tools.json",
+                    pretty(&servers),
+                ));
+                args.push(format!("--allow-tool={NAME}"));
+            }
             Setup {
-                file: Some((
-                    Told::Var("COPILOT_PROVIDERS_CONFIG"),
-                    json!({"providers": [provider], "models": [model]}),
-                )),
-                args: vec!["--model".to_owned(), format!("{NAME}/{NAME}")],
+                // Nothing has to leave this computer, and no account is needed.
+                vars: vec![("COPILOT_OFFLINE", "true".to_owned())],
+                files,
+                args,
                 ..Setup::default()
             }
         }
@@ -318,12 +461,14 @@ fn setup(program: &str, place: &Place, version: impl FnOnce() -> Option<u32>) ->
     }
 }
 
-const KNOWN: [(&str, &str); 8] = [
+const KNOWN: [(&str, &str); 10] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
     ("opencode", "OpenCode"),
     ("qwen", "Qwen Code"),
     ("copilot", "GitHub Copilot CLI"),
+    ("crush", "Crush"),
+    ("pi", "Pi"),
     ("aider", "Aider"),
     ("goose", "Goose"),
     ("openhands", "OpenHands"),
@@ -524,14 +669,23 @@ pub async fn run(
         place.key = Some(work.key(place.key()));
     }
     let mut setup = setup(&known, &place, || version_of(&file));
-    if let Some((told, content)) = setup.file.take() {
-        let folder = folder.unwrap_or_else(std::env::temp_dir).join("launch");
-        std::fs::create_dir_all(&folder)?;
-        let path = folder.join(format!("{known}.json"));
-        std::fs::write(&path, serde_json::to_string_pretty(&content)?)?;
+    let folder = folder.unwrap_or_else(std::env::temp_dir).join("launch");
+    // Programs that work at the same time have different keys.
+    let files = Files::new(&folder, args.print);
+    let folder = &files.folder;
+    for (told, name, content) in std::mem::take(&mut setup.files) {
+        std::fs::create_dir_all(folder)?;
+        let path = folder.join(name);
+        std::fs::write(&path, content)?;
         match told {
             Told::Var(name) => setup.vars.push((name, path.display().to_string())),
             Told::Arg(begin) => setup.args.push(format!("{begin}{}", path.display())),
+            Told::Next(name) => {
+                setup
+                    .args
+                    .extend([name.to_owned(), path.display().to_string()]);
+            }
+            Told::Folder(name) => setup.vars.push((name, folder.display().to_string())),
         }
     }
     let mut rest = &args.command[1..];
@@ -564,6 +718,41 @@ pub async fn run(
         running.await??;
     }
     Ok(status?.code().unwrap_or(1))
+}
+
+/// The folder for the settings of one start. It goes away with this.
+struct Files {
+    folder: PathBuf,
+    stay: bool,
+}
+
+impl Files {
+    /// What is only shown has to stay, because somebody may copy it.
+    fn new(parent: &Path, stay: bool) -> Self {
+        if stay {
+            let folder = parent.to_owned();
+            return Self { folder, stay };
+        }
+        // Those of programs that were killed.
+        for old in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+            let about = old.metadata().ok().filter(|about| about.is_dir());
+            let written = about.and_then(|about| about.modified().ok());
+            let age = written.and_then(|written| written.elapsed().ok());
+            if age.is_some_and(|age| age > Duration::from_secs(30 * 86_400)) {
+                let _ = std::fs::remove_dir_all(old.path());
+            }
+        }
+        let folder = parent.join(std::process::id().to_string());
+        Self { folder, stay }
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        if !self.stay {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
 }
 
 /// Wait until no other program uses the server of this one.
@@ -627,7 +816,7 @@ fn others(place: &Place) {
         };
         println!("  loki launch {program:<10} {name} ({there})");
     }
-    println!("\nSettings for others, such as Cline, Kilo Code, Continue, Crush, Pi or Zed:");
+    println!("\nSettings for others, such as Cline, Kilo Code, Continue or Zed:");
     let url = &place.url;
     println!("  OpenAI-compatible:    {url}/v1");
     println!("  Anthropic-compatible: {url}");
@@ -715,19 +904,24 @@ mod tests {
     fn programs_get_the_tools_for_the_project() {
         let place = place(None);
         let claude = setup("claude", &place, || None);
-        let (told, servers) = claude.file.unwrap();
-        assert_eq!(told, Told::Arg("--mcp-config="));
+        let (told, _, servers) = &claude.files[0];
+        assert_eq!(*told, Told::Arg("--mcp-config="));
+        let servers: Value = serde_json::from_str(servers).unwrap();
         assert_eq!(servers["mcpServers"]["loki"]["args"], json!(["mcp"]));
         let codex = setup("codex", &place, || None);
         let tools = "mcp_servers.loki={command='C:\\Loki\\loki.exe',args=['mcp']}";
         assert!(codex.args.iter().any(|arg| arg == tools), "{codex:?}");
+        for program in ["qwen", "copilot", "crush", "pi"] {
+            let setup = format!("{:?}", setup(program, &place, || None));
+            assert!(setup.contains("loki.exe"), "{setup}");
+        }
         let without = Place {
             tools: None,
             ..place
         };
-        for program in ["claude", "codex", "opencode"] {
+        for (program, _) in KNOWN {
             let setup = format!("{:?}", setup(program, &without, || None));
-            assert!(!setup.contains("mcp"), "{setup}");
+            assert!(!setup.contains("loki.exe"), "{setup}");
         }
     }
 

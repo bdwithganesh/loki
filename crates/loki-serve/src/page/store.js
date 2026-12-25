@@ -53,6 +53,8 @@ const OPTIONS = [
   on("checks", "check", "Check every answer", "Links, files, quotes and computed numbers must come from your message, a file, a page or a program, and code must run. What does not is marked as not confirmed. Names and dates that the model knows by heart cannot be checked this way."),
   on("checks", "opinions", "Solve questions with one right result again", "In other ways, to compare the results. Takes a little longer."),
 
+  on("memory", "memory", "Remember across chats", "Notes go with every new chat that they may matter for. In a workspace also a map of its files, what was asked and what was changed."),
+
   on("agents", "helpers", "Let an agent call helpers", "For large work a model can give parts of it to helpers, who work at the same time."),
   { section: "agents", key: "parallel", label: "Agents at the same time", kind: "number", least: 1, most: 100, standard: 32,
     help: "More wait for their turn. How many the model answers at the same moment is set under Model." },
