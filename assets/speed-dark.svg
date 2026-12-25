@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 412" width="860" height="412" role="img" aria-label="Answer speed in tokens per second: Qwen4-35B-A3B 157, Qwen3-8B 104, Muse-Glimmer 1.5 30B 33.7, MiMo-V2.6-Flash 10.1, GLM-5.3-Flash 9.2, DeepSeek-V4.1-Flash 9.0, MiniMax-M3.1-Flash 4.8" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <text x="0" y="20" font-size="17" font-weight="600" fill="#f0f6fc">Answer speed on one desktop with a 16 GB graphics card</text>
+  <text x="0" y="42" font-size="13" fill="#9198a1">Tokens per second for one request. A token is about three quarters of an English word.</text>
+  <line x1="292.0" y1="66" x2="292.0" y2="374" stroke="#3d444d" stroke-width="1"/>
+  <text x="292.0" y="392" font-size="12" text-anchor="middle" fill="#9198a1">0</text>
+  <line x1="419.0" y1="66" x2="419.0" y2="374" stroke="#3d444d" stroke-width="1"/>
+  <text x="419.0" y="392" font-size="12" text-anchor="middle" fill="#9198a1">40</text>
+  <line x1="546.0" y1="66" x2="546.0" y2="374" stroke="#3d444d" stroke-width="1"/>
+  <text x="546.0" y="392" font-size="12" text-anchor="middle" fill="#9198a1">80</text>
+  <line x1="673.0" y1="66" x2="673.0" y2="374" stroke="#3d444d" stroke-width="1"/>
+  <text x="673.0" y="392" font-size="12" text-anchor="middle" fill="#9198a1">120</text>
+  <line x1="800.0" y1="66" x2="800.0" y2="374" stroke="#3d444d" stroke-width="1"/>
+  <text x="800.0" y="392" font-size="12" text-anchor="middle" fill="#9198a1">160</text>
+  <text x="0" y="87" font-size="14" font-weight="600" fill="#f0f6fc">Qwen4-35B-A3B</text>
+  <text x="0" y="103" font-size="12" fill="#9198a1">39 GB, on card and memory</text>
+  <path d="M292 79.0 H786.5 a4.0 4.0 0 0 1 4.0 4.0 V93.0 a4.0 4.0 0 0 1 -4.0 4.0 H292 Z" fill="#D08A5E"/>
+  <text x="798.5" y="93" font-size="14" font-weight="600" fill="#f0f6fc">157</text>
+  <text x="0" y="131" font-size="14" font-weight="600" fill="#f0f6fc">Qwen3-8B</text>
+  <text x="0" y="147" font-size="12" fill="#9198a1">5 GB, on the card</text>
+  <path d="M292 123.0 H618.2 a4.0 4.0 0 0 1 4.0 4.0 V137.0 a4.0 4.0 0 0 1 -4.0 4.0 H292 Z" fill="#D08A5E"/>
+  <text x="630.2" y="137" font-size="14" font-weight="600" fill="#f0f6fc">104</text>
+  <text x="0" y="175" font-size="14" font-weight="600" fill="#f0f6fc">Muse-Glimmer 1.5 30B</text>
+  <text x="0" y="191" font-size="12" fill="#9198a1">15 GB, on the card</text>
+  <path d="M292 167.0 H395.0 a4.0 4.0 0 0 1 4.0 4.0 V181.0 a4.0 4.0 0 0 1 -4.0 4.0 H292 Z" fill="#D08A5E"/>
+  <text x="407.0" y="181" font-size="14" font-weight="600" fill="#f0f6fc">33.7</text>
+  <text x="0" y="219" font-size="14" font-weight="600" fill="#f0f6fc">MiMo-V2.6-Flash</text>
+  <text x="0" y="235" font-size="12" fill="#9198a1">152 GB, on card, memory and SSD</text>
+  <path d="M292 211.0 H320.1 a4.0 4.0 0 0 1 4.0 4.0 V225.0 a4.0 4.0 0 0 1 -4.0 4.0 H292 Z" fill="#D08A5E"/>
+  <text x="332.1" y="225" font-size="14" font-weight="600" fill="#f0f6fc">10.1</text>
+  <text x="0" y="263" font-size="14" font-weight="600" fill="#f0f6fc">GLM-5.3-Flash</text>
+  <text x="0" y="279" font-size="12" fill="#9198a1">148 GB, on card, memory and SSD</text>
+  <path d="M292 255.0 H317.2 a4.0 4.0 0 0 1 4.0 4.0 V269.0 a4.0 4.0 0 0 1 -4.0 4.0 H292 Z" fill="#D08A5E"/>
+  <text x="329.2" y="269" font-size="14" font-weight="600" fill="#f0f6fc">9.2</text>
+  <text x="0" y="307" font-size="14" font-weight="600" fill="#f0f6fc">DeepSeek-V4.1-Flash</text>
+  <text x="0" y="323" font-size="12" fill="#9198a1">148 GB, on card, memory and SSD</text>
+  <path d="M292 299.0 H316.6 a4.0 4.0 0 0 1 4.0 4.0 V313.0 a4.0 4.0 0 0 1 -4.0 4.0 H292 Z" fill="#D08A5E"/>
+  <text x="328.6" y="313" font-size="14" font-weight="600" fill="#f0f6fc">9.0</text>
+  <text x="0" y="351" font-size="14" font-weight="600" fill="#f0f6fc">MiniMax-M3.1-Flash</text>
+  <text x="0" y="367" font-size="12" fill="#9198a1">204 GB, on card, memory and SSD</text>
+  <path d="M292 343.0 H303.2 a4.0 4.0 0 0 1 4.0 4.0 V357.0 a4.0 4.0 0 0 1 -4.0 4.0 H292 Z" fill="#D08A5E"/>
+  <text x="315.2" y="357" font-size="14" font-weight="600" fill="#f0f6fc">4.8</text>
+</svg>
