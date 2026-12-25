@@ -253,13 +253,20 @@ async function runHere(chat, call) {
   return messages;
 }
 
-async function toolShowPage(chat, { path, width }) {
-  if (!isPage(path)) return { ok: false, text: "show_page shows HTML and SVG files only." };
+async function toolShowPage(chat, { path, width, test }) {
+  if (isPicture(path)) {
+    const picture = await asDataUrl(await readFile(chat, path));
+    if (isOpen(chat)) openDesk(chat, path);
+    return { ok: true, text: `The user sees ${path}.`, picture };
+  }
+  if (!isPage(path)) return { ok: false, text: "show_page shows HTML files and pictures only." };
   const window = Math.min(Math.max(Number(width) || 1200, 320), 1920);
-  if (!isOpen(chat)) {
+  if (test || !isOpen(chat)) {
+    // The user gets the page as it begins, not as the test leaves it.
+    if (isOpen(chat)) openDesk(chat, path);
     const place = backstage();
-    const job = { kind: "page", html: await wholePage(chat, path), wantsPicture: server.vision };
-    const result = await runInFrame(place, job, { width: window, patience: 15000 });
+    const job = { kind: "page", html: await wholePage(chat, path), wantsPicture: server.vision, test };
+    const result = await runInFrame(place, job, { width: window, patience: 24000 });
     place.remove();
     return toldOfPage(path, window, result);
   }
@@ -283,11 +290,13 @@ async function toolShowPage(chat, { path, width }) {
 function toldOfPage(path, window, result) {
   const errors = result?.errors ?? [];
   const layout = result?.layout ?? [];
+  const tested = result?.tested;
   const lines = [`The user sees ${path} in a window ${window}px wide.`];
+  if (tested) lines.push(tested.lines.length ? "Your test printed:" : "Your test ran and printed nothing. Print what the page shows, to know that it is right.", ...tested.lines);
   if (errors.length) lines.push("Errors:", ...errors.map((text) => `- ${text}`));
   if (layout.length) lines.push("Layout:", ...layout.map((text) => `- ${text}`));
   if (!errors.length && !layout.length) lines.push("No errors, and the layout check found nothing.");
-  return { ok: !errors.length, text: lines.join("\n"), picture: result?.picture };
+  return { ok: !errors.length && !tested?.failed, text: lines.join("\n"), picture: result?.picture };
 }
 
 async function toolMakeImage(chat, { path, width, height, code, inputs, seconds }) {
@@ -322,6 +331,7 @@ async function toolMakeImage(chat, { path, width, height, code, inputs, seconds 
   if (open && isOpen(chat)) await openDesk(chat, saved.path);
   const what = video ? `a video of ${length} seconds` : "a picture";
   const lines = [`Saved ${saved.path}, ${what} with ${job.width} × ${job.height} pixels. The user sees it.`, ...result.notes];
+  if (saved.path !== name) lines.push(`There was a ${name} already, so the name of the new one is ${saved.path}.`);
   return { ok: true, text: lines.join("\n"), picture: result.picture, saved: saved.path };
 }
 

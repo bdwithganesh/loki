@@ -37,7 +37,8 @@ pub fn instructions(tools: &Toolbox, own: &str) -> String {
     }
     if tools.page {
         text.push_str(
-            "- After you wrote a page, call show_page, correct what it reports, and show it again.\n",
+            "- After you wrote a page, call show_page with a test that uses it, correct what it \
+             reports, and show it again.\n",
         );
     }
     if tools.commands {

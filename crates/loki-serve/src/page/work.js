@@ -248,6 +248,7 @@ async function work(job, index) {
         job.asking = { call: end.call, answer: done };
         redraw(turn);
         noteWork(chat);
+        if (document.hidden || !isOpen(chat)) tell(chat, "Needs your permission", chat.title);
       });
       job.asking = null;
       noteWork(chat);
@@ -396,15 +397,20 @@ function noteWork(chat) {
 
 function tellOf(chat, turn) {
   if (chat.group && chats.some((each) => each.group?.id === chat.group.id && jobs.has(each))) return;
-  const title = chat.group ? `The agents of “${chat.group.name}” are done` : turn.problem ? "An answer has failed" : "An answer is ready";
+  if (chat.group) tell(chat, `The agents of “${chat.group.name}” are done`, "", false);
+  else tell(chat, turn.problem ? "An answer has failed" : "An answer is ready", chat.title);
+}
+
+/** Say something about a chat that the user does not see now. */
+function tell(chat, title, body, here = true) {
   if (value("notify") && window.Notification?.permission === "granted" && document.hidden) {
-    const notice = new Notification(title, { body: chat.group ? "" : chat.title, tag: chat.id });
+    const notice = new Notification(title, { body, tag: chat.id });
     notice.onclick = () => {
       focus();
       openChat(chat);
     };
-  } else if (!document.hidden && !chat.group) {
-    offerNote(`${title}: ${chat.title}`, "Open", () => openChat(chat));
+  } else if (!document.hidden && here) {
+    offerNote(`${title}: ${body}`, "Open", () => openChat(chat));
   }
 }
 

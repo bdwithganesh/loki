@@ -1570,18 +1570,39 @@ fn stuck(messages: &[Value]) -> bool {
             == 6
 }
 
+/// In the reminder to use a page, which is given once.
+const NOBODY: &str = "nobody has used it yet";
+
 /// The answer leaves out a step that belongs to the work.
 fn unfinished(tools: &Toolbox, messages: &[Value], text: &str) -> Option<String> {
     if tools.page {
         let mut changed = None;
+        let (mut reacts, mut used) = (None, false);
         for call in turn(messages).iter().flat_map(calls_of) {
             let path = call.arguments["path"].as_str().unwrap_or_default();
             let page = [".html", ".htm", ".svg"]
                 .iter()
                 .any(|ending| path.ends_with(ending));
             match call.name.as_str() {
-                "write_file" | "edit_file" if page => changed = Some(path.to_owned()),
-                "show_page" => changed = None,
+                "write_file" | "edit_file" if page => {
+                    changed = Some(path.to_owned());
+                    let content = call.arguments.to_string();
+                    let events = [
+                        "addEventListener(",
+                        "onclick",
+                        "oninput",
+                        "onsubmit",
+                        "onkeydown",
+                    ];
+                    if events.iter().any(|event| content.contains(event)) {
+                        reacts = Some(path.to_owned());
+                    }
+                }
+                "show_page" => {
+                    changed = None;
+                    let test = call.arguments["test"].as_str();
+                    used |= test.is_some_and(|test| !test.trim().is_empty());
+                }
                 _ => {}
             }
         }
@@ -1589,6 +1610,13 @@ fn unfinished(tools: &Toolbox, messages: &[Value], text: &str) -> Option<String>
             return Some(format!(
                 "[You have not looked at {path} since you changed it. Call show_page for it and \
                  correct what it reports.]"
+            ));
+        }
+        let told = |message: &Value| text_of(message).contains(NOBODY);
+        if let Some(path) = reacts.filter(|_| !used && !turn(messages).iter().any(told)) {
+            return Some(format!(
+                "[{path} reacts to its user, but {NOBODY}. Call show_page for it with a test that \
+                 clicks and types like its user, and prints what the page shows after each step.]"
             ));
         }
     }
@@ -2301,6 +2329,37 @@ mod tests {
         messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": "No errors."}));
         let finished = work(&script, &tools, &mut messages, &mut user);
         assert_eq!(finished.text, "It is there.");
+    }
+
+    #[test]
+    fn a_page_that_reacts_is_used_once_before_it_is_done() {
+        let tools = Toolbox {
+            page: true,
+            ..Toolbox::new(Sandbox::Here)
+        };
+        let page = |content: &str| json!({"path": "p.html", "content": content});
+        let shown = |test: Value| ("show_page", json!({"path": "p.html", "test": test}));
+        let open = |did: &[(&str, Value)]| {
+            let mut messages = asks("Make a page");
+            for (name, arguments) in did {
+                let call = calls(name, arguments.clone()).calls.remove(0);
+                messages.push(reply_message("", "", &[(call, None)]));
+            }
+            messages
+        };
+        let button = page("<button onclick='add()'>");
+        let without = open(&[("write_file", button.clone()), shown(Value::Null)]);
+        let note = unfinished(&tools, &without, "Done.").unwrap();
+        assert!(note.contains(NOBODY), "{note}");
+        // Not said again, whatever the model does then.
+        let mut reminded = without.clone();
+        reminded.push(note_message(note));
+        assert_eq!(unfinished(&tools, &reminded, "Done."), None);
+        let test = json!("document.querySelector('button').click()");
+        let with = open(&[("write_file", button), shown(test)]);
+        assert_eq!(unfinished(&tools, &with, "Done."), None);
+        let still = open(&[("write_file", page("<p>Hi")), shown(Value::Null)]);
+        assert_eq!(unfinished(&tools, &still, "Done."), None);
     }
 
     #[test]

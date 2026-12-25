@@ -10,6 +10,8 @@
 - Answers are compared with what was read and computed, and what has no support is named. Large models
   proofread the sentences around their tables. Twelve
   skills hold instructions for kinds of work, and you can write your own.
+- Models use the pages they write: a test clicks and types in the running page and gets what it shows.
+- A chat in the background that needs your permission says so in the list of chats and in a note.
 - `loki agent` does the same in the terminal, `POST /v1/agent` for programs, and `loki quality` measures
   how much it helps a model.
 - A memory across chats, and summaries for conversations that get too long. See
@@ -46,6 +48,8 @@
 - If the GPU refused memory to one conversation while another one was getting some, the other one
   could be told of the error, and the first went on without its memory.
 - The list of models on the page did not say that DeepSeek sees images, and how long its context is.
+- Pages that have a function or constant named like one of the preview, such as `wait`, did not run
+  in it.
 - Drawings that are wider than the panel beside the chat were cut off, and numbers in tables could
   break in the middle.
 

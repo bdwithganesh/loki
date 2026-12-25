@@ -40,6 +40,10 @@ confirm:
 - tests that are said to have passed and never ran
 - in a project: files, functions and line numbers that do not exist, and names in the wrong file
 
+Web pages are used before they are done: the model writes a test that clicks and types in the real
+page, and gets what the page shows then, its script errors and layout problems, and a picture if it
+sees images. If it leaves this out for a page with buttons or fields, it is asked for it once.
+
 An answer about a project for which nothing was looked up is sent back, and so is one about functions
 whose text was not read.
 

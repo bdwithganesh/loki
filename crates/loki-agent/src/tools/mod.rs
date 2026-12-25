@@ -229,6 +229,14 @@ const SHOW_PAGE: Spec = Spec {
     parameters: &[
         ("path", "string", true, "Like index.html"),
         (
+            "test",
+            "string",
+            false,
+            "JavaScript that uses the page like its user, once it has loaded: it clicks, types \
+             and prints with console.log what the page shows then. `await wait(ms)` waits. \
+             Give one for every page that reacts to its user",
+        ),
+        (
             "width",
             "integer",
             false,

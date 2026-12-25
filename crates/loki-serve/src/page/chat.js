@@ -135,6 +135,8 @@ function showChats() {
     if (group) {
       const at = states.filter((each) => ["asking", "working", "waiting"].includes(each)).length;
       open.append(el("span", { className: "count" }, at ? `${members.length - at}/${members.length}` : String(members.length)));
+    } else if (state === "asking") {
+      open.append(el("span", { className: "count" }, "asks you"));
     }
     const isCurrent = $("board").hidden ? members.includes(current) : Boolean(group) && board.group === group.id;
     if (isCurrent) open.setAttribute("aria-current", "true");
@@ -145,7 +147,9 @@ function showChats() {
   }
   $("chats").replaceChildren(...rows);
   const at = busy();
-  $("at-work").textContent = at ? `${at} at work${queue.length ? `, ${queue.length} wait` : ""}` : "";
+  const asking = chats.filter((chat) => stateOf(chat) === "asking").length;
+  const parts = [asking && `${asking} ask${asking === 1 ? "s" : ""} you`, at > asking && `${at - asking} at work`, queue.length && `${queue.length} wait`];
+  $("at-work").textContent = parts.filter(Boolean).join(", ");
 }
 
 function closeRail() {

@@ -130,7 +130,7 @@ input[type=range] { accent-color: var(--accent); }
 #chats .ring { width: 1rem; height: 1rem; }
 #chats .ring.idle { opacity: .55; }
 .task { min-width: 0; overflow: hidden; font: 400 .94rem/1.5 var(--text); text-overflow: ellipsis; white-space: nowrap; }
-#chats .count { margin-left: auto; color: var(--quiet); font-size: .84rem; }
+#chats .count { flex: none; margin-left: auto; color: var(--quiet); font-size: .84rem; }
 #chats .remove { position: absolute; inset: 0 0 0 auto; display: flex; align-items: center; padding: 0 .5rem; border-radius: .4rem; background: var(--raised); color: var(--quiet); opacity: 0; }
 #chats .remove .icon { width: 1.05rem; height: 1.05rem; }
 #chats .remove:hover { color: var(--ink); }

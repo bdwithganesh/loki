@@ -5,6 +5,9 @@
 "use strict";
 /* Runs pages and drawings of the model. This document has no origin and no network: its
    policy allows only what is inside the page itself. The answer goes through a port. */
+
+// The braces keep these names to themselves: a page may have a `wait` of its own.
+{
 addEventListener("message", async (event) => {
   const port = event.ports[0];
   if (event.source !== parent || !port) return;
@@ -18,6 +21,7 @@ addEventListener("message", async (event) => {
 });
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const Program = Object.getPrototypeOf(async function () {}).constructor;
 
 function describe(error, code) {
   if (!(error instanceof Error)) return String(error);
@@ -29,7 +33,7 @@ function describe(error, code) {
 
 /* ---------- Pages ---------- */
 
-async function showPage({ html, wantsPicture }) {
+async function showPage({ html, wantsPicture, test }) {
   const errors = [];
   const add = (text) => {
     if (errors.length < 12 && !errors.includes(text)) errors.push(text);
@@ -49,14 +53,59 @@ async function showPage({ html, wantsPicture }) {
     log.apply(console, values);
   };
   for (const name of ["localStorage", "sessionStorage"]) provideStorage(name);
+  for (const name of ["alert", "confirm", "prompt"]) {
+    window[name] = () => {
+      add(`${name}() opens no window in this preview. Say or ask it on the page.`);
+      return name === "confirm" ? true : name === "prompt" ? null : undefined;
+    };
+  }
   const loaded = new Promise((done) => addEventListener("load", done));
   document.write(html);
   document.close();
   await Promise.race([loaded, wait(5000)]);
   await wait(500);
-  const result = { errors, layout: checkLayout() };
+  const tested = test ? await tryOut(test) : null;
+  const result = { errors, tested, layout: checkLayout() };
   if (wantsPicture) result.picture = await takePicture().catch(() => null);
   return result;
+}
+
+/** Use the page as `test` says, and tell what that printed and whether it came to its end. */
+async function tryOut(test) {
+  const lines = [];
+  const print = (...values) => lines.push(values.map(written).join(" ").slice(0, 500));
+  const log = console.log;
+  console.log = (...values) => {
+    print(...values);
+    log.apply(console, values);
+  };
+  let failed = false;
+  try {
+    const late = wait(8000).then(() => {
+      throw new Error("the test did not come to its end within 8 seconds");
+    });
+    const value = await Promise.race([new Program("wait", `${test}\n`)(wait), late]);
+    if (value !== undefined) print(value);
+  } catch (error) {
+    failed = true;
+    print(`The test stopped: ${describe(error, test)}`);
+  }
+  // What the last click has begun.
+  await wait(200);
+  console.log = log;
+  const more = lines.length - 60;
+  return { failed, lines: more > 0 ? [...lines.slice(0, 60), `and ${more} more lines`] : lines };
+}
+
+function written(value) {
+  if (typeof value === "string") return value;
+  if (value instanceof Element) return nameOf(value);
+  if (value instanceof Error) return describe(value);
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
 }
 
 /** Pages without an origin have no storage; one in memory lets them run. */
@@ -85,8 +134,8 @@ function nameOf(node) {
 
 function checkLayout() {
   const found = [];
-  const report = (what, nodes) => {
-    if (nodes.length) found.push(`${what}: ${nodes.slice(0, 3).map(nameOf).join(", ")}${nodes.length > 3 ? ` and ${nodes.length - 3} more` : ""}`);
+  const report = (what, nodes, tell = nameOf) => {
+    if (nodes.length) found.push(`${what}: ${nodes.slice(0, 3).map(tell).join(", ")}${nodes.length > 3 ? ` and ${nodes.length - 3} more` : ""}`);
   };
   const all = [...document.body.querySelectorAll("*")].filter((node) => !node.closest("svg") || node.localName === "svg").slice(0, 4000);
   const shown = all.filter(isShown);
@@ -105,7 +154,8 @@ function checkLayout() {
       style.textOverflow !== "ellipsis" && node.scrollWidth > node.clientWidth + 2;
   });
   report("Text that is cut off", cut);
-  report("Text that is hard to read against its background", shown.filter(isFaint));
+  report("Text that is hard to read against its background", shown.filter(faintness),
+    (node) => `${nameOf(node)} (${faintness(node)})`);
   const nameless = shown.filter((node) => node.localName === "button" && !node.innerText.trim() &&
     !node.getAttribute("aria-label") && !node.title);
   report("Buttons without a name for screen readers", nameless);
@@ -127,17 +177,17 @@ function luminance(rgb) {
 }
 
 /** Contrast below what WCAG AA asks for, where the background is one plain colour. */
-function isFaint(node) {
-  if (![...node.childNodes].some((child) => child.nodeType === Node.TEXT_NODE && child.data.trim())) return false;
+function faintness(node) {
+  if (![...node.childNodes].some((child) => child.nodeType === Node.TEXT_NODE && child.data.trim())) return "";
   const style = getComputedStyle(node);
   const color = readColor(style.color);
-  if (!color || color.alpha < 1 || node.disabled) return false;
+  if (!color || color.alpha < 1 || node.disabled) return "";
   let back = [255, 255, 255];
   for (let at = node; at; at = at.parentElement) {
     const behind = getComputedStyle(at);
-    if (behind.backgroundImage !== "none" || Number(behind.opacity) < 1) return false;
+    if (behind.backgroundImage !== "none" || Number(behind.opacity) < 1) return "";
     const fill = readColor(behind.backgroundColor);
-    if (!fill || (fill.alpha > 0 && fill.alpha < 1)) return false;
+    if (!fill || (fill.alpha > 0 && fill.alpha < 1)) return "";
     if (fill.alpha === 1) {
       back = fill.rgb;
       break;
@@ -146,7 +196,9 @@ function isFaint(node) {
   const [a, b] = [luminance(color.rgb), luminance(back)].sort((x, y) => y - x);
   const size = parseFloat(style.fontSize);
   const large = size >= 24 || (size >= 18.66 && Number(style.fontWeight) >= 700);
-  return (a + 0.05) / (b + 0.05) < (large ? 3 : 4.5);
+  const [has, needs] = [(a + 0.05) / (b + 0.05), large ? 3 : 4.5];
+  // Rounded down, so that what is too little never looks like enough.
+  return has < needs ? `contrast ${Math.floor(has * 10) / 10}, needs ${needs}` : "";
 }
 
 /** The page as a picture: its elements inside an SVG image, drawn on a canvas. */
@@ -202,7 +254,6 @@ async function makeImage({ code, width, height, inputs, seconds, type }) {
     return image;
   }));
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  const Program = Object.getPrototypeOf(async function () {}).constructor;
   let draw;
   try {
     const program = new Program("ctx", "width", "height", "images", "canvas", "seconds",
@@ -274,5 +325,6 @@ async function record(canvas, draw, seconds, notes) {
   if (frames < seconds * 15) notes.push(`Only ${Math.round(frames / seconds)} frames per second: a frame takes up to ${Math.round(slowest)} ms to draw.`);
   const blob = new Blob(parts, { type });
   return { bytes: await blob.arrayBuffer(), type: type.split(";")[0], notes, picture: middle };
+}
 }
 </script>
