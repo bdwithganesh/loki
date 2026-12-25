@@ -1073,10 +1073,7 @@ pub async fn memories(
             });
             json!({
                 "name": name,
-                "folder": (name == "project").then(|| {
-                    let folder = project.root().display().to_string();
-                    folder.trim_start_matches(r"\\?\").to_owned()
-                }),
+                "folder": (name == "project").then(|| loki_agent::plain_path(project.root())),
                 "count": entries.len(),
                 "entries": latest.collect::<Vec<_>>(),
             })

@@ -20,14 +20,22 @@ are. `--print` shows what would be set, and without a program you get the settin
 | Program | State |
 |---|---|
 | Claude Code 2.1 (`claude`), Codex 0.177 (`codex`), OpenCode 2.5 (`opencode`) | tested with real tasks: found and fixed a bug, wrote a function with tests |
-| Qwen Code 0.31 (`qwen`), Copilot CLI 1.0 (`copilot`), Crush 1.2 (`crush`), Pi 0.73 (`pi`) | tested with a question about a project and with a function and its test |
-| Aider, Goose, OpenHands | set up as their documentation says, not tested |
+| Gemini CLI 0.74 (`gemini`), Qwen Code 0.31 (`qwen`), Copilot CLI 1.0 (`copilot`), Crush 1.2 (`crush`), Cline 3.0 (`cline`), Kilo Code 7.11 (`kilo`), Goose 1.64 (`goose`), Pi 0.73 (`pi`) | tested with a question about a project and with a function and its test |
+| Aider 0.86 (`aider`) | tested with the function and its test: right in 2 of 3 runs. In one it added a file to the chat instead of making the change |
+| OpenHands (`openhands`) | set up as its documentation says, not tested |
 | any other | gets `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` and the like |
 
 The tested ones also learn how long the context is and get the project tools below. Pi has
-no such tools; it is told how to use `loki project` in its shell. Copilot runs in its offline mode, so
-nothing goes to GitHub. Crush reads your `crushrc` and the settings of the project, but not your global
-`crush.json` during such a start.
+no such tools; it is told how to use `loki project` in its shell. Aider has a map of its own. Where your own settings could get in
+the way, it is like this:
+
+- Gemini CLI has a settings folder of its own, `gemini` in the data folder of Loki. With yours it could
+  send the project to the account of Google that you have chosen there. Its web search is off,
+  because servers of Google do it.
+- Copilot runs in its offline mode, so nothing goes to GitHub.
+- Crush reads your `crushrc` and the settings of the project, but not your global `crush.json`.
+- Cline keeps its own list of MCP servers if you have one. Add the project tools to it with
+  `cline mcp install loki -- loki mcp`.
 
 These programs need a context of 32,768 tokens or more, and a model that is good with tools. With
 a small one they start, but do not get far.
@@ -35,7 +43,8 @@ a small one they start, but do not get far.
 ## What Loki knows about a project
 
 The first look at a project reads every file once and keeps a map: files, functions, types, and
-which of them the others use most. After that only changed files are read. For a tree with 24,909
+which of them the others use most. Rust, Python, JavaScript, TypeScript, Go, C, C++, Java, C#, Kotlin,
+Swift, PHP, Ruby, Lua, shell scripts, SQL and others are understood. After that only changed files are read. For a tree with 24,909
 files and 8.9 million lines the map takes 0.5 to 1.1 s and finding a definition 0.7 s; for this
 repository both take 0.1 to 0.3 s.
 
@@ -46,7 +55,7 @@ that you start yourself, add the command `loki mcp` to their list of MCP servers
 |---|---|
 | `project_overview` | the map, how the project is built, notes, and what was changed last |
 | `find_definition` | where a name is defined, its text and the lines that use it |
-| `search_project` | the functions that fit a question best |
+| `search_project` | the functions that fit a question best, or every line that fits a pattern such as `fn \w+_slot\(`, and how many there are |
 | `project_memory` | notes, requests and changes of earlier sessions, whichever program made them |
 | `remember` | keeps a decision, a command that works, a trap |
 | `check_names` | what an answer names that does not exist: files, functions, line numbers |
@@ -105,8 +114,14 @@ shortens its history, most models cannot go back to any place they like. So Loki
 return to about every 8,192 tokens. A text of 32,439 tokens was read in 132 s; changed at 90 % of its
 length it took 35 s, at 60 % 70 s, and at 30 % 102 s.
 
-The answers are the same with and without the cache. For Qwen3, Qwen4, Muse and MiMo this was
-compared token by token.
+Images are part of this. Their tokens all look the same to the model's vocabulary, so Loki names
+them after what the model sees in the image: the same image is not read again, and another one in its
+place is not mistaken for it. A chat in which Qwen4 drew a chart, looked at it and answered had
+12,414 tokens at its end. It read 11,831, where it had read 49,094 for a chat of about 10,000 before.
+
+The answers are the same with and without the cache. For Qwen3, Qwen4 and Muse this was compared
+token by token, for Qwen4, Muse and MiMo with images as well. Models that work partly on the
+processor, like MiMo, give slightly different numbers from run to run, with the cache or without.
 
 - `--disk-cache-mib N` sets the size on the disk, 0 switches it off. The state of 16,500 tokens of
   Qwen4 takes about 640 MB.

@@ -231,7 +231,7 @@ pub fn run(args: &AgentArgs, engine: loki::Engine) -> Result<()> {
         messages.push(json!({"role": "user", "content": task}));
         return terminal.work(&model, &tools, &mut messages, &options);
     }
-    eprintln!("Working in {}", folder.root().display());
+    eprintln!("Working in {}", loki::agent::plain_path(folder.root()));
     eprintln!("Enter a task (/clear to start anew, /exit to quit).");
     loop {
         let Some(task) = ask_line("You> ")? else {

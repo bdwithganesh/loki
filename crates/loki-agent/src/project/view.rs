@@ -8,6 +8,7 @@ use super::index::{parallel, text_of, File, Index};
 use super::memory::{ago, begin, Changed, Memory};
 use super::symbols::{language, Kind, Symbol};
 use super::Project;
+use crate::pattern::{self, Pattern, NO_LINE};
 use crate::rank::{is_note, topic, words, Part, Passage, Query};
 
 /// Lines of the uses of a name.
@@ -220,13 +221,35 @@ impl Project {
         text
     }
 
+    /// All lines that fit a pattern. What is copied from others comes last.
+    fn lines(&self, files: &[(&String, &File)], query: &str, most: usize) -> Option<String> {
+        let mut files: Vec<_> = files.iter().filter(|(path, _)| !is_made(path)).collect();
+        files.sort_by_key(|(path, _)| is_foreign(path));
+        let search = |pattern: Pattern| {
+            let found = parallel(&files, |(path, file)| {
+                let text = text_of(&self.root, path, file.bytes).unwrap_or_default();
+                (path.to_string(), pattern.lines(&text))
+            });
+            pattern::report(found, most)
+        };
+        search(Pattern::read(query)?).or_else(|| search(Pattern::any_case(query)?))
+    }
+
     /// The definitions and passages that fit some words best.
     ///
-    /// Several searches at once are separated by `|`.
+    /// Several searches at once are separated by `|`. A pattern gives all lines that fit it.
     pub fn search(&self, query: &str, most: usize) -> String {
         let state = self.look("", false);
         let index = &state.index;
         let files: Vec<(&String, &File)> = index.files.iter().collect();
+        if Pattern::read(query).is_some() {
+            if let Some(lines) = self.lines(&files, query, most) {
+                return lines;
+            }
+            drop(state);
+            let words = pattern::words(query);
+            return format!("{NO_LINE}{}", self.search(&words, most));
+        }
         let parts = query
             .split('|')
             .map(|part| part.trim().trim_end_matches('\\'))

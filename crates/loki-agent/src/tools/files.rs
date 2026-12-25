@@ -44,6 +44,16 @@ pub struct Folder {
     root: PathBuf,
 }
 
+/// A path as people and programs write it. Windows gives whole paths in a long form,
+/// `\\?\C:\files`, that many programs do not understand.
+pub fn plain_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
+    }
+}
+
 /// A file of a listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -368,6 +378,14 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(self.0.root());
         }
+    }
+
+    #[test]
+    fn paths_are_shown_without_the_long_form() {
+        let plain = |path: &str| plain_path(Path::new(path));
+        assert_eq!(plain(r"\\?\C:\files"), r"C:\files");
+        assert_eq!(plain(r"\\?\UNC\server\share"), r"\\server\share");
+        assert_eq!(plain("/home/me"), "/home/me");
     }
 
     #[test]

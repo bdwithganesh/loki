@@ -305,6 +305,8 @@ struct InnerState {
     waiting: AtomicUsize,
     /// Runs of agents, and who gets their events.
     listeners: crate::agent::Listeners,
+    /// What is read before anybody asks: for work with helpers or without.
+    ahead: Mutex<Option<(bool, crate::agent::Stop)>>,
     /// Programs that said that they use this server.
     guests: AtomicUsize,
     /// Conversations that `/v1/responses` can go on with.
@@ -356,6 +358,7 @@ impl AppState {
                 slot_semaphore: RwLock::new(slots(config_slots)),
                 waiting: AtomicUsize::new(0),
                 listeners: crate::agent::Listeners::default(),
+                ahead: Mutex::default(),
                 guests: AtomicUsize::new(0),
                 kept: crate::responses::Kept::default(),
                 failures_in_a_row: AtomicU64::new(0),
@@ -369,6 +372,31 @@ impl AppState {
 
     pub(crate) fn listeners(&self) -> &crate::agent::Listeners {
         &self.inner.listeners
+    }
+
+    /// Note what is read before anybody asks, or that this is over.
+    pub(crate) fn note_ahead(&self, ahead: Option<(bool, crate::agent::Stop)>) {
+        let mut now = self.inner.ahead.lock();
+        **now.as_mut().unwrap_or_else(|error| error.get_mut()) = ahead;
+    }
+
+    /// Somebody asks: end what is read before that, unless it is for the same kind of work.
+    pub(crate) fn make_way(&self, helpers: Option<bool>) {
+        let ahead = self.inner.ahead.lock();
+        let ahead = ahead.unwrap_or_else(|error| error.into_inner());
+        if let Some((_, stop)) = ahead
+            .as_ref()
+            .filter(|(for_them, _)| helpers != Some(*for_them))
+        {
+            stop.stop();
+        }
+    }
+
+    /// Nothing is asked, and nothing waits.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.counters_snapshot().2 == 0
+            && self.waiting_requests() == 0
+            && self.listeners().runs() == 0
     }
 
     /// The configuration of now: the page can change it.

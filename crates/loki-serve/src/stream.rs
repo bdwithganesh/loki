@@ -80,10 +80,13 @@ pub(crate) fn spawn_generation(
             Err(err) => Err(err.to_string()),
         };
         state.finish_request(&summary);
-        state.note_engine_outcome(match &result {
-            Ok(_) => true,
-            Err(err) => !classify_engine_error(err).0.is_server_error(),
-        });
+        let failure = result.as_ref().err();
+        let failure = failure.filter(|error| classify_engine_error(error).0.is_server_error());
+        if let Some(error) = failure {
+            // Clients only learn that there was one.
+            tracing::error!(%error, "an answer could not be generated");
+        }
+        state.note_engine_outcome(failure.is_none());
         let answer = result.as_ref().ok().filter(|_| work.is_some());
         let answer = answer.map(|answer| answer.content.clone());
         let _ = tx.blocking_send(GenMessage::Finished(result));

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
+use crate::pattern::{self, Pattern, NO_LINE};
 use crate::project::Project;
 use crate::skills::Skills;
 use code::Sandbox;
@@ -139,7 +140,8 @@ const SEARCH_FILES: Spec = Spec {
         "query",
         "string",
         true,
-        "Words that the passage contains, or several searches separated by |",
+        "Words that the passage contains, or several searches separated by |. A regular \
+         expression such as fn \\w+_slot\\( gives every line that fits it, and their number",
     )],
 };
 const FIND_CODE: Spec = Spec {
@@ -878,6 +880,21 @@ fn part(text: &str, from: usize, most: usize) -> String {
 }
 
 fn search_files(folder: &Folder, query: &str, most: usize) -> String {
+    if Pattern::read(query).is_some() {
+        let lines = |pattern: Pattern| {
+            let files = folder.list().into_iter();
+            let texts = files.filter_map(|file| Some((folder.read(&file.path).ok()?, file.path)));
+            let found = texts.map(|(text, path)| (path, pattern.lines(&text)));
+            pattern::report(found.collect(), most)
+        };
+        let found = Pattern::read(query).and_then(lines);
+        return found
+            .or_else(|| Pattern::any_case(query).and_then(lines))
+            .unwrap_or_else(|| {
+                let words = pattern::words(query);
+                format!("{NO_LINE}{}", search_files(folder, &words, most))
+            });
+    }
     let found = folder.search(query, (most / 1200).clamp(2, 6));
     if found.is_empty() {
         return "No file contains any of these words. Try others.".to_owned();
@@ -969,7 +986,32 @@ fn scripts(html: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-pub(crate) fn base64(bytes: &[u8]) -> String {
+/// The bytes of a text in base64, with or without `=` at the end. None if it is no such text.
+pub fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut count) = (0u32, 0);
+    for c in text.trim_end_matches('=').bytes() {
+        let digit = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(digit);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    Some(bytes)
+}
+
+pub fn base64(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for part in bytes.chunks(3) {
@@ -1129,6 +1171,7 @@ mod tests {
             ("foobar", "Zm9vYmFy"),
         ] {
             assert_eq!(base64(text.as_bytes()), code);
+            assert_eq!(from_base64(code).unwrap(), text.as_bytes());
         }
     }
 }

@@ -55,7 +55,8 @@ const TOOLS: [Tool; 6] = [
             "query",
             true,
             "Words, or text that occurs exactly like this. Several searches at once, separated \
-             by |, find more: acquire slot | wait queue | too many requests",
+             by |, find more: acquire slot | wait queue | too many requests. A regular \
+             expression such as fn \\w+_slot\\( gives every line that fits it, and their number",
         )],
     ),
     (

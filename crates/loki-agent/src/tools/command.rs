@@ -1,11 +1,12 @@
 //! `run_command`: a program of the user's computer, after the user has agreed to it.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::files::plain_path;
 use super::Outcome;
 
 const TIME: Duration = Duration::from_secs(180);
@@ -25,10 +26,13 @@ pub fn run(folder: &Path, line: &str) -> Outcome {
         command.args(["-c", line]);
         command
     };
-    // Windows programs do not understand the long form of a path.
-    let shown = folder.to_string_lossy();
+    let folder = if cfg!(windows) {
+        PathBuf::from(plain_path(folder))
+    } else {
+        folder.to_owned()
+    };
     command
-        .current_dir(shown.strip_prefix(r"\\?\").unwrap_or(&shown))
+        .current_dir(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

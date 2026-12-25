@@ -85,4 +85,9 @@ pub trait Model: Sync {
     fn is_small(&self) -> bool {
         false
     }
+
+    /// The model finds mistakes in its own sentences, and seldom where there are none.
+    fn is_large(&self) -> bool {
+        false
+    }
 }

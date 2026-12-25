@@ -11,7 +11,7 @@ use tools.
 | Part | What happens |
 |---|---|
 | Calculate | Sums, dates, counts and tables are computed by a JavaScript program in a sandbox of its own process, without network and without access to the computer. |
-| Read | Long files are searched for the passages that matter. Of a table the model first sees the columns and their ranges. |
+| Read | Long files are searched for the passages that matter, or for a pattern, which gives every line that fits and their number. Of a table the model first sees the columns and their ranges. |
 | Look up | Web search (Wikipedia, or your own SearXNG or Brave Search) and reading pages. Off until you switch it on. Addresses inside your own network are refused. |
 | Make | Files, web pages that your browser tests and shows, pictures and short videos. |
 | Work in a folder | With `loki serve --workspace DIR` or `loki agent --folder DIR` it reads, changes and runs things there. Every change and every command waits for your yes. |
@@ -44,7 +44,16 @@ An answer about a project for which nothing was looked up is sent back, and so i
 whose text was not read.
 
 Questions with one right result are solved a second time in another way. If both agree, the
-answer says so.
+answer says so. If they do not, a third way decides: when two agree against the first answer, it is
+written again with their result.
+
+Models with 20 billion parameters or more also proofread answers with tables. The numbers there are
+mostly right, as a program has computed them, but the sentences around them say "the only one that
+grew" or "in October" where the table shows something else. The model gets the answer and what was
+computed, goes through every comparison, and writes the answer again if one does not fit. With
+Qwen4-35B this found 24 of 25 such mistakes, and questioned 5 of 25 answers that had none. It takes
+10 to 20 s, and is left out if the model writes less than 25 tokens per second. Qwen3-8B questioned
+two of three right answers, so smaller models are not asked.
 
 This finds many mistakes, not all of them. **Names, dates and facts that the model knows by
 heart cannot be checked this way.** The page marks answers for which nothing was looked up or
@@ -57,14 +66,17 @@ tasks are made anew from a seed, and a program knows the right answers. Without 
 
 | Model | Tasks | Alone | With the agent | Time per task |
 |---|---|---:|---:|---|
-| Qwen3-0.6B Q4_K_M | 50, kinds known while building | 26 % | 60 % | |
-| Qwen3-8B Q4_K_M | 40, kinds known while building | 68 % | 95 % | 3.8 to 8.3 s |
+| Qwen3-0.6B Q4_K_M | 50, kinds known while building | 26 % | 58 % | 0.5 to 0.7 s |
+| Qwen3-8B Q4_K_M | 40, kinds known while building | 68 % | 92 % | 3.7 to 8.0 s |
 | Qwen3-8B Q4_K_M | 40, other kinds | 62 % | 82 % | 2.8 to 8.6 s |
+
+Small changes in the instructions move these numbers: three versions of the agent gave 88 to 95 % in
+the second line and 78 to 82 % in the third.
 
 The last line is the honest one. The agent was improved while looking at the kinds of the
 first two, and for some frequent questions Loki prepares the program itself. The other kinds
 were written afterwards, and nothing was changed because of them (`--unseen`). Of those 40
-tasks the model solved two alone that it got wrong with the agent.
+tasks the model solved five alone that it got wrong with the agent.
 
 These are tasks with a right answer: calculating, counting, dates, tables, code. How good a text
 or a design is cannot be measured this way, and a larger model remains the best way to more

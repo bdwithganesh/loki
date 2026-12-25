@@ -19,6 +19,9 @@ use crate::tools::{StreamAction, ToolSchemas, ToolStreamParser};
 
 /// Parameters below which a model gets only the tools for the request.
 const SMALL: u64 = 3_000_000_000;
+/// Parameters from which a model is asked to proofread. One with 8 billion found mistakes in
+/// two of three answers that had none, one with 35 billion in one of six.
+const LARGE: u64 = 20_000_000_000;
 /// Tokens of an answer for which there has to be room.
 const ANSWER: usize = 1024;
 
@@ -390,6 +393,10 @@ impl Model for EngineModel {
 
     fn is_small(&self) -> bool {
         self.engine.info().n_params < SMALL
+    }
+
+    fn is_large(&self) -> bool {
+        self.engine.info().n_params >= LARGE
     }
 }
 

@@ -99,10 +99,20 @@ function runInFrame(place, job, { width, patience }) {
   });
 }
 
+/** A drawing on a page: in its own size, or smaller if there is less room. */
+function drawingPage(text) {
+  const page = new DOMParser().parseFromString(text, "text/html");
+  const drawing = page.querySelector("svg");
+  const [width, height] = ["width", "height"].map((name) => parseFloat(drawing?.getAttribute(name)));
+  if (width && height && !drawing.hasAttribute("viewBox")) drawing.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  const style = "body{margin:0}body>svg{display:block;max-width:100%;height:auto;margin:0 auto}";
+  return `<!doctype html><style>${style}</style>${page.body.innerHTML}`;
+}
+
 /** A page with the styles, scripts and pictures of its folder inside it. */
 async function wholePage(chat, path) {
   const text = await (await readFile(chat, path)).text();
-  if (ending(path) === "svg") return `<!doctype html><body style="margin:0">${text}`;
+  if (ending(path) === "svg") return drawingPage(text);
   const page = new DOMParser().parseFromString(text, "text/html");
   const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
   const inner = (address) => {

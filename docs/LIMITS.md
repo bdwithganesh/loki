@@ -71,6 +71,19 @@ Speculative decoding with a draft model works for them on the processor only.
 - JSON schemas: types, properties, required, enum, arrays and nesting. `$ref` and up to 64
   properties per object are the limits; unsupported keywords are an error.
 
+## Agents, memory and projects
+
+- The checks compare an answer with what was read and computed. What a model knows by heart, and
+  whether it understood what it read, they cannot tell.
+- Definitions are found in more than twenty programming languages by the shape of their lines, not by a
+  compiler. Unusual ways to write one, and names made by macros, are missed.
+- Notes and changes are remembered per folder on this computer. They are not shared between
+  computers.
+- The cache needs the same model file, the same settings and the same beginning of the text. A tool
+  that puts the time or a random number near the beginning gets little from it.
+- Agents answer in batches with Llama, Mistral, Qwen2 and Qwen3 on a GPU. The larger models work for
+  several agents in turn.
+
 ## Same input, same output?
 
 With `temperature` 0 the small models give the same text on every run. For models whose experts

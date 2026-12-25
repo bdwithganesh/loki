@@ -68,6 +68,10 @@ impl Model for Taught<'_> {
     fn is_small(&self) -> bool {
         self.0.is_small()
     }
+
+    fn is_large(&self) -> bool {
+        self.0.is_large()
+    }
 }
 
 /// Text that is shown while it is being written, up to the first call.

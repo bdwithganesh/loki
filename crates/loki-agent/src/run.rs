@@ -12,7 +12,9 @@ use crate::form;
 use crate::helpers::{self, News};
 use crate::model::{Ask, Call, Model, ModelError, Piece, Reply};
 use crate::opinion::{self, Opinion};
+use crate::pattern::Pattern;
 use crate::prompt::{append, expand, instructions, short_instructions, text_of};
+use crate::proof;
 use crate::repair;
 use crate::teach::Taught;
 use crate::tools::{shorten, Outcome, Place, Toolbox};
@@ -141,11 +143,7 @@ pub fn run(
     let mut tools = tools.clone();
     tools.request = request(messages).map(text_of).unwrap_or_default();
     // Once there they stay: with other tools the model would have to read everything again.
-    tools.helpers &= !model.is_small()
-        && messages
-            .iter()
-            .filter(|message| is_request(message))
-            .any(|request| helpers::may_help(request, &first::question(&text_of(request))));
+    tools.helpers &= !model.is_small() && wants_helpers(messages);
     let system = if options.plain {
         tools.only = Some(Vec::new());
         own
@@ -184,6 +182,12 @@ pub fn run(
     let mut forms = 4;
     let mut endless = 2;
     let mut settled: Option<String> = None;
+    // Once more if the first time has found something: what is corrected may be wrong as well.
+    let mut proofread = if options.check && !options.plain && model.is_large() {
+        2
+    } else {
+        0
+    };
     let mut opinions = options.opinions && options.check && !options.plain;
     let mut confirmed = false;
     let started = Instant::now();
@@ -198,7 +202,8 @@ pub fn run(
         }
         let last = steps(messages) >= options.steps || stuck(messages);
         work.make_room(messages, last, user)?;
-        let mut reply = work.reply(messages, last, user)?;
+        // What is settled needs no more tools: with them a model goes its old way again.
+        let mut reply = work.reply(messages, last || settled.is_some(), user)?;
         let wants_program = !last && !options.plain && wants_program(tools, messages);
         if reply.calls.is_empty() && (wants_program || !last && is_for_loki(tools, &reply.text)) {
             if let Some((before, code)) = first::program_in(&reply.text) {
@@ -210,7 +215,7 @@ pub fn run(
                 });
             }
         }
-        let text = reply.text.trim().to_owned();
+        let mut text = reply.text.trim().to_owned();
         let calls = std::mem::take(&mut reply.calls);
         let calls: Vec<(Call, Option<String>)> = calls
             .into_iter()
@@ -301,6 +306,17 @@ pub fn run(
                 push(messages, note, user);
                 continue;
             }
+            let pace = reply.milliseconds / reply.written.max(1) as f64;
+            if proofread > 0 && open && proof::is_worth(&text, pace) {
+                proofread -= 1;
+                user.on(Event::Checking);
+                let wrong = proof::read(model, turn(before), &text, options)?;
+                if !wrong.is_empty() {
+                    push(messages, note_message(proof::note(&wrong)), user);
+                    continue;
+                }
+                proofread = 0;
+            }
             let quick = started.elapsed() < PATIENCE;
             let known =
                 prepared(tools, before).is_some_and(|result| opinion::shows(&text, &result));
@@ -325,7 +341,22 @@ pub fn run(
                     Opinion::None => {}
                 }
             }
+            let looked_up = turn(before).iter().any(|message| message["role"] == "tool");
             if let Some(result) = settled {
+                // Asked without tools, some models say nothing at all.
+                if text.is_empty() {
+                    let asked = request(before).map(text_of).unwrap_or_default();
+                    let form = if asked.contains("Answer:") {
+                        "Answer: "
+                    } else {
+                        ""
+                    };
+                    text = format!("{form}{result}");
+                    if let Some(message) = messages.last_mut() {
+                        message["content"] = text.clone().into();
+                    }
+                    user.on(Event::Text(&text));
+                }
                 confirmed = opinion::agrees(&text, &result);
                 if !confirmed {
                     doubts.push(format!("Two other ways to solve it gave: {result}"));
@@ -334,8 +365,7 @@ pub fn run(
             doubts.append(&mut mistakes);
             if let (Some(project), true, false) = (&tools.project, tools.is_first, options.plain) {
                 // An answer that may be wrong would mislead later conversations.
-                let sure = doubts.is_empty()
-                    && turn(before).iter().any(|message| message["role"] == "tool");
+                let sure = doubts.is_empty() && looked_up;
                 project.done(&tools.request, if sure { &text } else { "" });
             }
             return Ok(Finished {
@@ -448,7 +478,8 @@ impl Work<'_> {
         let together = asked.into_iter().flat_map(calls_of);
         let together = together.filter(|call| finds(&call.name)).count().max(1);
         let most = (longest * 3 / 2 / together).clamp(longest.min(2500), longest);
-        if call.name != "search_files" {
+        let query = call.arguments["query"].as_str().unwrap_or_default();
+        if call.name != "search_files" || Pattern::read(query).is_some() {
             return self.tools.run(&call.name, &call.arguments, most);
         }
         // What was found before makes room for other passages.
@@ -643,7 +674,10 @@ impl Work<'_> {
                 append(&mut result["content"], &reminder);
             }
         }
-        if let (true, Some(message)) = (last, asked.last_mut()) {
+        let settled = turn(messages)
+            .iter()
+            .any(|message| message["settled"] == true);
+        if let (true, Some(message)) = (last && !settled, asked.last_mut()) {
             append(
                 &mut message["content"],
                 "\n\n[No more tools now. Give the best answer with what you have, and say \
@@ -894,11 +928,13 @@ fn without_failures(messages: &[Value]) -> (Vec<Value>, u64) {
             // Its own way was wrong, so it only gets the result of the others.
             kept.truncate(start + looked(turn));
             (wrong, program) = (None, None);
-            if let Some(request) = start.checked_sub(1).and_then(|at| kept.get_mut(at)) {
-                append(
+            match kept.last_mut() {
+                Some(request) if request["role"] == "user" => append(
                     &mut request["content"],
                     &format!("\n\n{}", text_of(message)),
-                );
+                ),
+                // Before what was found in the files it would be forgotten.
+                _ => kept.push(message.clone()),
             }
             continue;
         }
@@ -1026,6 +1062,52 @@ fn files_in_request(messages: &[Value]) -> Vec<Value> {
         }
     }
     shown
+}
+
+/// Whether a conversation has a request that helpers may do parts of.
+pub fn wants_helpers(messages: &[Value]) -> bool {
+    let mut requests = messages.iter().filter(|message| is_request(message));
+    requests.any(|request| helpers::may_help(request, &first::question(&text_of(request))))
+}
+
+/// Let the model read what new conversations begin with, so that the first answer in one
+/// comes sooner: first without helpers, then with them, each if `go_on` agrees. `messages`
+/// has the wishes of the user, if there are any.
+pub fn read_ahead(
+    model: &dyn Model,
+    tools: &Toolbox,
+    messages: &[Value],
+    options: &Options,
+    go_on: &dyn Fn(bool) -> bool,
+) -> Result<(), ModelError> {
+    // Small models get other instructions with each request.
+    if options.plain || model.is_small() || model.context() < ROOM_FOR_ALL {
+        return Ok(());
+    }
+    let taught = Taught(model);
+    let model: &dyn Model = if model.knows_tools() { model } else { &taught };
+    let own = own_instructions(&mut messages.to_vec());
+    for helpers in [false, true] {
+        if helpers && !tools.helpers || !go_on(helpers) {
+            continue;
+        }
+        let mut tools = tools.clone();
+        tools.helpers = helpers;
+        let messages = [
+            json!({"role": "system", "content": instructions(&tools, &own)}),
+            json!({"role": "user", "content": "Hello"}),
+        ];
+        let ask = Ask {
+            messages: &messages,
+            tools: Some(&tools.json()),
+            effort: options.effort.as_deref(),
+            temperature: Some(0.0),
+            seed: None,
+            tokens: 1,
+        };
+        model.ask(&ask, &mut |_| ())?;
+    }
+    Ok(())
 }
 
 /// Take the system message out of the conversation: the wishes of the user.
@@ -1649,6 +1731,7 @@ mod tests {
         replies: Mutex<Vec<Result<Reply, ModelError>>>,
         asked: Mutex<Vec<Vec<Value>>>,
         context: usize,
+        large: bool,
     }
 
     impl Script {
@@ -1658,6 +1741,7 @@ mod tests {
                 replies: Mutex::new(replies),
                 asked: Mutex::default(),
                 context: 8192,
+                large: false,
             }
         }
     }
@@ -1677,6 +1761,10 @@ mod tests {
 
         fn context(&self) -> usize {
             self.context
+        }
+
+        fn is_large(&self) -> bool {
+            self.large
         }
     }
 
@@ -1869,6 +1957,48 @@ mod tests {
             &mut Someone::default(),
         );
         assert!(finished.confirmed);
+
+        // A model that says nothing after that does not leave the user without the result.
+        let mut replies = vec![
+            program("1 + 2 + 3"),
+            says("Answer: 6"),
+            says("3 sisters and 2 brothers.\nAnswer: 5"),
+            program("2 + 3"),
+            says("Answer: 5"),
+        ];
+        replies.extend((0..6).map(|_| says("")));
+        let mut messages = asks(&format!("{request} End with a line \"Answer: \"."));
+        let finished = work(
+            &Script::new(replies),
+            &with_skills(),
+            &mut messages,
+            &mut Someone::default(),
+        );
+        assert_eq!(finished.text, "Answer: 5");
+        assert_eq!(messages.last().unwrap()["content"], "Answer: 5");
+    }
+
+    #[test]
+    fn a_settled_result_comes_after_the_files() {
+        let call = |id: &str| {
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "function":
+                {"name": "run_code", "arguments": "{}"}}]})
+        };
+        let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": "80 rows"});
+        let look = format!("{}1", first::LOOK);
+        let messages = [
+            json!({"role": "user", "content": "How many chairs?", "files": ["orders.csv"]}),
+            call(&look),
+            result(&look),
+            call("c1"),
+            result("c1"),
+            json!({"role": "assistant", "content": "15"}),
+            opinion::note("6"),
+        ];
+        let (kept, _) = without_failures(&messages);
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept[0]["content"], "How many chairs?");
+        assert!(text_of(&kept[3]).contains("both gave: 6"));
     }
 
     #[test]
@@ -2188,6 +2318,52 @@ mod tests {
         };
         assert!(system(9216).is_some_and(|length| length > 500));
         assert_eq!(system(3072), None);
+    }
+
+    #[test]
+    fn sentences_that_a_table_contradicts_are_written_again() {
+        let tools = Toolbox::new(Sandbox::Here);
+        let table = "| Item | Sep | Oct |\n|---|---|---|\n| Rye | 10 | 12 |\n| Bun | 9 | 13 |\n\n";
+        let answer = |end: &str| {
+            format!("{table}Bun grew most, from 9 to 13, and sold more than rye in {end} of this year already.")
+        };
+        for large in [true, false] {
+            let mut script = Script::new(vec![
+                says(&answer("September")),
+                says("| Words | Numbers | Verdict |\n|---|---|---|\n| \"in September\" | 9, 10 | wrong: in October |"),
+                says(&answer("October")),
+                says("| Words | Numbers | Verdict |\n|---|---|---|\n| \"in October\" | 13, 12 | fits |"),
+            ]);
+            script.large = large;
+            let mut messages = asks(&format!("What stands out here?\n\n{table}"));
+            let finished = work(&script, &tools, &mut messages, &mut Someone::default());
+            let right = if large { "October" } else { "September" };
+            assert_eq!(finished.text, answer(right));
+            assert!(finished.doubts.is_empty(), "{:?}", finished.doubts);
+        }
+    }
+
+    #[test]
+    fn what_is_read_ahead_is_what_new_conversations_begin_with() {
+        let mut tools = Toolbox::new(Sandbox::Here);
+        (tools.page, tools.helpers) = (true, true);
+        let wishes = json!({"role": "system", "content": "Answer in verse."});
+        let ahead = Script::new(vec![says(""), says("")]);
+        let options = Options::default();
+        let given = [wishes.clone()];
+        read_ahead(&ahead, &tools, &given, &options, &|_| true).unwrap();
+        let ahead = ahead.asked.into_inner().unwrap();
+        assert_eq!(ahead.len(), 2);
+        for (at, request) in ["Who are you?", "Compare all of them"].iter().enumerate() {
+            let script = Script::new(vec![says("I am Loki."), says("I am Loki.")]);
+            let mut messages = asks(request);
+            messages.insert(0, wishes.clone());
+            assert_eq!(wants_helpers(&messages), at == 1);
+            work(&script, &tools, &mut messages, &mut Someone::default());
+            assert_eq!(script.asked.lock().unwrap()[0][0], ahead[at][0]);
+        }
+        let none = Script::new(Vec::new());
+        read_ahead(&none, &tools, &given, &options, &|_| false).unwrap();
     }
 
     #[test]

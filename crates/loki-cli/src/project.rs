@@ -83,7 +83,7 @@ pub fn run(args: &ProjectArgs) -> Result<()> {
     if !project.is_one() {
         bail!(
             "{} is no project. Name the folder of one with -C.",
-            project.root().display()
+            loki::agent::plain_path(project.root())
         );
     }
     let text = match &args.what {

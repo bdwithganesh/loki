@@ -182,6 +182,10 @@ pub struct AgentRequest {
     listener: Option<String>,
     #[serde(default)]
     run: String,
+    /// Only read what a new chat with these choices begins with, so that its first answer
+    /// comes sooner. This is done if the server has nothing else to do.
+    #[serde(default)]
+    ahead: bool,
 }
 
 fn yes() -> bool {
@@ -191,7 +195,15 @@ fn yes() -> bool {
 /// The tools for a request.
 fn toolbox(state: &AppState, body: &AgentRequest) -> Result<Toolbox, String> {
     let config = &state.config().agent;
+    let folder = match (&body.chat, &config.chats) {
+        // This is about the tools only: the folder of a chat is made when somebody asks.
+        (Some(_), Some(chats)) if body.ahead && config.workspace.is_none() => {
+            Folder::create(chats).ok()
+        }
+        _ => None,
+    };
     let folder = match &body.chat {
+        _ if folder.is_some() => folder,
         Some(chat) => config.folder(chat, true)?,
         None if config.workspace.is_some() => config.folder("", true)?,
         None => None,
@@ -316,7 +328,8 @@ pub async fn agent(
         Ok(body) => body,
         Err(rejection) => return json_rejection_response(rejection, false, &rid),
     };
-    if body.messages.is_empty() || !body.messages.iter().all(Value::is_object) {
+    let empty = body.messages.is_empty() && !body.ahead;
+    if empty || !body.messages.iter().all(Value::is_object) {
         return bad_request(
             "invalid_messages",
             "'messages' must be a list of messages.",
@@ -354,6 +367,18 @@ pub async fn agent(
     let model = EngineModel::new(engine, stop.clone())
         .with_sampling(body.sampling)
         .within(state.clone(), new_id("agent-"));
+    if body.ahead {
+        let begins = read_ahead(state, model, tools, body.messages, options, stop);
+        let status = if begins {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::NO_CONTENT
+        };
+        return status.into_response();
+    }
+    state.make_way(Some(
+        body.helpers && loki_agent::wants_helpers(&body.messages),
+    ));
     // Where the events go: to a listener, or into the answer to this request.
     let (events, received, home) = match &body.listener {
         Some(listener) => match state.listeners().start(listener, &body.run, &stop) {
@@ -412,6 +437,36 @@ pub async fn agent(
     }
 }
 
+/// See [`AgentRequest::ahead`]. Tells whether it is done.
+fn read_ahead(
+    state: AppState,
+    model: EngineModel,
+    tools: Toolbox,
+    messages: Vec<Value>,
+    options: Options,
+    stop: Stop,
+) -> bool {
+    if !state.is_idle() {
+        return false;
+    }
+    let home = state.listeners().start_alone(&stop);
+    tokio::task::spawn_blocking(move || {
+        let go_on = |helpers| {
+            state.note_ahead(Some((helpers, stop.clone())));
+            // This one is a run as well.
+            !stop.stopped() && state.waiting_requests() == 0 && state.listeners().runs() <= 1
+        };
+        let work = || loki_agent::read_ahead(&model, &tools, &messages, &options, &go_on);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        state.note_ahead(None);
+        state.listeners().end(&home, "");
+        if let Ok(Err(ModelError::Other(error))) = result {
+            tracing::warn!("reading ahead failed: {error}");
+        }
+    });
+    true
+}
+
 /// The events of a channel as an answer. `guard` is dropped with it.
 fn stream<G: Send + Unpin + 'static>(mut received: Receiver<Value>, guard: G) -> Response {
     sse_response(futures_util::stream::poll_fn(move |context| {
@@ -466,7 +521,7 @@ pub async fn about(State(state): State<AppState>) -> Response {
         .collect();
     Json(json!({
         "files": has_files,
-        "workspace": config.workspace.as_ref().map(|path| path.display().to_string()),
+        "workspace": config.workspace.as_deref().map(loki_agent::plain_path),
         "search": config.search.name(),
         "skills": skills,
     }))

@@ -211,10 +211,10 @@ main > header h1 { flex: 1; min-width: 0; margin: 0; font: 400 1rem/1.5 var(--la
 .doubts h3 { font-size: 1rem; }
 .checked { margin: .8rem 0 0; color: var(--quiet); font-size: .94rem; }
 .doubts ul { margin: .15rem 0 0; padding-left: 1.1rem; font-size: .94rem; overflow-wrap: anywhere; }
-.asking { margin: .4rem 0 1rem; padding: .9rem 1.1rem; border: 1px solid var(--accent); border-radius: .6rem; background: var(--raised); }
-.asking pre { max-height: 18rem; margin: .5rem 0 .8rem; overflow: auto; }
-.asking div { display: flex; flex-wrap: wrap; gap: .3rem .5rem; }
-.asking button:not(.main) { padding: .42rem .7rem; }
+.permission { margin: .4rem 0 1rem; padding: .9rem 1.1rem; border: 1px solid var(--accent); border-radius: .6rem; background: var(--raised); }
+.permission pre { max-height: 18rem; margin: .5rem 0 .8rem; overflow: auto; }
+.permission div { display: flex; flex-wrap: wrap; gap: .3rem .5rem; }
+.permission button:not(.main) { padding: .42rem .7rem; }
 
 .answer { overflow-wrap: anywhere; }
 .answer > :first-child { margin-top: 0; }
@@ -230,7 +230,7 @@ main > header h1 { flex: 1; min-width: 0; margin: 0; font: 400 1rem/1.5 var(--la
 .answer blockquote { padding-left: 1rem; border-left: 3px solid var(--line); color: var(--quiet); }
 .answer hr { margin: 1.4rem 0; border: 0; border-top: 1px solid var(--line); }
 .answer a { color: inherit; text-decoration-color: var(--accent); text-underline-offset: .2em; }
-.answer .table { overflow-x: auto; }
+.answer .table { overflow-x: auto; overflow-wrap: break-word; }
 .answer table { border-collapse: collapse; font-size: .95rem; }
 .answer th, .answer td { padding: .38rem 1.1rem .38rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 .answer th { font-family: var(--label); font-weight: 600; }
@@ -296,7 +296,7 @@ code { font: 400 .9em/1.5 var(--code); font-variant-ligatures: none; }
 #desk-edge:hover, .sizing #desk-edge { background: var(--accent); }
 .sizing iframe { pointer-events: none; }
 #desk header { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .3rem; padding: .7rem .9rem .6rem; }
-#desk #desk-file { flex: 1 1 8rem; min-width: 0; color: var(--ink); }
+#desk #desk-file { flex: 1 1 8rem; min-width: 0; max-width: none; color: var(--ink); }
 #desk-close { display: flex; padding: .4rem; border-radius: .4rem; }
 #desk-close:hover { background: var(--over); }
 #stage { flex: 1; min-height: 0; overflow: auto; padding: 0 1.1rem 1.1rem; }

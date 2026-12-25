@@ -289,6 +289,21 @@ function bodyFor(chat, turn, index, decided) {
   return body;
 }
 
+let readBefore = "";
+
+/** Let the server read what a new chat begins with, once for each choice of tools. */
+function readAhead() {
+  if (!server.ready || jobs.size) return;
+  const chat = newChat();
+  const body = { ...bodyFor(chat, { question: {} }, -1, {}), ahead: true };
+  const what = JSON.stringify({ ...body, chat: "", today: "", model: server.name });
+  if (what === readBefore) return;
+  readBefore = what;
+  const again = () => (readBefore = "");
+  // It has other things to do: perhaps before the next chat.
+  send("POST", "v1/agent", body).then((response) => response.status === 202 || again(), again);
+}
+
 function takeEvent(job, event) {
   const { chat, turn } = job;
   switch (event.type) {
@@ -393,7 +408,13 @@ function tellOf(chat, turn) {
   }
 }
 
-const seconds = (ms) => (ms < 9950 ? `${(ms / 1000).toFixed(1)} s` : ms < 90000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`);
+function seconds(ms) {
+  if (ms < 9950) return `${(ms / 1000).toFixed(1)} s`;
+  const whole = Math.round(ms / 1000);
+  if (whole < 60) return `${whole} s`;
+  const rest = whole % 60;
+  return whole < 600 && rest ? `${Math.floor(whole / 60)} min ${rest} s` : `${Math.round(whole / 60)} min`;
+}
 
 /** What an agent is doing now, in a few words. */
 function doingOf(chat) {

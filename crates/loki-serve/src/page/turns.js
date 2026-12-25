@@ -184,7 +184,7 @@ function turnNode(chat, index) {
   const made = el("div", { className: "made" });
   const doubts = el("div", { className: "doubts", hidden: true });
   const checked = el("p", { className: "checked", hidden: true }, "Solved again in another way, with the same result.");
-  const asking = el("div", { className: "asking", hidden: true });
+  const asking = el("div", { className: "permission", hidden: true });
   const problem = el("p", { className: "problem", hidden: true });
   problem.setAttribute("role", "alert");
   const side = el("div", { className: "side" });

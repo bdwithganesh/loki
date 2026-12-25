@@ -6,6 +6,7 @@ pub mod agent;
 pub mod common;
 pub mod compat;
 mod control;
+mod gemini;
 mod guard;
 mod memory;
 pub mod messages;
@@ -93,6 +94,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/memory/{name}/{id}", delete(control::forget_one))
         .route("/v1/messages/count_tokens", post(messages::count_tokens))
+        .route("/v1beta/models", get(gemini::models))
+        .route(
+            "/v1beta/models/{model}",
+            get(gemini::model).post(gemini::call),
+        )
         // Doubled `/v1/v1/...` aliases for clients that append `/v1` to an
         // OpenAI-style base URL.
         .route("/v1/v1/chat/completions", post(openai::chat_completions))
@@ -729,6 +735,7 @@ mod tests {
         };
         assert!(state.is_authorized(&make(&[("authorization", "Bearer secret")])));
         assert!(state.is_authorized(&make(&[("x-api-key", "secret")])));
+        assert!(state.is_authorized(&make(&[("x-goog-api-key", "secret")])));
         assert!(!state.is_authorized(&make(&[("authorization", "Bearer wrong")])));
         assert!(!state.is_authorized(&make(&[])));
     }
@@ -1102,6 +1109,32 @@ mod tests {
         let (status, ..) = ask("POST", "/v1/agent", r#"{"messages": []}"#).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
+        // What a new chat begins with is read before it, but only if nothing else is done.
+        let ahead = r#"{"messages": [], "ahead": true, "chat": "two"}"#;
+        let busy = state.listeners().start_alone(&agent::Stop::new());
+        let (status, ..) = ask("POST", "/v1/agent", ahead).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        state.listeners().end(&busy, "");
+        let (status, ..) = ask("POST", "/v1/agent", ahead).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        for _ in 0..200 {
+            if state.is_idle() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(state.is_idle() && !root.join("chats").join("two").exists());
+        let (one, other) = (agent::Stop::new(), agent::Stop::new());
+        state.note_ahead(Some((false, one.clone())));
+        state.make_way(Some(false));
+        assert!(!one.stopped());
+        state.make_way(Some(true));
+        assert!(one.stopped());
+        state.note_ahead(Some((false, other.clone())));
+        state.make_way(None);
+        assert!(other.stopped());
+        state.note_ahead(None);
+
         let note = r#"{"text": "The user likes tea."}"#;
         for is_new in [true, false] {
             let (status, .., kept) = ask("POST", "/v1/memory/chats", note).await;
@@ -1125,6 +1158,125 @@ mod tests {
         let (.., gone) = ask("DELETE", files, "").await;
         assert_eq!(gone["deleted"], true);
         assert!(!root.join("chats/one").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_model_and_the_skills_can_be_changed_while_the_server_runs() {
+        use loki_engine::{Device, Engine, EngineOptions, GpuLayers};
+        let root = std::env::temp_dir().join(format!("loki-serve-change-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny.gguf");
+        write_tiny_serve_model(&model);
+        // The same without the end of its weights.
+        let whole = std::fs::read(&model).unwrap();
+        std::fs::write(root.join("broken.gguf"), &whole[..whole.len() - 64]).unwrap();
+        let options = EngineOptions {
+            context_size: Some(64),
+            device: Device::Cpu,
+            gpu_layers: GpuLayers::Fixed(0),
+            ..EngineOptions::default()
+        };
+        let state = AppState::new(ServerConfig {
+            models_dir: Some(root.clone()),
+            settings_file: Some(root.join("server.json")),
+            context_size: Some(64),
+            gpu_layers: GpuLayers::Fixed(0),
+            agent: agent::AgentConfig {
+                skills: vec![root.join("skills")],
+                ..agent::AgentConfig::default()
+            },
+            ..config_for_test(&model, Device::Cpu)
+        });
+        state.set_engine(Engine::load(&model, options).unwrap());
+        let app = router(state.clone());
+        let ask = |method: &str, path: &str, body: Value| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path.to_owned())
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = &app;
+            async move {
+                let (status, _, body) = call(app, request).await;
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+                )
+            }
+        };
+        let settled = || async {
+            for _ in 0..600 {
+                let (_, about) = ask("GET", "/v1/server", Value::Null).await;
+                if about["changing"] == false {
+                    return about;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("the model is not there after 12 seconds");
+        };
+
+        let (status, answer) = ask(
+            "POST",
+            "/v1/server",
+            serde_json::json!({"choices": {"context": 512, "device": "cpu"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        let about = settled().await;
+        assert_eq!(about["now"]["context"], 512, "{about}");
+        let kept = std::fs::read_to_string(root.join("server.json")).unwrap();
+        assert!(kept.contains("512"), "{kept}");
+
+        // One that cannot be loaded leaves the other in its place.
+        let ids: Vec<&str> = about["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|model| model["id"].as_str())
+            .collect();
+        let broken = ids.iter().find(|id| id.contains("broken")).expect("listed");
+
+        let body = serde_json::json!({"model": broken});
+        ask("POST", "/v1/server", body).await;
+        let about = settled().await;
+        assert_eq!(about["ready"], true);
+        assert!(about["problem"].is_string(), "{about}");
+        assert_eq!(about["now"]["context"], 512, "{about}");
+
+        for body in [
+            serde_json::json!({"model": "no such model"}),
+            serde_json::json!({"choices": {"device": "abacus"}}),
+        ] {
+            let (status, answer) = ask("POST", "/v1/server", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        }
+
+        let skill = serde_json::json!({"description": "Writes a haiku", "body": "Three lines."});
+        for (name, expected) in [
+            ("haiku", StatusCode::OK),
+            ("Hai Ku", StatusCode::BAD_REQUEST),
+            ("..", StatusCode::BAD_REQUEST),
+        ] {
+            let path = format!(
+                "/v1/skills/{}",
+                name.replace(' ', "%20").replace('.', "%2E")
+            );
+            let (status, answer) = ask("PUT", &path, skill.clone()).await;
+            assert_eq!(status, expected, "{name}: {answer}");
+        }
+        let (_, all) = ask("GET", "/v1/skills", Value::Null).await;
+        assert!(all.to_string().contains("Writes a haiku"), "{all}");
+        for expected in [StatusCode::OK, StatusCode::BAD_REQUEST] {
+            let (status, _) = ask("DELETE", "/v1/skills/haiku", Value::Null).await;
+            assert_eq!(status, expected);
+        }
+
+        let stop = serde_json::json!({"listener": "nobody", "run": "1"});
+        let (_, stopped) = ask("POST", "/v1/agent/stop", stop).await;
+        assert_eq!(stopped["stopped"], false);
+        drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
 

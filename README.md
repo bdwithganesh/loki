@@ -14,11 +14,11 @@ One program, written in Rust. No Python, no CUDA toolkit, no cloud.
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange?style=flat-square)](Cargo.toml)
 
-[Start](#start) · [Speed](#speed) · [Your hardware](#what-runs-on-your-hardware) · [Models](#models) · [API](#use-it-from-your-programs) · [Limits](#limits) · [Docs](#documentation)
+[Start](#start) · [Agents](#agents-that-check-their-work) · [Coding tools](#coding-tools-with-a-local-model) · [Speed](#speed) · [Your hardware](#what-runs-on-your-hardware) · [Models](#models) · [API](#use-it-from-your-programs) · [Limits](#limits) · [Docs](#documentation)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/chat-dark.png">
-  <img src="assets/chat-light.png" alt="The chat page of Loki: Qwen4-35B-A3B answers with Rust code at 155 tokens per second" width="860">
+  <img src="assets/chat-light.png" alt="The chat page of Loki: Qwen4-35B-A3B has added up a table of 468 sales by item and month, says what grew most, and shows the bar chart that it drew beside the chat" width="860">
 </picture>
 
 </div>
@@ -27,6 +27,10 @@ Loki loads GGUF, SafeTensors and PyTorch models and answers through a chat page 
 browser, the command line, or an API that OpenAI and Anthropic clients understand. It uses
 the graphics card, the processor, main memory and the SSD together, so a 35B model answers
 at 157 tokens/s on a 16 GB card, and models of 150 to 200 GB still run on a desktop.
+
+Around the model there is what makes a small one useful: tools to calculate, read and make
+things, checks against made-up answers, a memory across chats and projects, and a cache on the
+disk, so that nothing long is read twice.
 
 ## Start
 
@@ -61,10 +65,49 @@ loki doctor                                      # what your computer has, and w
 loki run qwen3-0.6b "Why is the sky blue?"       # one answer in the terminal
 loki run model.gguf "What is this?" --mmproj vision.gguf --image photo.png
 loki bench model.gguf --prompt-tokens 1500       # measure your own speed
+loki agent model.gguf "Why does the test fail?" --folder .    # with tools, in the terminal
+loki project search "where is the queue limited"              # knows your code, without a model
 ```
 
 A model is a file, a folder, a Hugging Face repository like `owner/name:Q4_K_M`, or a name
 from `loki models`. Loki chooses the device, the memory split and the context by itself.
+
+## Agents that check their work
+
+The chat page and `loki agent` give every model tools, instructions for the kind of work, and
+checks. Numbers are computed by a program instead of guessed. Files, links, quotations and code
+in an answer are compared with what was really read, and what has no support is named.
+
+`loki quality MODEL` measures what that changes: the same tasks, with the model alone and with
+the agent, and a program that knows the right answers.
+
+| Model, without thinking | Tasks | Alone | With the agent |
+|---|---|---:|---:|
+| Qwen3-0.6B Q4_K_M | 50, of kinds known while building it | 26 % | 58 % |
+| Qwen3-8B Q4_K_M | 40, of kinds known while building it | 68 % | 92 % |
+| Qwen3-8B Q4_K_M | 40, of other kinds | 62 % | 82 % |
+
+The last line is the honest one for new work. The checks find many mistakes, not all: what a
+model knows by heart can still be wrong.
+
+Twenty agents and more can work at the same time (`--slots 20`): an 8B model then writes 437
+tokens/s for all of them together. In a folder that you name, agents read, change and run things,
+and ask you before every change. [`docs/AGENT.md`](docs/AGENT.md) describes all of it.
+
+## Coding tools with a local model
+
+`loki launch` followed by the name of your coding tool starts it with a model on this computer.
+Address, context and project tools are set for this one start, and its own settings stay as they
+are. Twelve of the common ones were tested with real tasks;
+[`docs/CODING_TOOLS.md`](docs/CODING_TOOLS.md) lists them.
+
+- **What was read stays read.** The first request of such a tool has 9,000 to 15,000 tokens. The
+  largest one took 56.9 s, and 1.6 s when it came again after a restart of Loki.
+- **The project is known.** A map of files and definitions, a search, and a memory of what was
+  asked, changed and decided, whichever tool did it. A tree with 8.9 million lines is mapped in
+  about a second once it was seen.
+- **Names are checked.** `loki project check` finds files, functions and line numbers in an answer
+  that do not exist.
 
 ## Speed
 
@@ -153,7 +196,10 @@ print(answer.choices[0].message.content)
 | Endpoint | For |
 |---|---|
 | `POST /v1/chat/completions`, `/v1/completions` | OpenAI clients: streaming, tools, images, JSON schemas, log probabilities |
+| `POST /v1/responses` | newer OpenAI clients: streaming, tools, images |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic clients: streaming, tools, images, thinking |
+| `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent` | Gemini clients: streaming, tools, images, thinking |
+| `POST /v1/agent` | the agent with its tools, memory and checks, as events |
 | `GET /health`, `/metrics`, `/v1/load` | monitoring |
 
 The server only listens on your own computer. To share it, choose an address and a key:
@@ -175,6 +221,8 @@ The server only listens on your own computer. To share it, choose an address and
 - **Next-token prediction and speculation.** Qwen4 drafts tokens with its own prediction
   block. Other models can use a draft model or the text of the prompt. The answers are the
   same with and without it.
+- **Nothing long is read twice.** What the model has read is kept in memory and on the disk. The
+  next chat that begins alike goes on from there, also after a restart, with the same answers.
 - **Structured output.** JSON schemas are enforced while the model writes, not checked
   afterwards.
 
@@ -188,7 +236,7 @@ The server only listens on your own computer. To share it, choose an address and
 - Loki uses one GPU. Several cards in one computer are not combined.
 - Llama, Mistral, Qwen2 and Qwen3 have a cache of a fixed size. It is as long as fits into
   spare memory and at least 8192 tokens, if the model was trained for that.
-- Audio and video input are not supported.
+- No audio. Of a video the chat page gives single pictures to a model that can see.
 - Loki is younger than 1.0. Options may still change; the [changelog](CHANGELOG.md) lists what did.
 
 
@@ -196,6 +244,8 @@ The server only listens on your own computer. To share it, choose an address and
 
 | | |
 |---|---|
+| [Agents](docs/AGENT.md) | tools, skills, checks, memory, many at once, and how much they help |
+| [Coding tools](docs/CODING_TOOLS.md) | starting them with a local model, project knowledge, the cache |
 | [Reference](docs/REFERENCE.md) | every command, option and endpoint |
 | [Performance](docs/PERFORMANCE.md) | measurements, method, bounds, what made Loki faster |
 | [Long contexts](docs/LONG_CONTEXT.md) | how the cache grows, memory for a million tokens |

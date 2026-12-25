@@ -7,7 +7,8 @@
 - A new chat page with agents that use tools: calculate, read and search files, make pages, pictures and
   videos, and look things up on the web. Twenty and more can work at the same time. The model and how
   it is loaded can be changed there.
-- Answers are compared with what was read and computed, and what has no support is named. Twelve
+- Answers are compared with what was read and computed, and what has no support is named. Large models
+  proofread the sentences around their tables. Twelve
   skills hold instructions for kinds of work, and you can write your own.
 - `loki agent` does the same in the terminal, `POST /v1/agent` for programs, and `loki quality` measures
   how much it helps a model.
@@ -16,19 +17,34 @@
 
 ### Coding tools
 
-- `loki launch claude`, `codex`, `opencode`, `qwen`, `copilot`, `crush`, `pi` and others start with the
-  model of this computer.
+- `loki launch claude`, `codex`, `gemini`, `opencode`, `qwen`, `copilot`, `crush`, `cline`, `kilo`, `pi`,
+  `goose`, `aider` and others start with the model of this computer.
 - `loki project` and `loki mcp` know a project of any size: a map, a search, a memory of what was
   changed and why, and a check for files and functions that do not exist. See
   [`docs/CODING_TOOLS.md`](docs/CODING_TOOLS.md).
-- The OpenAI Responses interface.
+- The OpenAI Responses interface and that of Gemini.
 
 ### Speed
 
 - What was read once is kept in memory and on the disk, and is not read again after a restart or in
   another conversation that begins alike. A long conversation that is changed further up goes on from
   the last place before the change.
+- Conversations with images are kept as well. Before, every request with an image in it read the whole
+  conversation again.
+- The page lets the server read the instructions of the agent when it is opened. With Qwen4-35B the
+  first step of a first chat took 5.9 s instead of 13.1 s.
 - Twenty conversations with an 8B model get 437 tokens per second together, instead of 107 for one.
+
+### Corrected
+
+- Qwen4-35B on the GPU could end an answer with the error "batch dispatch budget exceeded", mostly
+  after an earlier answer had been cut off.
+- An answer ended after 512 tokens if the client named no limit. Now it may have 32,768.
+- Errors while an answer is streamed are written into the log of the server.
+- If the GPU refused memory to one conversation while another one was getting some, the other one
+  could be told of the error, and the first went on without its memory.
+- Drawings that are wider than the panel beside the chat were cut off, and numbers in tables could
+  break in the middle.
 
 ## 0.1.0
 

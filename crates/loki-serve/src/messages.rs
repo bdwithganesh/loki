@@ -530,7 +530,7 @@ fn prepare_prompt(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPro
 
 fn build_sampling(req: &MessagesRequest) -> Result<SamplingParams, EngineError> {
     let max = match req.max_tokens {
-        None => 512i64,
+        None => crate::common::LONGEST_ANSWER,
         Some(v) if v <= 0 => {
             return Err(EngineError::InvalidSampling(
                 "max_tokens must be greater than 0".to_string(),
@@ -994,6 +994,7 @@ pub async fn messages(
         logit_bias: Vec::new(),
         logprobs: None,
     };
+    state.make_way(None);
     let Ok(permit) = state.acquire_slot_permit().await else {
         return crate::state::busy_response(true, &rid);
     };
@@ -1156,7 +1157,7 @@ mod tests {
     #[test]
     fn sampling_budget_validation() {
         let mut req = MessagesRequest::default();
-        assert_eq!(build_sampling(&req).unwrap().max_tokens, 512);
+        assert_eq!(build_sampling(&req).unwrap().max_tokens, 32_768);
         req.max_tokens = Some(0);
         assert!(build_sampling(&req).is_err());
         req.max_tokens = Some(64);

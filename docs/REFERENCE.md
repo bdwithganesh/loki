@@ -1323,6 +1323,7 @@ curl http://127.0.0.1:8080/completion \
 | `POST /v1/completions` | OpenAI legacy completions (`echo`, stop, legacy `logprobs`, `logit_bias`, SSE) |
 | `POST /completion`, `/completions` | llama.cpp native completion (string or token prompt, SSE) |
 | `POST /v1/messages` | Anthropic Messages (text/thinking/image blocks, SSE, stop sequences); image blocks accept base64/url data URLs or local paths when the model has a vision tower |
+| `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens` | Gemini API: text, images, function calls, JSON schemas, thoughts. Every model name is answered by the loaded model. The key may be in `x-goog-api-key`. Tools that run on servers of Google, such as `googleSearch`, are refused |
 | `POST /v1/responses` | OpenAI Responses, JSON or SSE: text, images, reasoning, function and custom tools. The latest conversations are kept in memory for `previous_response_id`, unless `store` is false |
 | `POST /v1/messages/count_tokens` | token count of the rendered Anthropic prompt |
 | `POST /tokenize`, `POST /detokenize` | tokenizer in llama.cpp shape |
@@ -1335,8 +1336,9 @@ know counts as the next higher one, and an effort is ignored when thinking is of
 
 Every `/v1/...` path also answers under a doubled `/v1/v1/...` prefix for clients that append
 `/v1` to an OpenAI-style base URL. Responses carry `x-request-id`; Anthropic endpoints also carry
-`request-id`. `Authorization: Bearer <key>` and `x-api-key: <key>` are accepted when `--api-key`
-is configured. Malformed JSON returns `400 invalid_json` in the endpoint's error envelope;
+`request-id`. `Authorization: Bearer <key>`, `x-api-key: <key>` and `x-goog-api-key: <key>` are
+accepted when `--api-key` is configured. Without a limit from the client an answer in a conversation
+may have 32,768 tokens. Malformed JSON returns `400 invalid_json` in the endpoint's error envelope;
 oversized bodies (over Axum's 2 MiB JSON limit) return `413 payload_too_large` (Anthropic
 `request_too_large`) and missing/wrong `Content-Type` returns `415 unsupported_media_type`.
 Request admission is bounded by a slot semaphore matching `--max-slots` so excess requests wait
@@ -1388,6 +1390,7 @@ The server keeps nothing: send all `messages` of the conversation (as for
 | `approved`, `denied` | Ids of calls that the user has agreed to, or not. |
 | `steps`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `reasoning_effort` | Limits and sampling. |
 | `listener`, `run` | Send the events to a listener instead, see below. |
+| `ahead` | Only read what a new conversation with these choices begins with, so that its first answer comes sooner. `messages` may be empty. The answer is 202, or 204 if the server has other things to do. |
 
 The answer is a stream of `data: {"type": ...}`: `thought`, `text`, `skill`, `project`, `memory`,
 `today`, `call`, `result`, `message` (add it to the conversation), `usage`, `checking`, `helper`, and at the

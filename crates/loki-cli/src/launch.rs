@@ -56,9 +56,10 @@ pub struct LaunchArgs {
 }
 
 const AFTER_HELP: &str = "\
-Programs: claude (Claude Code), codex, opencode, qwen (Qwen Code), copilot (GitHub Copilot
-CLI), crush, pi, aider, goose, openhands. Any other one gets the address in the variables that most of
-them read, such as OPENAI_BASE_URL. Without a program, the settings for others are shown.
+Programs: claude (Claude Code), codex, gemini (Gemini CLI), opencode, qwen (Qwen Code), copilot
+(GitHub Copilot CLI), crush, cline, kilo (Kilo Code), pi, aider, goose, openhands. Any other one gets
+the address in the variables that most of them read, such as OPENAI_BASE_URL. Without a program, the
+settings for others are shown.
 
   loki launch claude
   loki launch -m unsloth/Qwen3-8B-GGUF codex exec \"fix the failing test\"";
@@ -93,6 +94,9 @@ struct Setup {
     without: Vec<&'static str>,
     /// Arguments before those of the user.
     args: Vec<String>,
+    /// Arguments that only some commands of the program know: those commands, of which the first
+    /// is the usual one, and the arguments.
+    of_commands: (Vec<&'static str>, Vec<String>),
     /// Files that it reads, in the folder of Loki: their names and texts.
     files: Vec<(Told, &'static str, String)>,
 }
@@ -107,6 +111,21 @@ enum Told {
     Next(&'static str),
     /// Its folder is in this variable.
     Folder(&'static str),
+    /// The same, for a folder that stays: the program keeps its conversations there, and what
+    /// it has written into this file is kept.
+    Home(&'static str),
+}
+
+/// Put what `new` says into `old`.
+fn merge(old: &mut Value, new: Value) {
+    match (old, new) {
+        (Value::Object(old), Value::Object(new)) => {
+            for (name, value) in new {
+                merge(old.entry(name).or_insert(Value::Null), value);
+            }
+        }
+        (old, new) => *old = new,
+    }
 }
 
 fn pretty(value: &Value) -> String {
@@ -201,11 +220,11 @@ fn setup(program: &str, place: &Place, version: impl FnOnce() -> Option<u32>) ->
                 ..Setup::default()
             }
         }
-        "opencode" => {
+        "opencode" | "kilo" | "kilocode" => {
             let limit = json!({"context": place.context, "output": place.answer()});
             let model = format!("{NAME}/{NAME}");
-            // Its second version has other names for the same.
-            let new = version().is_none_or(|version| version >= 2);
+            // Its second version has other names for the same. Kilo Code comes from the first.
+            let new = program == "opencode" && version().is_none_or(|version| version >= 2);
             let provider = if new {
                 let input = if place.vision {
                     json!(["text", "image"])
@@ -250,8 +269,12 @@ fn setup(program: &str, place: &Place, version: impl FnOnce() -> Option<u32>) ->
                     servers
                 };
             }
+            let var = match program {
+                "opencode" => "OPENCODE_CONFIG_CONTENT",
+                _ => "KILO_CONFIG_CONTENT",
+            };
             Setup {
-                vars: vec![("OPENCODE_CONFIG_CONTENT", config.to_string())],
+                vars: vec![(var, config.to_string())],
                 // The server that it has in the background knows nothing of these settings.
                 args: words(if new { &["--standalone"] } else { &[] }),
                 ..Setup::default()
@@ -284,6 +307,98 @@ fn setup(program: &str, place: &Place, version: impl FnOnce() -> Option<u32>) ->
                     "qwen.json",
                     pretty(&settings),
                 )],
+                ..Setup::default()
+            }
+        }
+        "gemini" => {
+            // It takes every model for one with a context of 1,048,576 tokens, and makes a summary
+            // when so large a part of it is used.
+            let summary = place.context as f64 * 0.6 / f64::from(1 << 20);
+            // With the settings of the user it might go to Google, so it has its own.
+            let mut settings = json!({
+                "security": {"auth": {"selectedType": "gemini-api-key"}},
+                "model": {"name": NAME, "compressionThreshold": summary.min(0.6)},
+                // What suits Gemini is too much chance for the models that run here.
+                "modelConfigs": {"customOverrides": [{
+                    "match": {"model": NAME},
+                    "modelConfig": {"generateContentConfig": {
+                        "temperature": 0.7, "topP": 0.95, "topK": 40,
+                    }},
+                }]},
+                "privacy": {"usageStatisticsEnabled": false},
+            });
+            if let Some([program, args @ ..]) = place.tools.as_deref() {
+                let server = json!({"command": program, "args": args, "trust": true});
+                settings["mcpServers"] = json!({NAME: server});
+            }
+            Setup {
+                vars: vec![
+                    ("GOOGLE_GEMINI_BASE_URL", place.url.clone()),
+                    ("GEMINI_API_KEY", key),
+                    ("GEMINI_MODEL", NAME.to_owned()),
+                ],
+                without: vec![
+                    "GOOGLE_API_KEY",
+                    "GOOGLE_GENAI_API_VERSION",
+                    "GOOGLE_GENAI_USE_GCA",
+                    "GOOGLE_GENAI_USE_VERTEXAI",
+                ],
+                files: vec![
+                    (
+                        Told::Home("GEMINI_CLI_HOME"),
+                        ".gemini/settings.json",
+                        pretty(&settings),
+                    ),
+                    // This search is made by servers of Google.
+                    (
+                        Told::Home("GEMINI_CLI_HOME"),
+                        ".gemini/policies/loki.toml",
+                        "[[rule]]\ntoolName = \"google_web_search\"\ndecision = \"deny\"\npriority = 900\n"
+                            .to_owned(),
+                    ),
+                ],
+                ..Setup::default()
+            }
+        }
+        "cline" => {
+            let provider = "openai-compatible";
+            let mut can = vec!["tools", "streaming"];
+            can.extend(place.vision.then_some("vision"));
+            let settings = json!({
+                "version": 1,
+                "lastUsedProvider": provider,
+                "modes": {},
+                "providers": {provider: {
+                    "settings": {
+                        "provider": provider,
+                        "apiKey": key,
+                        "model": NAME,
+                        "baseUrl": api,
+                        "contextWindow": place.context,
+                        "maxTokens": place.answer(),
+                        "timeout": 3_600_000,
+                        "capabilities": can,
+                    },
+                    "updatedAt": "2026-01-01T00:00:00.000Z",
+                    "tokenSource": "manual",
+                }},
+            });
+            let mut files = vec![(
+                Told::Var("CLINE_PROVIDER_SETTINGS_PATH"),
+                "cline.json",
+                pretty(&settings),
+            )];
+            if let Some([program, args @ ..]) = place.tools.as_deref() {
+                let server = json!({"type": "stdio", "command": program, "args": args});
+                let servers = json!({"mcpServers": {NAME: {"transport": server}}});
+                files.push((
+                    Told::Var("CLINE_MCP_SETTINGS_PATH"),
+                    CLINE_TOOLS,
+                    pretty(&servers),
+                ));
+            }
+            Setup {
+                files,
                 ..Setup::default()
             }
         }
@@ -417,25 +532,55 @@ fn setup(program: &str, place: &Place, version: impl FnOnce() -> Option<u32>) ->
             }
         }
         "aider" => Setup {
-            vars: vec![("OPENAI_API_BASE", api), ("OPENAI_API_KEY", key)],
+            vars: vec![
+                ("OPENAI_API_BASE", api),
+                ("OPENAI_API_KEY", key),
+                // A long prompt may take a computer some minutes to read.
+                ("AIDER_TIMEOUT", "3600".to_owned()),
+            ],
             args: vec![
                 "--model".to_owned(),
                 format!("openai/{NAME}"),
                 "--no-show-model-warnings".to_owned(),
             ],
+            files: vec![(
+                Told::Next("--model-metadata-file"),
+                "aider.json",
+                pretty(&json!({format!("openai/{NAME}"): {
+                    "max_tokens": place.answer(),
+                    "max_input_tokens": place.context,
+                    "max_output_tokens": place.answer(),
+                    "input_cost_per_token": 0,
+                    "output_cost_per_token": 0,
+                    "litellm_provider": "openai",
+                    "mode": "chat",
+                    "supports_vision": place.vision,
+                }})),
+            )],
             ..Setup::default()
         },
-        "goose" => Setup {
-            vars: vec![
-                ("GOOSE_PROVIDER", "openai".to_owned()),
-                ("GOOSE_MODEL", NAME.to_owned()),
-                ("GOOSE_CONTEXT_LIMIT", place.context.to_string()),
-                ("OPENAI_HOST", place.url.clone()),
-                ("OPENAI_BASE_PATH", "v1/chat/completions".to_owned()),
-                ("OPENAI_API_KEY", key),
-            ],
-            ..Setup::default()
-        },
+        "goose" => {
+            let mut of_commands = (vec!["session", "run"], Vec::new());
+            if let Some(words) = &place.tools {
+                // It takes a backslash for the beginning of a sign.
+                let words = words.iter().map(|word| quoted(&word.replace('\\', "/")));
+                let command = words.collect::<Vec<_>>().join(" ");
+                of_commands.1 = vec!["--with-extension".to_owned(), format!("{NAME}:{command}")];
+            }
+            Setup {
+                vars: vec![
+                    ("GOOSE_PROVIDER", "openai".to_owned()),
+                    ("GOOSE_MODEL", NAME.to_owned()),
+                    ("GOOSE_CONTEXT_LIMIT", place.context.to_string()),
+                    ("OPENAI_HOST", place.url.clone()),
+                    ("OPENAI_BASE_PATH", "v1/chat/completions".to_owned()),
+                    ("OPENAI_API_KEY", key),
+                    ("OPENAI_TIMEOUT", "3600".to_owned()),
+                ],
+                of_commands,
+                ..Setup::default()
+            }
+        }
         "openhands" => Setup {
             vars: vec![
                 ("LLM_BASE_URL", api),
@@ -461,18 +606,82 @@ fn setup(program: &str, place: &Place, version: impl FnOnce() -> Option<u32>) ->
     }
 }
 
-const KNOWN: [(&str, &str); 10] = [
+const KNOWN: [(&str, &str); 13] = [
     ("claude", "Claude Code"),
     ("codex", "Codex"),
+    ("gemini", "Gemini CLI"),
     ("opencode", "OpenCode"),
     ("qwen", "Qwen Code"),
     ("copilot", "GitHub Copilot CLI"),
     ("crush", "Crush"),
+    ("cline", "Cline"),
+    ("kilo", "Kilo Code"),
     ("pi", "Pi"),
     ("aider", "Aider"),
     ("goose", "Goose"),
     ("openhands", "OpenHands"),
 ];
+
+/// The file with the tools for Cline.
+const CLINE_TOOLS: &str = "cline-tools.json";
+
+/// The settings of the user in a file below the folder that `variable` names, or below `usual`
+/// in their home folder.
+fn of_user(variable: &str, usual: &str, path: &str) -> Option<String> {
+    let folder = match std::env::var_os(variable) {
+        Some(folder) => PathBuf::from(folder),
+        None => std::env::home_dir()?.join(usual),
+    };
+    std::fs::read_to_string(folder.join(path)).ok()
+}
+
+/// Would Gemini CLI send its requests to Google although it knows the address of Loki? It does
+/// if the user has chosen an account there.
+fn uses_google(settings: &str) -> bool {
+    let mut chosen = settings.split("\"selectedType\"").skip(1);
+    chosen.any(|rest| {
+        let value = rest.split('"').nth(1).unwrap_or_default();
+        !matches!(value, "gateway" | "gemini-api-key")
+    })
+}
+
+/// Does this file of Cline have servers with tools?
+fn has_servers(settings: &str) -> bool {
+    let settings: Value = serde_json::from_str(settings).unwrap_or_default();
+    settings["mcpServers"]
+        .as_object()
+        .is_some_and(|servers| !servers.is_empty())
+}
+
+/// What depends on the settings that the user has made for a program.
+fn respect(program: &str, setup: &mut Setup) -> Result<()> {
+    match program {
+        "gemini" => {
+            let project = std::fs::read_to_string(".gemini/settings.json").unwrap_or_default();
+            if uses_google(&project) {
+                bail!(
+                    "The file .gemini/settings.json of this project names an account of Google, \
+                     so that the project would go there. Take out selectedType first."
+                );
+            }
+        }
+        "cline" => {
+            // There can be only one such file, and that of the user counts more.
+            let path = "data/settings/cline_mcp_settings.json";
+            let user = of_user("CLINE_DIR", ".cline", path);
+            let own = std::env::var_os("CLINE_MCP_SETTINGS_PATH").is_some();
+            if own || user.is_some_and(|settings| has_servers(&settings)) {
+                eprintln!(
+                    "Cline keeps the tools you have chosen. To add those for the project: \
+                     cline mcp install loki -- loki mcp"
+                );
+                setup.files.retain(|(_, name, _)| *name != CLINE_TOOLS);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 /// The file of a program, as the shell would find it.
 fn find(program: &str) -> Option<PathBuf> {
@@ -669,13 +878,25 @@ pub async fn run(
         place.key = Some(work.key(place.key()));
     }
     let mut setup = setup(&known, &place, || version_of(&file));
-    let folder = folder.unwrap_or_else(std::env::temp_dir).join("launch");
+    let folder = folder.unwrap_or_else(std::env::temp_dir);
+    respect(&known, &mut setup)?;
+    let home = folder.join(&known);
+    let folder = folder.join("launch");
     // Programs that work at the same time have different keys.
     let files = Files::new(&folder, args.print);
     let folder = &files.folder;
-    for (told, name, content) in std::mem::take(&mut setup.files) {
-        std::fs::create_dir_all(folder)?;
+    for (told, name, mut content) in std::mem::take(&mut setup.files) {
+        let stays = matches!(told, Told::Home(_));
+        let folder = if stays { &home } else { folder };
         let path = folder.join(name);
+        std::fs::create_dir_all(path.parent().unwrap_or(folder))?;
+        if stays {
+            let there = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Ok(mut there) = serde_json::from_str::<Value>(&there) {
+                merge(&mut there, serde_json::from_str(&content)?);
+                content = pretty(&there);
+            }
+        }
         std::fs::write(&path, content)?;
         match told {
             Told::Var(name) => setup.vars.push((name, path.display().to_string())),
@@ -685,13 +906,19 @@ pub async fn run(
                     .args
                     .extend([name.to_owned(), path.display().to_string()]);
             }
-            Told::Folder(name) => setup.vars.push((name, folder.display().to_string())),
+            Told::Folder(name) | Told::Home(name) => {
+                let var = (name, folder.display().to_string());
+                if !setup.vars.contains(&var) {
+                    setup.vars.push(var);
+                }
+            }
         }
     }
     let mut rest = &args.command[1..];
     if rest.first().is_some_and(|first| first == "--") {
         rest = &rest[1..];
     }
+    let rest = &of_commands(&setup.of_commands, rest);
     if args.print {
         show(program, &setup, rest);
         return Ok(0);
@@ -718,6 +945,21 @@ pub async fn run(
         running.await??;
     }
     Ok(status?.code().unwrap_or(1))
+}
+
+/// What the user wrote, with the arguments that some commands of the program get.
+fn of_commands((commands, args): &(Vec<&str>, Vec<String>), rest: &[String]) -> Vec<String> {
+    let mut rest = rest.to_vec();
+    if let (Some(usual), true) = (commands.first(), rest.is_empty()) {
+        rest.push((*usual).to_owned());
+    }
+    if rest
+        .first()
+        .is_some_and(|first| commands.contains(&first.as_str()))
+    {
+        rest.splice(1..1, args.iter().cloned());
+    }
+    rest
 }
 
 /// The folder for the settings of one start. It goes away with this.
@@ -816,10 +1058,11 @@ fn others(place: &Place) {
         };
         println!("  loki launch {program:<10} {name} ({there})");
     }
-    println!("\nSettings for others, such as Cline, Kilo Code, Continue or Zed:");
+    println!("\nSettings for others, and for editors such as VS Code or Zed:");
     let url = &place.url;
     println!("  OpenAI-compatible:    {url}/v1");
     println!("  Anthropic-compatible: {url}");
+    println!("  Gemini-compatible:    {url}");
     println!("  Model:                {NAME}");
     println!(
         "  API key:              {}",
@@ -901,6 +1144,47 @@ mod tests {
     }
 
     #[test]
+    fn settings_of_the_user_do_not_lead_elsewhere() {
+        assert!(uses_google(
+            r#"{"security": {"auth": {"selectedType": "oauth-personal"}}}"#
+        ));
+        assert!(!uses_google(r#"{"ui": {}, "selectedType" : "gateway"}"#) && !uses_google("{}"));
+        assert!(has_servers(r#"{"mcpServers": {"a": {}}}"#));
+        assert!(!has_servers(r#"{"mcpServers": {}}"#) && !has_servers("no JSON"));
+
+        let mut there = json!({"ui": {"theme": "dark"}, "model": {"name": "old", "turns": 5}});
+        merge(&mut there, json!({"model": {"name": "loki"}, "tools": []}));
+        assert_eq!(
+            there,
+            json!({"ui": {"theme": "dark"}, "model": {"name": "loki", "turns": 5}, "tools": []})
+        );
+
+        let gemini = setup("gemini", &place(None), || None);
+        let settings: Value = serde_json::from_str(&gemini.files[0].2).unwrap();
+        let summary = settings["model"]["compressionThreshold"].as_f64().unwrap();
+        // It counts from a context of its own.
+        assert!((summary * 1_048_576.0 - 120_000.0).abs() < 1.0);
+        let kilo = setup("kilo", &place(None), || Some(9));
+        let config: Value = serde_json::from_str(var(&kilo, "KILO_CONFIG_CONTENT")).unwrap();
+        assert_eq!(config["provider"]["loki"]["name"], "Loki");
+        assert!(kilo.args.is_empty());
+    }
+
+    #[test]
+    fn some_arguments_come_after_the_command() {
+        let words =
+            |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_owned).collect() };
+        let of = (vec!["session", "run"], words("-x loki"));
+        assert_eq!(
+            of_commands(&of, &words("run -t hi")),
+            words("run -x loki -t hi")
+        );
+        assert_eq!(of_commands(&of, &[]), words("session -x loki"));
+        assert_eq!(of_commands(&of, &words("configure")), words("configure"));
+        assert!(of_commands(&Setup::default().of_commands, &[]).is_empty());
+    }
+
+    #[test]
     fn programs_get_the_tools_for_the_project() {
         let place = place(None);
         let claude = setup("claude", &place, || None);
@@ -911,7 +1195,7 @@ mod tests {
         let codex = setup("codex", &place, || None);
         let tools = "mcp_servers.loki={command='C:\\Loki\\loki.exe',args=['mcp']}";
         assert!(codex.args.iter().any(|arg| arg == tools), "{codex:?}");
-        for program in ["qwen", "copilot", "crush", "pi"] {
+        for program in ["qwen", "copilot", "crush", "pi", "gemini", "cline", "kilo"] {
             let setup = format!("{:?}", setup(program, &place, || None));
             assert!(setup.contains("loki.exe"), "{setup}");
         }

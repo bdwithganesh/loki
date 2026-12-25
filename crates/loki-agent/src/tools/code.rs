@@ -490,6 +490,11 @@ fn explain(error: &str, code: &str) -> String {
             "{error}\nThere are no modules, no network and no page here: only plain JavaScript, print(...), read(path), write(path, text) and files()."
         );
     }
+    if error.contains("is not defined") {
+        return format!(
+            "{error}\nEach program starts from nothing: what an earlier one has defined is gone. Define it here again."
+        );
+    }
     error.to_owned()
 }
 
@@ -662,7 +667,29 @@ fn mend(code: &str) -> String {
         };
         shorter = rest;
     }
+    let with_brackets = bracket_heads(code);
+    if with_brackets != *code && syntax_error(&with_brackets).is_none() {
+        return with_brackets;
+    }
     code.to_owned()
+}
+
+/// Models that write a lot of Python forget the brackets: `for r of rows {`.
+fn bracket_heads(code: &str) -> String {
+    let line = |line: &str| {
+        let (indent, rest) = line.split_at(line.len() - line.trim_start().len());
+        let word = ["for ", "if ", "while "]
+            .into_iter()
+            .find(|word| rest.starts_with(word));
+        let head = word.and_then(|word| rest[word.len()..].trim_end().strip_suffix('{'));
+        match (word, head.map(str::trim)) {
+            (Some(word), Some(head)) if !head.starts_with('(') => {
+                format!("{indent}{word}({head}) {{\n")
+            }
+            _ => line.to_owned(),
+        }
+    };
+    code.split_inclusive('\n').map(line).collect()
 }
 
 /// Write line breaks inside of texts in quotes as `\n`, and mark apostrophes inside of words.
@@ -873,6 +900,10 @@ mod tests {
                 "print('Nature's lullaby', 'it's')",
                 "Nature's lullaby it's\n",
             ),
+            (
+                "n = 0\nfor r of [1, 2] {\n  if r > 1 {\n    n += r\n  }\n}\nn",
+                "2",
+            ),
         ] {
             assert_eq!(run(&mend(broken)).text, right, "{broken}");
         }
@@ -886,7 +917,7 @@ mod tests {
         let error = run("print(1); foo.bar()");
         assert!(!error.ok);
         assert!(
-            error.text.starts_with("1\nReferenceError"),
+            error.text.starts_with("1\nReferenceError") && error.text.contains("gone"),
             "{}",
             error.text
         );

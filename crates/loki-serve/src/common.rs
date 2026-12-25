@@ -209,6 +209,11 @@ pub fn bad_request(code: &str, msg: impl Into<String>, rid: &RequestId) -> Respo
     )
 }
 
+/// Tokens of an answer in a conversation if the client names no limit. Programs that work on
+/// code write whole files in one answer, and do not always ask for that much room. The limit
+/// only ends a model that repeats itself.
+pub const LONGEST_ANSWER: i64 = 32_768;
+
 /// Best-effort mapping of a `finish_reason` for OpenAI endpoints.
 pub fn openai_finish_reason(reason: loki_engine::FinishReason) -> &'static str {
     match reason {

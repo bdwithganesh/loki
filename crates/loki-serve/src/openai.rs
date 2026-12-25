@@ -585,7 +585,8 @@ pub(crate) fn apply_common_sampling(
 pub(crate) fn chat_sampling_params(
     req: &ChatCompletionRequest,
 ) -> Result<(SamplingParams, bool), EngineError> {
-    let requested = req.max_completion_tokens.or(req.max_tokens).unwrap_or(512);
+    let requested = req.max_completion_tokens.or(req.max_tokens);
+    let requested = requested.unwrap_or(crate::common::LONGEST_ANSWER);
     if requested < 0 {
         return Err(sampling_error("max_tokens must be a non-negative integer"));
     }
@@ -1139,6 +1140,12 @@ pub(crate) struct PreparedChat {
     work: Option<Work>,
 }
 
+impl PreparedChat {
+    pub(crate) fn prompt_tokens(&self) -> usize {
+        self.prompt_tokens
+    }
+}
+
 pub(crate) fn prepare_chat(
     state: &AppState,
     req: &ChatCompletionRequest,
@@ -1209,6 +1216,7 @@ pub(crate) async fn begin_chat(
     chat: PreparedChat,
     rid: &RequestId,
 ) -> Result<(tokio::sync::mpsc::Receiver<GenMessage>, CancelGuard), Response> {
+    state.make_way(None);
     let Ok(permit) = state.acquire_slot_permit().await else {
         return Err(crate::state::busy_response(false, rid));
     };
@@ -1680,6 +1688,7 @@ pub async fn completions(
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
     };
+    state.make_way(None);
     let Ok(permit) = state.acquire_slot_permit().await else {
         return crate::state::busy_response(false, &rid);
     };
@@ -1789,7 +1798,7 @@ mod tests {
         let req = ChatCompletionRequest::default();
         let (params, zero) = chat_sampling_params(&req).unwrap();
         assert!(!zero);
-        assert_eq!(params.max_tokens, 512);
+        assert_eq!(params.max_tokens, 32_768);
         assert_eq!(params.temperature, 0.7);
         assert_eq!(params.top_p, 0.95);
         assert_eq!(params.top_k, 40);

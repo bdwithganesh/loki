@@ -1379,6 +1379,7 @@ pub async fn completion(
         logit_bias: Vec::new(),
         logprobs: None,
     };
+    state.make_way(None);
     let Ok(permit) = state.acquire_slot_permit().await else {
         return crate::state::busy_response(false, &rid);
     };

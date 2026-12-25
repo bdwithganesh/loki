@@ -56,8 +56,10 @@ pub(crate) fn keys(headers: &HeaderMap) -> impl Iterator<Item = &str> {
                 .strip_prefix("Bearer ")
                 .or_else(|| value.strip_prefix("bearer "))
         });
-    let other = headers.get("x-api-key").and_then(|key| key.to_str().ok());
-    given.into_iter().chain(other).map(str::trim)
+    // The clients of Anthropic and of Google.
+    let others = ["x-api-key", "x-goog-api-key"].into_iter();
+    let others = others.filter_map(|name| headers.get(name)?.to_str().ok());
+    given.into_iter().chain(others).map(str::trim)
 }
 
 /// The name of the work that the current request belongs to.

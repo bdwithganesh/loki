@@ -81,6 +81,7 @@ async function meetModel() {
   showComposer();
   showFill();
   if (current?.turns.length) showTurns();
+  readAhead();
 }
 
 /** Ask what the harness offers: files, skills and who answers searches. */
@@ -172,6 +173,7 @@ function openChat(chat) {
   $("to-group").textContent = current.group ? `Back to “${current.group.name.slice(0, 40)}”` : "";
   follow(true);
   $("prompt").focus();
+  if (!current.turns.length) readAhead();
 }
 
 /** Remove a chat for good, with its files. */
@@ -496,7 +498,12 @@ $("files").addEventListener("change", async () => {
   await attach($("files").files);
   $("files").value = "";
 });
-for (const id of ["web", "board-web"]) $(id).addEventListener("click", () => choose("web", !value("web")));
+for (const id of ["web", "board-web"]) {
+  $(id).addEventListener("click", () => {
+    choose("web", !value("web"));
+    readAhead();
+  });
+}
 $("effort").addEventListener("change", () => choose("effort", $("effort").value));
 $("skill").addEventListener("change", showComposer);
 for (const example of document.querySelectorAll("#examples button")) {

@@ -9,6 +9,7 @@ description = "Loki crate loki-agent"
 
 [dependencies]
 boa_engine.workspace = true
+fancy-regex.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

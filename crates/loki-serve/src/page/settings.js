@@ -149,8 +149,9 @@ async function followServer() {
     if (was?.changing && !about.changing) changedModel(about);
     if (was?.download && !was.download.model && about.download?.model) offerNote(`${about.download.name} is downloaded.`);
     const typing = $("pane").contains(document.activeElement) && document.activeElement.matches("input:not([type=checkbox]), textarea, select");
-    const moved = JSON.stringify([was?.models, was?.now, was?.changing, was?.problem, was?.model, Boolean(was?.download), was?.download?.error, was?.search]) !==
-      JSON.stringify([about.models, about.now, about.changing, about.problem, about.model, Boolean(about.download), about.download?.error, about.search]);
+    const kept = (about) => (panel.section === "server" ? about?.parked : 0);
+    const moved = JSON.stringify([kept(was), was?.models, was?.now, was?.changing, was?.problem, was?.model, Boolean(was?.download), was?.download?.error, was?.search]) !==
+      JSON.stringify([kept(about), about.models, about.now, about.changing, about.problem, about.model, Boolean(about.download), about.download?.error, about.search]);
     if ($("settings").open && ["model", "server", "tools"].includes(panel.section) && !$("find-setting").value && moved && !typing) showPane();
     showDownload();
   }
