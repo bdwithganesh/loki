@@ -10,6 +10,8 @@
 - Answers are compared with what was read and computed, and what has no support is named. Large models
   proofread the sentences around their tables. Twelve
   skills hold instructions for kinds of work, and you can write your own.
+- Lengths, letters and tables that were asked for are counted. An answer that is nearly right is
+  changed instead of written anew, and tables of placeholders and made-up pictures are sent back.
 - Models use the pages they write: a test clicks and types in the running page and gets what it shows.
 - A chat in the background that needs your permission says so in the list of chats and in a note.
 - `loki agent` does the same in the terminal, `POST /v1/agent` for programs, and `loki quality` measures
@@ -41,6 +43,8 @@
 
 ### Corrected
 
+- The agent asked for a program where only a form was wanted, such as a list in alphabetical order,
+  and spoiled right answers that way.
 - Qwen4-35B on the GPU could end an answer with the error "batch dispatch budget exceeded", mostly
   after an earlier answer had been cut off.
 - An answer ended after 512 tokens if the client named no limit. Now it may have 32,768.

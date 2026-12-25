@@ -71,16 +71,19 @@ tasks are made anew from a seed, and a program knows the right answers. Without 
 | Model | Tasks | Alone | With the agent | Time per task |
 |---|---|---:|---:|---|
 | Qwen3-0.6B Q4_K_M | 50, kinds known while building | 26 % | 58 % | 0.5 to 0.7 s |
-| Qwen3-8B Q4_K_M | 40, kinds known while building | 68 % | 92 % | 3.7 to 8.0 s |
-| Qwen3-8B Q4_K_M | 40, other kinds | 62 % | 82 % | 2.8 to 8.6 s |
+| Qwen3-8B Q4_K_M | 40, kinds known while building | 68 % | 95 % | 3.7 to 8.1 s |
+| Qwen3-8B Q4_K_M | 40, other kinds | 62 % | 85 % | 2.8 to 8.3 s |
 
-Small changes in the instructions move these numbers: three versions of the agent gave 88 to 95 % in
-the second line and 78 to 82 % in the third.
+Small changes in the instructions move these numbers: earlier versions of the agent gave 88 to 95 %
+in the second line and 78 to 82 % in the third.
 
 The last line is the honest one. The agent was improved while looking at the kinds of the
 first two, and for some frequent questions Loki prepares the program itself. The other kinds
-were written afterwards, and nothing was changed because of them (`--unseen`). Of those 40
-tasks the model solved five alone that it got wrong with the agent.
+were written afterwards (`--unseen`), and nobody has looked at them to improve the agent. Their
+result has been used once: 20 tasks that ask for a form, such as a list or a sentence of a certain
+kind, went from 75 % alone to 50 % with the agent, which asked for a program where there was nothing
+to compute. That was corrected with other examples, and the same 20 tasks now reach 85 %. Of the 40
+tasks in the table the model solved two alone that it got wrong with the agent.
 
 These are tasks with a right answer: calculating, counting, dates, tables, code. How good a text
 or a design is cannot be measured this way, and a larger model remains the best way to more

@@ -258,7 +258,7 @@ pub fn run(
             if reply.endless && !last && endless > 0 {
                 endless -= 1;
                 let doubt = "It repeats the same without end".to_owned();
-                let mut note = note_message(correction(&[doubt], &[]));
+                let mut note = note_message(correction(&text, &[doubt], &[]));
                 note["anew"] = true.into();
                 push(messages, note, user);
                 continue;
@@ -297,9 +297,16 @@ pub fn run(
             };
             if (!doubts.is_empty() || !mistakes.is_empty()) && *left > 0 && open {
                 *left -= 1;
-                let mut note = note_message(correction(&doubts, &mistakes));
+                let change = if doubts.is_empty() && !model.is_small() {
+                    let request = request(before).map(text_of).unwrap_or_default();
+                    form::change(&first::question(&request), &text)
+                } else {
+                    None
+                };
                 // With the first answer in sight a model repeats it, a small one always.
-                let anew = doubts.is_empty() && (model.is_small() || forms < 3);
+                let anew = doubts.is_empty() && change.is_none() && (model.is_small() || forms < 3);
+                let note = change.unwrap_or_else(|| correction(&text, &doubts, &mistakes));
+                let mut note = note_message(note);
                 if anew {
                     note["anew"] = true.into();
                 }
@@ -775,7 +782,8 @@ impl Work<'_> {
             // A model that repeats itself needs more variety.
             let again = messages
                 .last()
-                .is_some_and(|message| text_of(message).starts_with(AGAIN));
+                .is_some_and(|message| text_of(message).starts_with(AGAIN))
+                || repeats_its_answer(messages);
             let ask = Ask {
                 messages: &asked,
                 // Without the tools the prompt would have to be read again, so only a model
@@ -835,7 +843,7 @@ fn note_message(text: String) -> Value {
     json!({"role": "user", "content": text, "note": true})
 }
 
-fn correction(doubts: &[String], mistakes: &[String]) -> String {
+fn correction(text: &str, doubts: &[String], mistakes: &[String]) -> String {
     if doubts.is_empty() {
         return format!(
             "[Automatic check of your answer. It found:\n- {}\nWrite the answer again so that it \
@@ -844,12 +852,36 @@ fn correction(doubts: &[String], mistakes: &[String]) -> String {
         );
     }
     let all: Vec<&str> = doubts.iter().chain(mistakes).map(String::as_str).collect();
+    if only_pictures(doubts, text) {
+        // Nothing can be found out about them.
+        return format!(
+            "[Automatic check of your answer. It found:\n- {}\nThere are no such pictures. Write \
+             the whole answer again without them, and without mentioning this check.]",
+            all.join("\n- ")
+        );
+    }
     format!(
         "[Automatic check of your answer. It found:\n- {}\nFind out what is right: calculate with \
          run_code, or read the source. If you cannot, leave it out or say plainly that you do not \
          know. Then write the whole answer again, without mentioning this check.]",
         all.join("\n- ")
     )
+}
+
+/// All that is doubted are the addresses of pictures in the answer.
+fn only_pictures(doubts: &[String], text: &str) -> bool {
+    let mut other = String::new();
+    let mut rest = text;
+    while let Some((before, picture)) = rest.split_once("![") {
+        other.push_str(before);
+        rest = picture.split_once(')').map_or("", |(_, after)| after);
+    }
+    other.push_str(rest);
+    let made_up = |doubt: &String| {
+        let links = doubt.strip_prefix(check::LINKS)?.strip_prefix(": ")?;
+        Some(links.split(", ").all(|link| !other.contains(link)))
+    };
+    doubts.iter().all(|doubt| made_up(doubt) == Some(true))
 }
 
 /// Is this message from the user, and not from the harness?
@@ -902,14 +934,28 @@ fn has_one_result(tools: &Toolbox, messages: &[Value]) -> bool {
     })
 }
 
+/// The last answer was sent back, and is the same as an earlier one of this turn.
+fn repeats_its_answer(messages: &[Value]) -> bool {
+    let sent_back = messages.last().is_some_and(|last| last["note"] == true);
+    if !sent_back {
+        return false;
+    }
+    let answers = turn(messages)
+        .iter()
+        .filter(|message| message["role"] == "assistant" && calls_of(message).next().is_none());
+    let mut answers = answers.rev().map(text_of);
+    let last = answers.next();
+    last.is_some_and(|last| !last.is_empty() && answers.any(|answer| answer == last))
+}
+
 /// The conversation without the answers that are to be written anew, but with what was
-/// wrong about the last one; and how many there were. An answer from memory goes as well when
+/// wrong about them; and how many there were. An answer from memory goes as well when
 /// a program was asked for: a model that sees its answer keeps to it, whatever is calculated.
 fn without_failures(messages: &[Value]) -> (Vec<Value>, u64) {
     let start = messages.len() - turn(messages).len();
     let mut kept: Vec<Value> = messages[..start].to_vec();
     let mut count = 0;
-    let (mut wrong, mut program) = (None, None);
+    let (mut wrong, mut program) = (Vec::new(), None);
     // A model that sees itself repeat a program repeats it once more.
     let turn = &messages[start..];
     let again = |id: &str| {
@@ -927,7 +973,7 @@ fn without_failures(messages: &[Value]) -> (Vec<Value>, u64) {
         if message["settled"] == true {
             // Its own way was wrong, so it only gets the result of the others.
             kept.truncate(start + looked(turn));
-            (wrong, program) = (None, None);
+            (wrong, program) = (Vec::new(), None);
             match kept.last_mut() {
                 Some(request) if request["role"] == "user" => append(
                     &mut request["content"],
@@ -949,7 +995,7 @@ fn without_failures(messages: &[Value]) -> (Vec<Value>, u64) {
         if message["anew"] == true {
             kept.pop();
             count += 1;
-            wrong = Some(message);
+            wrong.push(message);
         } else if message["program"] == true {
             kept.pop_if(|draft| draft["role"] == "assistant");
             program = Some(message);
@@ -966,13 +1012,23 @@ fn without_failures(messages: &[Value]) -> (Vec<Value>, u64) {
         );
     }
     let last = kept.iter_mut().rfind(|message| message["role"] == "user");
-    if let (Some(wrong), Some(request)) = (wrong, last) {
-        let text = text_of(wrong);
-        let faults = text.lines().filter(|line| line.starts_with("- "));
-        let faults = faults.collect::<Vec<_>>().join("\n");
+    if let (false, Some(request)) = (wrong.is_empty(), last) {
+        let mut faults: Vec<String> = Vec::new();
+        for text in wrong.into_iter().map(text_of) {
+            for line in text.lines().filter(|line| line.starts_with("- ")) {
+                if !faults.iter().any(|fault| fault == line) {
+                    faults.push(line.to_owned());
+                }
+            }
+        }
+        let which = match faults.len() {
+            1 => "An earlier try had this fault",
+            _ => "Earlier tries had these faults",
+        };
+        let faults = faults.join("\n");
         append(
             &mut request["content"],
-            &format!("\n\n[Take care. An earlier try had this fault:\n{faults}]"),
+            &format!("\n\n[Take care. {which}:\n{faults}]"),
         );
     }
     (kept, count)
@@ -2329,6 +2385,34 @@ mod tests {
         messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": "No errors."}));
         let finished = work(&script, &tools, &mut messages, &mut user);
         assert_eq!(finished.text, "It is there.");
+    }
+
+    #[test]
+    fn an_answer_is_repeated_only_right_after_it_was_sent_back() {
+        let answer = |text: &str| json!({"role": "assistant", "content": text});
+        let note = || note_message("[Automatic check]".to_owned());
+        let request = json!({"role": "user", "content": "Write a line."});
+        let mut messages = vec![request, answer("a"), note(), answer("b"), note()];
+        assert!(!repeats_its_answer(&messages));
+        messages.extend([answer("a"), note()]);
+        assert!(repeats_its_answer(&messages));
+        messages.push(json!({"role": "tool", "tool_call_id": "1", "content": "7"}));
+        assert!(!repeats_its_answer(&messages));
+    }
+
+    #[test]
+    fn made_up_pictures_are_left_out() {
+        let doubts = [format!("{}: https://a.org/bee.jpg", check::LINKS)];
+        let picture = "![a bee](https://a.org/bee.jpg)";
+        assert!(only_pictures(&doubts, &format!("{picture}\n\n| Bee |")));
+        assert!(!only_pictures(
+            &doubts,
+            "See https://a.org/bee.jpg for more."
+        ));
+        let both = format!("{picture} from https://a.org/bee.jpg");
+        assert!(!only_pictures(&doubts, &both));
+        let other = [doubts[0].clone(), "Numbers: 7".to_owned()];
+        assert!(!only_pictures(&other, picture));
     }
 
     #[test]

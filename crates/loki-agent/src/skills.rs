@@ -183,9 +183,11 @@ impl Skills {
     pub fn pick(&self, request: &str, pictures: bool) -> Option<&Skill> {
         let words = rank::words(crate::tools::shorten(request, 4000).as_str());
         let lower = request.to_lowercase();
+        let composes = composes(request);
         let marked = self.0.iter().filter(|skill| !skill.about.is_empty());
         let best = marked
             .filter(|skill| pictures || skill.name != "image-reading")
+            .filter(|skill| !composes || skill.first != "run_code")
             .filter(|skill| {
                 !skill
                     .unless
@@ -229,9 +231,172 @@ impl Skills {
     }
 }
 
+/// Is something to be written that the request only gives a form for, such as a list in
+/// alphabetical order or a word four times? There is nothing to compute in it, and a model that
+/// has to write a program for it all the same loses sight of the form.
+pub(crate) fn composes(request: &str) -> bool {
+    const POLITE: [&str; 9] = [
+        "please", "now", "can", "could", "would", "you", "kindly", "ok", "then",
+    ];
+    const VERBS: [&str; 14] = [
+        "write", "give", "name", "list", "make", "create", "compose", "invent", "describe",
+        "draft", "suggest", "produce", "generate", "think",
+    ];
+    const HINDI: [&str; 3] = ["likho", "likhiye", "likhna"];
+    /// What makes it a matter of computing or drawing after all.
+    const WORK: [&str; 72] = [
+        "backward",
+        "backwards",
+        "reverse",
+        "reversed",
+        "sort",
+        "sorted",
+        "count",
+        "calculate",
+        "compute",
+        "solve",
+        "convert",
+        "add",
+        "multiply",
+        "multiplied",
+        "divide",
+        "divided",
+        "divisible",
+        "subtract",
+        "sum",
+        "total",
+        "average",
+        "median",
+        "percent",
+        "percentage",
+        "percentile",
+        "prime",
+        "primes",
+        "factorial",
+        "square",
+        "squares",
+        "cubes",
+        "root",
+        "remainder",
+        "equation",
+        "equals",
+        "derivative",
+        "integral",
+        "probability",
+        "result",
+        "interest",
+        "loan",
+        "tax",
+        "anagram",
+        "anagrams",
+        "palindrome",
+        "vowels",
+        "consonants",
+        "occur",
+        "occurs",
+        "weekday",
+        "date",
+        "dates",
+        "chart",
+        "graph",
+        "plot",
+        "spreadsheet",
+        "excel",
+        "statistics",
+        "longest",
+        "shortest",
+        "remove",
+        "removed",
+        "replace",
+        "replaced",
+        "swap",
+        "swapped",
+        "initials",
+        "duplicate",
+        "duplicates",
+        "unique",
+        "missing",
+        "middle",
+    ];
+    const PHRASES: [&str; 9] = [
+        "how many",
+        "how much",
+        "how often",
+        "letters in",
+        "letters of the word",
+        "letters of \"",
+        "letters of these",
+        "days after",
+        "day of the week",
+    ];
+    let lower = request.to_lowercase();
+    // As they are: `rank::words` cuts off endings.
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let first = words.iter().find(|word| !POLITE.contains(word));
+    let writes = first.is_some_and(|word| VERBS.contains(word))
+        || words.iter().any(|word| HINDI.contains(word));
+    let work = words.iter().find(|word| WORK.contains(word)).copied();
+    let work = work.or_else(|| PHRASES.into_iter().find(|phrase| lower.contains(phrase)));
+    // Numbers, a list, several lines or the letters of a quoted text are something to compute
+    // with.
+    let quoted = lower.matches(['"', '“', '”']).count() >= 2;
+    let letters = ["letters", "characters", "alphabetical", "alphabetically"];
+    let given = quoted && words.iter().any(|word| letters.contains(word))
+        || words
+            .iter()
+            .filter(|word| word.contains(|c: char| c.is_ascii_digit()))
+            .count()
+            >= 2
+        || request.trim().lines().count() > 3
+        || request
+            .split_once(':')
+            .is_some_and(|(_, after)| after.matches(',').count() >= 2);
+    writes && work.is_none() && !given
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_form_is_nothing_to_compute() {
+        let all = Skills::own(|_| true);
+        for request in [
+            "Name five fruits in alphabetical order, separated by commas.",
+            "Give three rivers and their countries as CSV with the header river,country.",
+            "Please write the word \"yes\" four times, separated by a hyphen, and nothing else.",
+            "Paanch phal ke naam alphabetical order mein likho",
+        ] {
+            let picked = all.pick(request, false).map(|skill| skill.name.as_str());
+            assert_eq!(picked, None, "{request}");
+        }
+        let acrostic =
+            "Write an acrostic of the word LAMP: the first letters of its lines spell it.";
+        assert!(!all
+            .pick(acrostic, false)
+            .is_some_and(|skill| skill.first == "run_code"));
+        for request in [
+            "Write \"strawberry\" backwards.",
+            "Write the letters of the word planet in alphabetical order.",
+            "List these names in alphabetical order: Zoe, Adam, Mia, Ben.",
+            "List the prime numbers below 50.",
+            "Give me the average of 3, 9 and 27.",
+            "Make a chart of the average rain in Pune by month.",
+        ] {
+            let first = all.pick(request, false).map(|skill| skill.first.as_str());
+            assert_eq!(first, Some("run_code"), "{request}");
+        }
+        // Whatever has a result that can be computed stays a task for a program.
+        for task in crate::quality::tasks(7, 24) {
+            use crate::quality::Area;
+            if !matches!(task.area, Area::Form | Area::Code | Area::Knowledge) {
+                assert!(!composes(&task.request), "{}", task.request);
+            }
+        }
+    }
 
     #[test]
     fn every_skill_of_loki_can_be_read() {

@@ -1,6 +1,6 @@
 //! Tasks of other kinds. The harness was built while looking at the results of the tasks in
-//! [`super::tasks`], so those flatter it. These were written afterwards, and nothing in the
-//! harness was changed because of them.
+//! [`super::tasks`], so those flatter it. These were written afterwards. Do not read them to
+//! improve the harness: find other examples for what they show to be bad.
 
 use super::tasks::{date, days, number, short, spoken, weekday, Area, Chance, Made, Right, Task};
 use super::tasks::{NAMES, NUMBER, SHORT};

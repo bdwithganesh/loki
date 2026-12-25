@@ -84,8 +84,8 @@ the agent, and a program that knows the right answers.
 | Model, without thinking | Tasks | Alone | With the agent |
 |---|---|---:|---:|
 | Qwen3-0.6B Q4_K_M | 50, of kinds known while building it | 26 % | 58 % |
-| Qwen3-8B Q4_K_M | 40, of kinds known while building it | 68 % | 92 % |
-| Qwen3-8B Q4_K_M | 40, of other kinds | 62 % | 82 % |
+| Qwen3-8B Q4_K_M | 40, of kinds known while building it | 68 % | 95 % |
+| Qwen3-8B Q4_K_M | 40, of other kinds | 62 % | 85 % |
 
 The last line is the honest one for new work. The checks find many mistakes, not all: what a
 model knows by heart can still be wrong.

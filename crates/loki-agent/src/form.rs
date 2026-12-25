@@ -194,6 +194,95 @@ fn table_mistakes(request: &str, answer: &str) -> Vec<String> {
     mistakes
 }
 
+/// Cells like `Row1Col2` or `Header3`, which stand for contents.
+fn placeholders(request: &str, answer: &str) -> Option<String> {
+    let stands = |cell: &&str| {
+        let cell = cell.to_lowercase().replace([' ', '_'], "");
+        let name = cell.trim_end_matches(|c: char| c.is_ascii_digit());
+        name.len() < cell.len()
+            && (["header", "column", "col", "cell", "value", "data"].contains(&name)
+                || (name.starts_with("row") && name.ends_with("col")))
+    };
+    let rows = answer
+        .lines()
+        .filter(|line| line.trim_start().starts_with('|'));
+    let cells: Vec<&str> = rows
+        .flat_map(|row| row.split('|').map(str::trim))
+        .filter(stands)
+        .collect();
+    let first = cells.first()?;
+    let asked = |cell: &&str| request.contains(&cell.to_lowercase());
+    (cells.len() > 2 && !cells.iter().any(asked))
+        .then(|| format!("The table has placeholders like \"{first}\" instead of real contents"))
+}
+
+/// The letter that `request` does not want, and the words of `answer` that have it.
+fn with_letter<'a>(request: &str, answer: &'a str) -> Option<(char, Vec<&'a str>)> {
+    let request = request.to_lowercase();
+    let bans = [
+        "not contain the letter",
+        "without the letter",
+        "not use the letter",
+        "avoid the letter",
+        "avoiding the letter",
+    ];
+    let letter = bans.iter().find_map(|ban| {
+        let rest = &request[request.find(ban)? + ban.len()..];
+        let rest = rest.trim_start_matches([' ', '"', '\'', '“', '‘']);
+        rest.chars().next().filter(|c| c.is_alphabetic())
+    })?;
+    let has = |word: &&str| word.to_lowercase().contains(letter);
+    let words: Vec<&str> = answer.split_whitespace().filter(has).collect();
+    (!words.is_empty()).then_some((letter, words))
+}
+
+/// How to correct an answer that is nearly right: a few words too long or too short, or with
+/// one or two words that are not wanted. A model that writes it anew misses again, but it can
+/// change a word.
+pub(crate) fn change(request: &str, answer: &str) -> Option<String> {
+    if mistakes(request, answer).len() != 1 {
+        return None;
+    }
+    if let Some((letter, words)) = with_letter(request, answer) {
+        let words: Vec<&str> = words
+            .iter()
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+            .collect();
+        return (words.len() < 3).then(|| {
+            format!(
+                "[Automatic check: the letter \"{letter}\" is still in {}. Write something without \
+                 that letter there, and leave the rest as it is. Reply with the changed answer \
+                 only.]",
+                words.join(" and in ")
+            )
+        });
+    }
+    let count = count_words(answer);
+    let limits = limits(request, &["words", "word"]);
+    let (limit, _) = limits
+        .into_iter()
+        .find(|(limit, each)| !each && !limit.allows(count))?;
+    let wanted = match limit {
+        Limit::Exactly(wanted) | Limit::AtMost(wanted) | Limit::AtLeast(wanted) => wanted,
+        Limit::About(_) => return None,
+    };
+    let off = wanted.abs_diff(count);
+    if off > (wanted / 4).max(3) {
+        return None;
+    }
+    let words = if off == 1 { "word" } else { "words" };
+    let what = if count < wanted {
+        format!("Put {off} more {words} into it, such as an adjective or where and when")
+    } else {
+        format!("Take {off} {words} out of it")
+    };
+    Some(format!(
+        "[Automatic check: your answer has {count} words, asked for were {}. {what}, and leave the \
+         rest as it is. Reply with the changed answer only.]",
+        limit.words()
+    ))
+}
+
 /// A sentence for each demand of `request` that `answer` does not meet.
 pub(crate) fn mistakes(request: &str, answer: &str) -> Vec<String> {
     let mut mistakes = Vec::new();
@@ -232,30 +321,27 @@ pub(crate) fn mistakes(request: &str, answer: &str) -> Vec<String> {
     mistakes.dedup();
     mistakes.truncate(4);
 
+    if let Some((letter, words)) = with_letter(request, answer) {
+        let words = words[..words.len().min(6)].join(", ");
+        mistakes.push(format!(
+            "These words contain the letter \"{letter}\": {words}"
+        ));
+    }
+
     let lower = request.to_lowercase();
-    for ban in [
-        "not contain the letter",
-        "without the letter",
-        "not use the letter",
-        "avoid the letter",
-        "avoiding the letter",
-    ] {
-        let Some(at) = lower.find(ban) else { continue };
-        let rest = lower[at + ban.len()..].trim_start_matches([' ', '"', '\'', '“', '‘']);
-        if let Some(letter) = rest.chars().next().filter(|c| c.is_alphabetic()) {
-            let has = |word: &&str| word.to_lowercase().contains(letter);
-            let words: Vec<&str> = answer.split_whitespace().filter(has).take(6).collect();
-            if !words.is_empty() {
-                let words = words.join(", ");
+    if lower.contains("table") {
+        mistakes.extend(table_mistakes(&lower, answer));
+        mistakes.extend(placeholders(&lower, answer));
+        let beside = |line: &&str| !line.trim().is_empty() && !line.contains('|');
+        let only = ["nothing else", "only the table", "just the table"];
+        if only.iter().any(|phrase| lower.contains(phrase)) && answer.contains('|') {
+            if let Some(line) = answer.lines().find(beside) {
                 mistakes.push(format!(
-                    "These words contain the letter \"{letter}\": {words}"
+                    "Nothing but the table was asked for, and there is also: {}",
+                    line.trim()
                 ));
             }
         }
-    }
-
-    if lower.contains("table") {
-        mistakes.extend(table_mistakes(&lower, answer));
     }
 
     let only = [
@@ -298,6 +384,38 @@ mod tests {
         assert_eq!(
             mistakes(request, "Bees fly."),
             ["The answer contains no Markdown table"]
+        );
+    }
+
+    #[test]
+    fn an_answer_of_nearly_the_right_length_is_changed() {
+        let words = |count: usize| "word ".repeat(count);
+        let request = "Write one sentence about maps with exactly 24 words.";
+        let change = |count: usize| change(request, &words(count)).unwrap_or_default();
+        assert!(change(23).contains("Put 1 more word into it"));
+        assert!(change(27).contains("Take 3 words out of it"));
+        assert_eq!(change(24), "");
+        assert_eq!(change(9), "");
+        let request = "Write a sentence about bridges without the letter \"s\".";
+        let change = super::change(request, "The arch crosses, and I like it.").unwrap();
+        assert!(change.contains("is still in crosses."), "{change}");
+        assert_eq!(super::change(request, "She sees his ship."), None);
+    }
+
+    #[test]
+    fn a_table_of_placeholders_is_none() {
+        let request = "Make a table about bees.";
+        let empty = "| Header1 | Header2 |\n|---|---|\n| Row1Col1 | Row1Col2 |\n| Row2Col1 | x |";
+        assert_eq!(mistakes(request, empty).len(), 1);
+        let titled = "Here it is:\n\n| Bee |\n|---|\n| Mason |";
+        assert_eq!(mistakes(request, titled), Vec::<String>::new());
+        let only = "Make a table about bees. Write nothing else.";
+        assert!(mistakes(only, titled)[0].ends_with("Here it is:"));
+        let real = "| Row | Bee |\n|---|---|\n| Row 1 | Honeybee |\n| Row 2 | Bumblebee |";
+        assert_eq!(mistakes(request, real), Vec::<String>::new());
+        assert_eq!(
+            mistakes("A table with Row1Col1 in it", empty),
+            Vec::<String>::new()
         );
     }
 

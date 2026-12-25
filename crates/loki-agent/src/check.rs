@@ -144,6 +144,9 @@ fn join_groups(text: &str, known: &[f64]) -> String {
     joined
 }
 
+/// How the doubt about made-up addresses begins.
+pub(crate) const LINKS: &str = "Links that no tool and not the user has given";
+
 fn links(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     for start in ["https://", "http://"] {
@@ -308,7 +311,7 @@ pub fn doubts(messages: &[Value], answer: &str, tools: &Toolbox) -> Vec<String> 
 
     let links = links(answer).into_iter();
     doubt(
-        "Links that no tool and not the user has given",
+        LINKS,
         links
             .filter(|link| !evidence.text.contains(&plain(link)))
             .collect(),
