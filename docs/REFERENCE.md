@@ -1087,7 +1087,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   non-streaming). Image input for this model, Qwen4, GLM-5.3-Flash, MiMo-V2.6-Flash and Muse-Glimmer goes through a
   `clip` `mmproj` sidecar (DeepSeek-V4.1-Flash has its tower in its container): `--mmproj PATH`/`LOKI_MMPROJ` validates the tower and its width
   against the text model at load; `--image`, OpenAI `image_url`/`input_image` and Anthropic image
-  blocks (data: URL or local PNG/JPEG path, strict size/pixel/request caps) are encoded on the CPU
+  blocks (data: URL or local PNG/JPEG path, strict size/pixel/request caps) are encoded on the GPU or CPU
   and replace the embeddings of the prompt's image tokens; `ModelInfo.vision` and `/props` report
   the tower and `modalities.vision`, and `loki inspect` validates a projector file. Other projector
   types and video are rejected with clear errors. Deferred and rejected clearly:

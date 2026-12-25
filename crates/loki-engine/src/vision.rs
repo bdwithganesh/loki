@@ -1,6 +1,6 @@
-//! CPU vision tower execution for multimodal projection (`mmproj`) files.
+//! Vision tower execution for multimodal projection (`mmproj`) files.
 //!
-//! The tower reads the memory-mapped `mmproj` GGUF tensors directly through
+//! The tower computes on the processor, or its blocks on the GPU (`vision/gpu.rs`). It reads the memory-mapped `mmproj` GGUF tensors directly through
 //! the shared quantized matrix-vector kernels (no full weight materialization)
 //! and keeps per-request activations bounded. One Transformer implementation
 //! serves all projectors; [`Projector`] holds what differs after the blocks:
@@ -32,6 +32,9 @@ use crate::chat::ChatMessage;
 use crate::matmul::{products, Output};
 use crate::EngineError;
 
+#[cfg(feature = "gpu")]
+mod gpu;
+
 fn inference(msg: impl Into<String>) -> EngineError {
     EngineError::Inference(msg.into())
 }
@@ -55,6 +58,22 @@ fn gelu_exact(x: f32) -> f32 {
 fn gelu_tanh(x: f32) -> f32 {
     let scaled = std::f32::consts::FRAC_2_PI.sqrt() * (x + 0.044_715 * x * x * x);
     0.5 * x * (1.0 + scaled.tanh())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Activation {
+    Gelu,
+    /// An approximation that some models were trained with.
+    GeluTanh,
+}
+
+impl Activation {
+    fn apply(self, values: &mut [f32]) {
+        match self {
+            Self::Gelu => map_in_place(values, gelu_exact),
+            Self::GeluTanh => map_in_place(values, gelu_tanh),
+        }
+    }
 }
 
 /// One pass through the tower: its file and buffers to use again. Every layer
@@ -240,7 +259,7 @@ struct FeedForward {
     up: Linear,
     gate: Option<Linear>,
     down: Linear,
-    activation: fn(f32) -> f32,
+    activation: Activation,
     /// Limit on the gate and up activations.
     clamp: f32,
 }
@@ -249,7 +268,7 @@ impl FeedForward {
     fn apply(&self, pass: &Pass, x: &[f32]) -> Result<Vec<f32>, EngineError> {
         let mut hidden = self.up.apply(pass, x)?;
         match &self.gate {
-            None => map_in_place(&mut hidden, self.activation),
+            None => self.activation.apply(&mut hidden),
             Some(gate) => {
                 let limit = self.clamp;
                 let gates = gate.apply(pass, x)?;
@@ -596,6 +615,20 @@ pub struct VisionTower {
     projector: Projector,
     /// Router bias of the text model for image tokens, `[layer, expert]`.
     router_bias: Vec<f32>,
+    #[cfg(feature = "gpu")]
+    gpu: Mutex<Gpu>,
+}
+
+/// Where the blocks compute.
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+enum Gpu {
+    /// On the processor.
+    #[default]
+    Unused,
+    /// On the GPU, which is opened for the first image.
+    Wanted,
+    Open(Arc<gpu::GpuEncoder>),
 }
 
 impl VisionTower {
@@ -660,8 +693,8 @@ impl VisionTower {
         };
         // The blocks of Qwen use the tanh approximation, its merger does not.
         let activation = match cfg.projector_type {
-            VisionProjector::Qwen3VlMerger => gelu_tanh,
-            _ => gelu_exact,
+            VisionProjector::Qwen3VlMerger => Activation::GeluTanh,
+            _ => Activation::Gelu,
         };
         let glm = cfg.projector_type == VisionProjector::Glm5V;
         let gated = glm || deepseek || cfg.projector_type == VisionProjector::MimoVl;
@@ -699,37 +732,37 @@ impl VisionTower {
         let projector = match cfg.projector_type {
             VisionProjector::Qwen3VlMerger => Projector::Qwen {
                 norm: norm("v.post_ln")?,
-                fuse: feed_forward("mm.0", None, "mm.2", gelu_exact)?,
+                fuse: feed_forward("mm.0", None, "mm.2", Activation::Gelu)?,
             },
             VisionProjector::Glm5V => Projector::Glm {
                 norm: norm("v.post_ln")?,
                 merge: linear("mm.patch_merger")?,
                 fc: linear("mm.model.fc")?,
                 post_norm: Norm::load(&gguf, "mm.post_norm", 1e-5)?,
-                ffn: feed_forward("mm.up", Some("mm.gate"), "mm.down", gelu_exact)?,
+                ffn: feed_forward("mm.up", Some("mm.gate"), "mm.down", Activation::Gelu)?,
             },
             VisionProjector::MimoVl => Projector::Qwen {
                 norm: Norm {
                     center: true,
                     ..Norm::load(&gguf, "v.post_ln", 1e-6)?
                 },
-                fuse: feed_forward("mm.0", None, "mm.2", gelu_exact)?,
+                fuse: feed_forward("mm.0", None, "mm.2", Activation::Gelu)?,
             },
             VisionProjector::MuseGlimmer => Projector::Muse {
                 norm: norm("v.post_ln")?,
-                fuse: feed_forward("mm.0", None, "mm.1", gelu_exact)?,
+                fuse: feed_forward("mm.0", None, "mm.1", Activation::Gelu)?,
                 out: linear("mm.2")?,
             },
             VisionProjector::DeepSeekV41 => Projector::DeepSeek {
                 norm: norm("v.post_ln")?,
-                fuse: feed_forward("mm.0", None, "mm.2", gelu_exact)?,
+                fuse: feed_forward("mm.0", None, "mm.2", Activation::Gelu)?,
                 start: gguf.tensor_f32("mm.image_start")?,
                 newline: gguf.tensor_f32("mm.image_newline")?,
                 end: gguf.tensor_f32("mm.image_end")?,
             },
             _ => Projector::Minimax {
-                patch: feed_forward("mm.1", None, "mm.2", gelu_exact)?,
-                fuse: feed_forward("mm.merger.fc1", None, "mm.merger.fc2", gelu_exact)?,
+                patch: feed_forward("mm.1", None, "mm.2", Activation::Gelu)?,
+                fuse: feed_forward("mm.merger.fc1", None, "mm.merger.fc2", Activation::Gelu)?,
             },
         };
         let kernel = |suffix: &str| {
@@ -752,6 +785,8 @@ impl VisionTower {
             blocks,
             projector,
             router_bias: optional_vector(&gguf, "mm.router_bias")?.unwrap_or_default(),
+            #[cfg(feature = "gpu")]
+            gpu: Mutex::default(),
             gguf,
             cfg,
             layout,
@@ -774,6 +809,29 @@ impl VisionTower {
     /// image tokens. Empty if they use the same.
     pub fn router_bias(&self) -> &[f32] {
         &self.router_bias
+    }
+
+    /// Compute the blocks on the GPU from now on. The processor takes over if it fails.
+    #[cfg(feature = "gpu")]
+    pub fn use_gpu(&self) {
+        *self.gpu.lock().unwrap_or_else(|e| e.into_inner()) = Gpu::Wanted;
+    }
+
+    /// Video memory that the largest image takes on the GPU.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_bytes(&self) -> u64 {
+        let pixels = self.cfg.image_max_pixels.min(self.cfg.pixel_limit);
+        let patches = pixels as usize / (self.cfg.patch_size * self.cfg.patch_size);
+        gpu::bytes(&self.gguf, &self.blocks, self.heads(), patches)
+    }
+
+    /// If the blocks compute on the GPU. Not known before the first image.
+    #[cfg(feature = "gpu")]
+    pub fn is_on_gpu(&self) -> bool {
+        matches!(
+            *self.gpu.lock().unwrap_or_else(|e| e.into_inner()),
+            Gpu::Open(_)
+        )
     }
 
     /// Encode a preprocessed image (merged text-aligned rows, row-major
@@ -848,12 +906,7 @@ impl VisionTower {
         if let Some(norm) = &self.pre_norm {
             norm.apply(&mut x);
         }
-        let heads = Heads {
-            queries: self.cfg.num_attention_heads,
-            kv: self.cfg.num_kv_heads,
-            dim: self.cfg.head_dim,
-        };
-        let (q_width, kv_width) = (heads.queries * heads.dim, heads.kv * heads.dim);
+        let heads = self.heads();
         let rotary = Rotary::new(&self.cfg, &coords);
         let mut reaches: Vec<(VisionAttention, Option<Reach>)> = Vec::new();
         for &attention in &self.cfg.attention {
@@ -861,9 +914,72 @@ impl VisionTower {
                 reaches.push((attention, Reach::new(attention, &coords, merge)));
             }
         }
+        #[cfg(feature = "gpu")]
+        if self.run_on_gpu(&mut x, heads, &rotary, &reaches) {
+            return self.project(pass, x, gw);
+        }
+        self.run_blocks(pass, &mut x, heads, &rotary, &reaches)?;
+        self.project(pass, x, gw)
+    }
+
+    fn heads(&self) -> Heads {
+        Heads {
+            queries: self.cfg.num_attention_heads,
+            kv: self.cfg.num_kv_heads,
+            dim: self.cfg.head_dim,
+        }
+    }
+
+    /// The blocks on the GPU, if it is wanted and works. Otherwise `x` stays as it was.
+    #[cfg(feature = "gpu")]
+    fn run_on_gpu(
+        &self,
+        x: &mut [f32],
+        heads: Heads,
+        rotary: &Rotary,
+        reaches: &[(VisionAttention, Option<Reach>)],
+    ) -> bool {
+        let state = || self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut run = || -> Result<bool, EngineError> {
+            let encoder = {
+                let mut state = state();
+                if matches!(*state, Gpu::Wanted) {
+                    *state = Gpu::Open(Arc::new(gpu::GpuEncoder::open()?));
+                }
+                match &*state {
+                    Gpu::Open(encoder) => Arc::clone(encoder),
+                    _ => return Ok(false),
+                }
+            };
+            let pattern = |block: &Block| {
+                let mut known = reaches.iter();
+                known.position(|(attention, _)| *attention == block.attention)
+            };
+            let patterns: Vec<usize> = self.blocks.iter().filter_map(pattern).collect();
+            let reaches: Vec<Option<&Reach>> = reaches.iter().map(|(_, r)| r.as_ref()).collect();
+            let patterns = (&patterns[..], &reaches[..]);
+            encoder.run(&self.gguf, &self.blocks, x, heads, rotary, patterns)?;
+            Ok(true)
+        };
+        run().unwrap_or_else(|error| {
+            eprintln!("loki: images are read on the processor, which is slower: {error}");
+            *state() = Gpu::Unused;
+            false
+        })
+    }
+
+    fn run_blocks(
+        &self,
+        pass: &Pass,
+        x: &mut [f32],
+        heads: Heads,
+        rotary: &Rotary,
+        reaches: &[(VisionAttention, Option<Reach>)],
+    ) -> Result<(), EngineError> {
+        let (q_width, kv_width) = (heads.queries * heads.dim, heads.kv * heads.dim);
         for block in &self.blocks {
             let mut h = pass.take(x.len());
-            h.copy_from_slice(&x);
+            h.copy_from_slice(x);
             block.ln1.apply(&mut h);
             let [mut q, mut k, v] = block.qkv.apply(pass, &h, kv_width)?;
             if let Some((q_norm, k_norm)) = &block.qk_norm {
@@ -878,16 +994,16 @@ impl VisionTower {
                 .and_then(|(_, reach)| reach.as_ref());
             let mixed = attention(pass, [&q, &k, &v], heads, reach, block.sinks.as_deref());
             let attended = block.out.apply(pass, &mixed)?;
-            add_in_place(&mut x, &attended);
-            h.copy_from_slice(&x);
+            add_in_place(x, &attended);
+            h.copy_from_slice(x);
             block.ln2.apply(&mut h);
             let fed = block.ffn.apply(pass, &h)?;
-            add_in_place(&mut x, &fed);
+            add_in_place(x, &fed);
             for buffer in [h, q, k, v, mixed, attended, fed] {
                 pass.give(buffer);
             }
         }
-        self.project(pass, x, gw)
+        Ok(())
     }
 
     /// Convolution over patch and time. Both temporal slices of an image are the
@@ -940,14 +1056,14 @@ impl VisionTower {
                 let channels = self.patches_by_channel(&x, merge.cols);
                 let mut merged = fc.apply(pass, &merge.apply(pass, &channels)?)?;
                 post_norm.apply(&mut merged);
-                map_in_place(&mut merged, gelu_exact);
+                Activation::Gelu.apply(&mut merged);
                 ffn.apply(pass, &merged)
             }
             Projector::Muse { norm, fuse, out } => {
                 norm.apply(&mut x);
                 let channels = self.patches_by_channel(&x, fuse.up.cols);
                 let mut merged = fuse.apply(pass, &channels)?;
-                map_in_place(&mut merged, gelu_exact);
+                Activation::Gelu.apply(&mut merged);
                 out.apply(pass, &merged)
             }
             Projector::DeepSeek {

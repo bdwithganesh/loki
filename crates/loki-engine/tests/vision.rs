@@ -271,24 +271,32 @@ fn tiny_tower_matches_transformers_reference_projection() {
     assert_eq!(layout.text_hidden_size, TINY.text_hidden);
     assert_eq!(layout.projector_hidden_size, TINY.proj_hidden);
     let tower = VisionTower::from_parts(gguf, cfg, layout).unwrap();
-    let actual = tower.encode_pixels(&pixels, grid).unwrap();
-    assert_eq!(actual.len(), expected.len());
     let rows = golden["rows"].as_u64().unwrap() as usize;
     assert_eq!(rows, grid.1 * grid.2 / (TINY.merge * TINY.merge));
-    let mut max_diff = 0f32;
-    let mut max_ref = 0f32;
-    for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
-        let d = (a - e).abs();
-        if d > max_diff {
-            max_diff = d;
-        }
-        max_ref = max_ref.max(e.abs());
-        assert!(a.is_finite(), "non-finite output at {i}: {a}");
+    let max_ref = expected.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let compare = |place: &str| {
+        let actual = tower.encode_pixels(&pixels, grid).unwrap();
+        let max_diff = largest_difference(&actual, &expected);
+        assert!(
+            max_diff <= 1e-4 * max_ref.max(1.0),
+            "tiny tower, {place}: max diff {max_diff} (ref max {max_ref})"
+        );
+    };
+    compare("processor");
+    #[cfg(feature = "gpu")]
+    if use_gpu(&tower) {
+        compare("GPU");
+        assert!(tower.is_on_gpu());
     }
-    assert!(
-        max_diff <= 1e-4 * max_ref.max(1.0),
-        "tiny tower max diff {max_diff} (ref max {max_ref})"
-    );
+}
+
+fn largest_difference(actual: &[f32], expected: &[f32]) -> f32 {
+    assert_eq!(actual.len(), expected.len());
+    let off = |(a, e): (&f32, &f32)| {
+        assert!(a.is_finite(), "not a number: {a}");
+        (a - e).abs()
+    };
+    actual.iter().zip(expected).map(off).fold(0f32, f32::max)
 }
 
 /// A tiny `mmproj`, the same as in `scripts/vision_reference.py`.
@@ -452,16 +460,103 @@ fn tiny_towers_match_the_float64_reference() {
             "deepseek_v41" => (&pixels[..4 * 5 * 3 * 4 * 4], (1, 4, 5)),
             _ => (&pixels[..], (1, 4, 6)),
         };
-        let rows = tower.encode_pixels(pixels, grid).unwrap();
+        #[cfg(feature = "gpu")]
+        let patches = grid.1 * grid.2;
         assert_eq!(tower.router_bias().is_empty(), projector != "deepseek_v41");
         let expected = json_f32_array(&golden[projector]);
-        assert_eq!(rows.len(), expected.len());
         let largest = expected.iter().fold(0f32, |m, v| m.max(v.abs()));
-        for (i, (got, want)) in rows.iter().zip(&expected).enumerate() {
-            let off = (got - want).abs();
-            assert!(off <= 2e-5 * largest, "{projector} {i}: {got} {want}");
+        let compare = |place: &str| {
+            let rows = tower.encode_pixels(pixels, grid).unwrap();
+            assert_eq!(rows.len(), expected.len());
+            for (i, (got, want)) in rows.iter().zip(&expected).enumerate() {
+                let off = (got - want).abs();
+                assert!(
+                    off <= 2e-5 * largest,
+                    "{projector} {place} {i}: {got} {want}"
+                );
+            }
+        };
+        compare("processor");
+        #[cfg(feature = "gpu")]
+        {
+            // More patches than the kernels take at a time.
+            let grid = match projector {
+                "deepseek_v41" => (1, 19, 25),
+                _ => (1, 20, 26),
+            };
+            let large = gen_pixels("large", grid.1 * grid.2 * pixels.len() / patches);
+            let expected = tower.encode_pixels(&large, grid).unwrap();
+            if use_gpu(&tower) {
+                compare("GPU");
+                let rows = tower.encode_pixels(&large, grid).unwrap();
+                assert!(tower.is_on_gpu(), "{projector}");
+                let largest = expected.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let off = largest_difference(&rows, &expected) / largest;
+                assert!(off <= 5e-5, "{projector}: {off}");
+            }
         }
     }
+}
+
+/// `LOKI_VISION_MMPROJ`, with `LOKI_VISION_GRID` patches (default: 48x64).
+#[cfg(feature = "gpu")]
+#[test]
+fn a_real_tower_computes_the_same_on_the_gpu() {
+    let Ok(mmproj) = std::env::var("LOKI_VISION_MMPROJ") else {
+        eprintln!("skipping a_real_tower_computes_the_same_on_the_gpu: LOKI_VISION_MMPROJ unset");
+        return;
+    };
+    let grid = std::env::var("LOKI_VISION_GRID").unwrap_or("48x64".into());
+    let (rows, cols) = grid.split_once('x').unwrap();
+    let grid: (usize, usize, usize) = (1, rows.parse().unwrap(), cols.parse().unwrap());
+    let tower = VisionTower::open(Path::new(&mmproj)).unwrap();
+    // Smooth like a photo, with a few edges.
+    let size = tower.config().patch_dim().unwrap();
+    let pixels: Vec<f32> = (0..grid.1 * grid.2 * size)
+        .map(|i| ((i / size) as f32 * 0.37).sin() + if i % size < size / 3 { 0.4 } else { -0.2 })
+        .collect();
+    let time = |what: &str| {
+        let started = std::time::Instant::now();
+        let rows = tower.encode_pixels(&pixels, grid).unwrap();
+        println!("{what}: {:.3} s", started.elapsed().as_secs_f32());
+        rows
+    };
+    time("processor, first");
+    let expected = time("processor");
+    if !use_gpu(&tower) {
+        return;
+    }
+    time("GPU, first");
+    let actual = time("GPU");
+    time("GPU, again");
+    assert!(tower.is_on_gpu());
+    let width = tower.layout().text_hidden_size;
+    let (worst, mean) = cosines(&actual, &expected, width);
+    println!("cosine: worst {worst:.7}, mean {mean:.7}");
+    assert!(worst > 0.999, "{worst}");
+}
+
+/// The worst and the mean cosine between the rows of two matrices.
+fn cosines(a: &[f32], b: &[f32], width: usize) -> (f32, f32) {
+    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+    let cosines: Vec<f32> = a
+        .chunks_exact(width)
+        .zip(b.chunks_exact(width))
+        .map(|(a, b)| dot(a, b) / (dot(a, a) * dot(b, b)).sqrt())
+        .collect();
+    let mean = cosines.iter().sum::<f32>() / cosines.len() as f32;
+    (cosines.iter().copied().fold(1.0, f32::min), mean)
+}
+
+/// Let the blocks compute on the GPU, if there is one.
+#[cfg(feature = "gpu")]
+fn use_gpu(tower: &VisionTower) -> bool {
+    if loki_engine::gpu_headless::open().is_none() {
+        eprintln!("without a GPU adapter, only the processor is tested");
+        return false;
+    }
+    tower.use_gpu();
+    true
 }
 
 #[test]
@@ -478,13 +573,20 @@ fn tiny_tower_f16_weights_stay_close() {
     let gguf = build_tiny_mmproj(&TINY, GgmlType::F16, None);
     let (cfg, layout) = MmprojConfig::from_gguf(&gguf).unwrap();
     let tower = VisionTower::from_parts(gguf, cfg, layout).unwrap();
-    let actual = tower.encode_pixels(&pixels, grid).unwrap();
-    let max_diff = actual
-        .iter()
-        .zip(expected.iter())
-        .map(|(a, e)| (a - e).abs())
-        .fold(0f32, f32::max);
-    assert!(max_diff < 5e-3, "f16 tiny tower max diff {max_diff}");
+    let compare = |place: &str| {
+        let actual = tower.encode_pixels(&pixels, grid).unwrap();
+        let max_diff = largest_difference(&actual, &expected);
+        assert!(
+            max_diff < 5e-3,
+            "f16 tiny tower, {place}: max diff {max_diff}"
+        );
+    };
+    compare("processor");
+    #[cfg(feature = "gpu")]
+    if use_gpu(&tower) {
+        compare("GPU");
+        assert!(tower.is_on_gpu());
+    }
 }
 
 #[test]
@@ -728,16 +830,7 @@ fn real_image_embeddings_match_reference_env_gated() {
         (prepared.merged_tokens, tokens * width),
         (tokens, rows.len())
     );
-    let cosines: Vec<f32> = rows
-        .chunks_exact(width)
-        .zip(expected.chunks_exact(width))
-        .map(|(a, b)| {
-            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
-            dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
-        })
-        .collect();
-    let worst = cosines.iter().copied().fold(1.0, f32::min);
-    let mean = cosines.iter().sum::<f32>() / cosines.len() as f32;
+    let (worst, mean) = cosines(&rows, &expected, width);
     println!("{tokens} tokens in {seconds:.2} s: cosine mean {mean:.6}, worst {worst:.6}");
     assert!(mean > 0.99 && worst > 0.95, "mean {mean}, worst {worst}");
 }

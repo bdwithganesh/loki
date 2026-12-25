@@ -1,6 +1,7 @@
 //! How much video memory there is, and buffers that take no more than they need.
 
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::gpu_gemm::UNIT_BYTES;
@@ -35,10 +36,22 @@ pub fn available_mib() -> Option<u64> {
     })
 }
 
+/// MiB that the default budgets leave for the image encoder.
+static FOR_IMAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Let the default budgets of the model that is loaded next leave so much video memory free.
+/// Once the memory is full, the driver moves parts of the model out of it, and reading a
+/// prompt took three times as long.
+pub(crate) fn leave_free(bytes: u64) {
+    FOR_IMAGES.store(bytes.div_ceil(MIB), Ordering::Relaxed);
+}
+
 /// Default budget in MiB of a backend that asks for `base_mib` on a card with 16 GB:
 /// what remains if as much stays free as there.
 pub fn default_vram_budget_mib_for(memory: &HostMemory, base_mib: u64, low_memory: bool) -> u64 {
-    let base = available_mib().map_or(base_mib, |available| scaled(base_mib, available));
+    let base = available_mib().map_or(base_mib, |available| {
+        scaled(base_mib, available, FOR_IMAGES.load(Ordering::Relaxed))
+    });
     crate::memory::default_vram_budget_mib_for(memory, base, low_memory)
 }
 
@@ -47,9 +60,10 @@ pub fn default_vram_budget_mib(base_mib: u64, low_memory: bool) -> u64 {
     default_vram_budget_mib_for(&HostMemory::cached(), base_mib, low_memory)
 }
 
-fn scaled(base_mib: u64, available_mib: u64) -> u64 {
-    // For the driver, kernels and intermediate results.
-    let beside = TUNED_MIB.saturating_sub(base_mib);
+fn scaled(base_mib: u64, available_mib: u64, for_images: u64) -> u64 {
+    // For the driver, kernels and intermediate results. Models with a smaller base leave more
+    // than they need: MiMo took 12.0 of 15 GiB with images.
+    let beside = TUNED_MIB.saturating_sub(base_mib).max(for_images);
     available_mib
         .saturating_sub(beside)
         .max(available_mib / 2)
@@ -336,15 +350,18 @@ mod tests {
     #[test]
     fn budgets_follow_the_video_memory() {
         // The card of the defaults.
-        assert_eq!(scaled(12_288, TUNED_MIB), 12_288);
-        assert_eq!(scaled(14_336, TUNED_MIB), 14_336);
+        assert_eq!(scaled(12_288, TUNED_MIB, 0), 12_288);
+        assert_eq!(scaled(14_336, TUNED_MIB, 0), 14_336);
         // Larger and smaller ones, and one that another program uses too.
-        assert_eq!(scaled(12_288, TUNED_MIB + 8192), 12_288 + 8192);
-        assert_eq!(scaled(12_288, 11_264), 8272);
-        assert_eq!(scaled(12_288, 3584), 1792);
+        assert_eq!(scaled(12_288, TUNED_MIB + 8192, 0), 12_288 + 8192);
+        assert_eq!(scaled(12_288, 11_264, 0), 8272);
+        assert_eq!(scaled(12_288, 3584, 0), 1792);
+        // With images, there is room beside the first already.
+        assert_eq!(scaled(12_288, TUNED_MIB, 400), 12_288);
+        assert_eq!(scaled(15_360, TUNED_MIB, 400), TUNED_MIB - 400);
         // More than there is.
-        assert_eq!(scaled(20_480, TUNED_MIB), TUNED_MIB);
-        assert_eq!(scaled(15_360, 0), 1);
+        assert_eq!(scaled(20_480, TUNED_MIB, 0), TUNED_MIB);
+        assert_eq!(scaled(15_360, 0, 0), 1);
     }
 
     #[test]

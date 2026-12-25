@@ -7435,6 +7435,28 @@ impl Engine {
                 offload_plan = Some(plan);
             }
         }
+        let open_vision = |path: &Path| {
+            let max_pixels = options.image_max_pixels;
+            crate::vision::VisionRuntime::open(path, config.n_embd, &tokenizer, max_pixels)
+        };
+        let vision_runtime = if let Some(mmproj_path) = options.mmproj.as_deref() {
+            if !(minimaxm3 || qwen4exp || glm5_next || muse_glimmer || mimo2 || deepseek_v41) {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "vision: image input is supported for {MINIMAXM3_ARCH}, {QWEN4EXP_ARCH}, {GLM5_NEXT_ARCH}, {MUSE_GLIMMER_ARCH}, {MIMO2_ARCH} and {DEEPSEEK_V41_ARCH}, not for '{}'",
+                    config.arch
+                )));
+            }
+            Some(open_vision(mmproj_path)?)
+        } else if deepseek_v41 && container {
+            // The container brings its own tower. Text works without it.
+            open_vision(path)
+                .map_err(|e| warnings.push(format!("no image input: {e}")))
+                .ok()
+        } else {
+            None
+        };
+        #[cfg(feature = "gpu")]
+        crate::gpu_memory::leave_free(vision_runtime.as_ref().map_or(0, |v| v.tower().gpu_bytes()));
         let mut deepseek_runtime: Option<DeepSeekRuntime> = None;
         let (mut runners, mut backend_label) = if deepseek_v41 {
             let dcfg = deepseek_cfg.as_ref().expect("deepseek config built above");
@@ -7663,26 +7685,6 @@ impl Engine {
             ModelKind::SentencePiece => "llama",
         }
         .to_string();
-        let open_vision = |path: &Path| {
-            let max_pixels = options.image_max_pixels;
-            crate::vision::VisionRuntime::open(path, config.n_embd, &tokenizer, max_pixels)
-        };
-        let vision_runtime = if let Some(mmproj_path) = options.mmproj.as_deref() {
-            if !(minimaxm3 || qwen4exp || glm5_next || muse_glimmer || mimo2 || deepseek_v41) {
-                return Err(EngineError::UnsupportedFeature(format!(
-                    "vision: image input is supported for {MINIMAXM3_ARCH}, {QWEN4EXP_ARCH}, {GLM5_NEXT_ARCH}, {MUSE_GLIMMER_ARCH}, {MIMO2_ARCH} and {DEEPSEEK_V41_ARCH}, not for '{}'",
-                    config.arch
-                )));
-            }
-            Some(open_vision(mmproj_path)?)
-        } else if deepseek_v41 && container {
-            // The container brings its own tower. Text works without it.
-            open_vision(path)
-                .map_err(|e| warnings.push(format!("no image input: {e}")))
-                .ok()
-        } else {
-            None
-        };
         let vision_summary = vision_runtime.as_ref().map(|v| v.summary().clone());
         let host_cache_bytes = if let Some(runtime) = deepseek_runtime.as_ref() {
             runtime.expert_cache_mib.saturating_mul(MIB)
@@ -7707,6 +7709,10 @@ impl Engine {
             0
         };
         let gpu_active = backend_label.starts_with("gpu") || backend_label.starts_with("hybrid");
+        #[cfg(feature = "gpu")]
+        if let Some(vision) = vision_runtime.as_ref().filter(|_| gpu_active) {
+            vision.tower().use_gpu();
+        }
         // Default VRAM budgets of the backends, whose own constants do not exist
         // without the GPU feature.
         let base_vram_mib = if muse_glimmer || qwen4exp_summary.is_some() {

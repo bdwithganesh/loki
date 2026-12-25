@@ -37,12 +37,20 @@ impl std::fmt::Display for GpuErrors {
 pub(crate) struct ErrorScope<'a> {
     device: &'a wgpu::Device,
     is_open: bool,
-    _turn: Turn,
+    _turn: Option<Turn>,
 }
 
 impl<'a> ErrorScope<'a> {
     pub(crate) fn new(device: &'a wgpu::Device) -> Self {
-        let turn = turn();
+        Self::open(device, Some(turn()))
+    }
+
+    /// Without a turn, for a device that no other thread uses at the same time.
+    pub(crate) fn alone(device: &'a wgpu::Device) -> Self {
+        Self::open(device, None)
+    }
+
+    fn open(device: &'a wgpu::Device, turn: Option<Turn>) -> Self {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         Self {

@@ -323,6 +323,9 @@ struct Head {
     /// Several answers share the steps of the GPU, so that many agents are worth a cache
     /// each.
     together: bool,
+    /// The file has an image encoder of its own.
+    #[serde(skip)]
+    sees: bool,
 }
 
 fn head_of(path: &Path) -> Head {
@@ -335,10 +338,20 @@ fn head_of(path: &Path) -> Head {
         None
     };
     let Some(file) = file else {
-        let architecture = loki_formats::architecture_of(path);
+        let container = loki_formats::LegacyV3File::open(path).ok();
+        let text = container.as_ref().and_then(|file| file.component("text"));
+        let number = |name: &str| {
+            let value = text?.config.as_ref()?.get(name)?.as_u64()?;
+            usize::try_from(value).ok()
+        };
         return Head {
-            architecture,
-            ..Head::default()
+            architecture: loki_formats::architecture_of(path),
+            context: number("max_position_embeddings"),
+            layers: number("num_hidden_layers"),
+            together: false,
+            sees: container
+                .as_ref()
+                .is_some_and(loki_formats::legacy_v3_vision::has_deepseek_v41_vision),
         };
     };
     let architecture = file.architecture().map(str::to_owned);
@@ -359,6 +372,7 @@ fn head_of(path: &Path) -> Head {
         layers: number("block_count"),
         together: !own && number("expert_count").unwrap_or(0) == 0,
         architecture,
+        sees: false,
     }
 }
 
@@ -491,7 +505,7 @@ fn installed(state: &AppState) -> Vec<(PathBuf, Installed)> {
                 .map_or(name, |(name, _)| name)
                 .to_owned(),
             bytes,
-            vision: projector_of(&path).is_some(),
+            vision: head.sees || projector_of(&path).is_some(),
             head,
         };
         (path, installed)

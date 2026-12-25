@@ -2,8 +2,8 @@
 
 Loki reads images with Qwen4, GLM-5.3-Flash, MiniMax-M3.1-Flash, MiMo-V2.6-Flash,
 Muse-Glimmer and DeepSeek-V4.1-Flash. The vision tower comes from a separate multimodal projector
-file (`mmproj` GGUF), or for DeepSeek from the container of the model, and runs in Rust on the CPU; the text model runs where it always does (GPU, hybrid or
-CPU). The projected image rows replace the token embeddings at the image
+file (`mmproj` GGUF), or for DeepSeek from the container of the model. It runs on the GPU if the
+text model uses one, and otherwise on the CPU. The projected image rows replace the token embeddings at the image
 positions of the prompt.
 
 | Text model | Projector type | Tower | Image input |
@@ -122,30 +122,47 @@ Cached prompt state that depends on an image is never reused for another request
   (MiMo 0.997). Float64 calculations of the real GLM, MiMo and Muse towers settle it:
   Loki matches them with 1.000000, and the other output matches them only after the
   same rounding is added.
+* On the GPU, the towers match the same references within the same limits. For the real files of all
+  six models the rows of the GPU and the CPU have a cosine similarity of 0.9999998 or more on
+  average; the worst single row had 0.99987 (GLM).
 * The real DeepSeek tower matches a float64 calculation of the published formulas with
   1.000000 (worst token 0.999999) on three pictures, and its image sizes match the
   published image processor on 20,000 random sizes and limits.
 
 ## Speed
 
-Ryzen 9 7950X, 32 threads, release build, tower only:
+Tower only, on a Ryzen 9 7950X with 32 threads and on an RTX 4080:
 
-| Projector | Image tokens | Time |
-|---|---|---|
-| `qwen3vl_merger` | 98 | 0.77 s |
-| `qwen3vl_merger` | 504 | 2.9 s |
-| `qwen3vl_merger` | 880 | 5.8 s |
-| `glm5v` | 128 | 1.1 s |
-| `minimax_m3` | 128 | 1.4 s |
-| `mimovl` | 98 | 1.1 s |
-| `mimovl` | 504 | 4.1 s |
-| `muse-glimmer` | 128 | 2.6 s |
-| `muse-glimmer` | 640 | 11.7 s |
-| `deepseek_v41` | 202 | 2.8 s |
-| `deepseek_v41` | 314 | 5.3 s |
+| Projector | Image tokens | CPU | GPU |
+|---|---|---|---|
+| `qwen3vl_merger` | 98 | 0.64 s | 0.09 s |
+| `qwen3vl_merger` | 880 | 5.0 s | 0.59 s |
+| `glm5v` | 128 | 0.92 s | 0.15 s |
+| `glm5v` | 880 | 5.9 s | 0.80 s |
+| `minimax_m3` | 128 | 1.0 s | 0.27 s |
+| `mimovl` | 98 | 0.97 s | 0.09 s |
+| `mimovl` | 504 | 3.6 s | 0.29 s |
+| `muse-glimmer` | 128 | 2.2 s | 0.26 s |
+| `muse-glimmer` | 640 | 10.5 s | 0.97 s |
+| `deepseek_v41` | 1728 patches | 2.7 s | 0.25 s |
+| `deepseek_v41` | 3024 patches | 5.4 s | 0.41 s |
+
+The first image of a server takes up to 0.3 s more. With Qwen4 on the same card, the first token
+after a new 1280×720 picture came after 3.5 s instead of 8.3 s, and after eight pictures of 640×360
+after 6.9 s instead of 14.8 s. What remains is the text model reading the 920 and 1,815 tokens.
+
+The GPU computes the blocks of the tower; the patches before and the projector after them take the
+CPU less than 0.2 s. The weights stay in the file and go to the GPU block by block for every image,
+which takes 0.05 to 0.1 s of the times above. So the tower needs 150 to 400 MiB of video memory, and
+that only while it works. The default memory budget of the text model leaves this much free: when it
+did not, the driver moved parts of the model out of the video memory, and some prompts were read
+at a third of the speed. Leaving it free costs Qwen4 123 of 6,314 experts in the cache and no speed that
+could be measured. A budget set with `--vram-budget-mib` is taken as it is.
+
+If the GPU cannot compute a tower, the CPU does it, and the log says so.
 
 A 1280×720 invoice with 16-pixel text sent to Qwen4 through the server took
-11.7 s including 185 answer tokens; every item, number, the address, the date and
+11.7 s including 185 answer tokens when the tower still ran on the CPU; every item, number, the address, the date and
 the button label were read correctly. MiMo, Muse and DeepSeek also read all of it at
 their default limits; DeepSeek took 64 s including 285 answer tokens.
 
@@ -167,5 +184,4 @@ files run only with these variables:
 
 ## Not done
 
-* The tower on the GPU.
 * Video, audio, and images in the completion endpoints and `count_tokens`.

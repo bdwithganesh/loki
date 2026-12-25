@@ -31,6 +31,8 @@
   the last place before the change.
 - Conversations with images are kept as well. Before, every request with an image in it read the whole
   conversation again.
+- The GPU also encodes images, 4 to 13 times as fast as the processor. With Qwen4-35B, the answer to
+  a new picture of 1280×720 begins after 3.5 s instead of 8.3 s.
 - The page lets the server read the instructions of the agent when it is opened. With Qwen4-35B the
   first step of a first chat took 5.9 s instead of 13.1 s.
 - Twenty conversations with an 8B model get 437 tokens per second together, instead of 107 for one.
@@ -43,6 +45,7 @@
 - Errors while an answer is streamed are written into the log of the server.
 - If the GPU refused memory to one conversation while another one was getting some, the other one
   could be told of the error, and the first went on without its memory.
+- The list of models on the page did not say that DeepSeek sees images, and how long its context is.
 - Drawings that are wider than the panel beside the chat were cut off, and numbers in tables could
   break in the middle.
 
