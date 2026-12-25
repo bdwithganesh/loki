@@ -476,13 +476,23 @@ fn explain(error: &str, code: &str) -> String {
         "None",
         "len(",
     ];
-    let looks_like_python = !code.contains(';')
-        && !code.contains("=>")
-        && !code.contains("function")
-        && python.iter().any(|sign| code.contains(sign));
+    // No line of JavaScript that begins like this ends with a colon.
+    let heads = [
+        "for ", "if ", "while ", "with ", "def ", "elif ", "else:", "try:",
+    ];
+    let is_head = |line: &str| {
+        let line = line.trim();
+        line.ends_with(':') && heads.iter().any(|head| line.starts_with(head))
+    };
+    let looks_like_python = code.lines().any(is_head)
+        || !code.contains(';')
+            && !code.contains("=>")
+            && !code.contains("function")
+            && python.iter().any(|sign| code.contains(sign));
     if looks_like_python {
         return format!(
-            "{error}\nThis tool runs JavaScript, not Python. Write the same in JavaScript."
+            "{error}\nThis tool runs JavaScript, not Python. Write the same in JavaScript, with \
+             loops like: for (const [name, price] of rows) {{ print(name, price * 2); }}"
         );
     }
     if error.contains("require") || error.contains("fetch") || error.contains("document") {
@@ -922,6 +932,16 @@ mod tests {
             error.text
         );
         assert!(run("import math\nprint(math.sqrt(2))")
+            .text
+            .contains("not Python"));
+        for python in [
+            "rows = [(3, 5.45), (2, 7.90)]\nfor q,p in rows:\n    print(q, round(q*p, 2))",
+            "x = 3;\nif x > 2:\n    print(x)",
+        ] {
+            let error = run(python).text;
+            assert!(error.contains("not Python"), "{error}");
+        }
+        assert!(!run("switch (1) {\n  case 1:\n  default:\n    print(1")
             .text
             .contains("not Python"));
         assert!(run("await Promise.reject(new Error('no'))")

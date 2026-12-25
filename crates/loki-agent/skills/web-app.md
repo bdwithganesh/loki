@@ -1,7 +1,7 @@
 ---
 name: web-app
 description: Games, tools and interactive programs that run in the browser
-about: game, snake, tetris, chess, tic tac toe, calculator app, timer, todo, to do list, web app, simulation, animation, interactive, quiz, clock, tool, app, visualizer, khel, page that, page where, page which, page to
+about: game, snake, tetris, chess, tic tac toe, calculator app, calculator, timer, todo, to do list, web app, simulation, animation, interactive, quiz, clock, tool, app, visualizer, khel, page that, page where, page which, page to
 unless: write a page, one page, landing page
 doing: make, build, create, design, write, generate, code, develop, bana, banao, banado, banana, banaye, chahiye, need, want
 needs: show_page

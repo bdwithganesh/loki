@@ -45,6 +45,9 @@
 
 - The agent asked for a program where only a form was wanted, such as a list in alphabetical order,
   and spoiled right answers that way.
+- A model that writes Python where JavaScript runs is told so for loops as well. Checking a photo of a
+  receipt took four tries and 13 s, and now two and 5 s.
+- Numbers like 5 136 are no longer divided between two lines on the page.
 - Qwen4-35B on the GPU could end an answer with the error "batch dispatch budget exceeded", mostly
   after an earlier answer had been cut off.
 - An answer ended after 512 tokens if the client named no limit. Now it may have 32,768.

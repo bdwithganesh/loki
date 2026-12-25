@@ -200,8 +200,12 @@ function inline(text) {
   return out;
 }
 
+/** A number like 5 136, which must not be divided between two lines. */
+const GROUPED = /(?<![\d.,])\d{1,3}(?: \d{3})+(?!\d)/g;
+
 /** Text in which two spaces or a backslash before a line end break the line. */
 function plain(text) {
+  text = text.replace(GROUPED, (number) => number.replaceAll(" ", "\u00a0"));
   return text.split(/(?: {2,}|\\)\n/).flatMap((part, i) => (i ? [el("br"), part] : [part]));
 }
 

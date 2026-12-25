@@ -427,7 +427,13 @@ mod tests {
                 "Build a page that splits a restaurant bill between friends",
                 "web-app",
             ),
+            (
+                "Make a page with a tip calculator: bill, tip in percent, number of people",
+                "web-app",
+            ),
             ("Write a function that merges two sorted lists", "coding"),
+            ("Write a calculator in Rust with tests", "coding"),
+            ("Write a Python function for a calculator", "coding"),
             ("Fix the bug in src/parser.rs", "coding"),
             (
                 "Which month had the highest revenue in sales.csv?",
