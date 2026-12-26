@@ -75,9 +75,12 @@ var<workgroup> sh_g: array<f32, 256>;
 var<workgroup> sh_f: array<f32, 2056>;
 var<workgroup> sh_s: f32;
 var<workgroup> sh_u: array<u32, 256>;
+var<workgroup> sh_h: array<atomic<u32>, 256>;
 var<workgroup> sh_v: array<vec4<f32>, 256>;
 var<workgroup> sh_key: atomic<u32>;
 var<workgroup> sh_idx: atomic<u32>;
+// Atomic view of binding 3, used only by `indexer_radix_hist`.
+@group(0) @binding(3) var<storage, read_write> A2: array<atomic<u32>>;
 
 // Recurrent inputs live in rings indexed by position, so dropping rejected
 // tokens only moves the position back. Rings hold the history a kernel reads
@@ -1001,6 +1004,8 @@ fn moe_combine_hc_norm(
 // attended positions as the CPU `select_indexer_blocks` +
 // `indexer_attended_positions` (top-k with ties preferring lower block
 // indices, then every token of selected blocks plus the trailing tokens).
+// Uses a 4-pass 8-bit (256-bin) shared-memory radix select instead of 32
+// bit-by-bit passes, and tracks `gt` across passes to skip a separate pass.
 @compute @workgroup_size(256)
 fn indexer_select_attended(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -1013,45 +1018,324 @@ fn indexer_select_attended(
     let tail_count = tokens % ratio;
     let scores = wg.y * P.c;
     let positions = P.off1 + wg.y * P.h;
-    // Radix select the k-th largest score key.
-    var prefix: u32 = 0u;
-    var kleft: u32 = k;
-    for (var bi: i32 = 31; bi >= 0; bi = bi - 1) {
-        let sh = u32(bi);
-        let bit = 1u << sh;
-        let want = (prefix >> sh) | 1u;
-        var cnt: f32 = 0.0;
-        for (var i: u32 = tid; i < n; i = i + 256u) {
-            if ((f32_key(r0(scores + i)) >> sh) == want) {
-                cnt = cnt + 1.0;
+    if (k > 0u) {
+        // 4-pass 8-bit radix select for the k-th largest score key.
+        var prefix: u32 = 0u;
+        var mask: u32 = 0u;
+        var kleft: u32 = k;
+        for (var round: u32 = 0u; round < 4u; round = round + 1u) {
+            let sh = 24u - round * 8u;
+            atomicStore(&sh_h[tid], 0u);
+            workgroupBarrier();
+            for (var i: u32 = tid; i < n; i = i + 256u) {
+                let key = f32_key(r0(scores + i));
+                if ((key & mask) == prefix) {
+                    atomicAdd(&sh_h[(key >> sh) & 0xffu], 1u);
+                }
+            }
+            workgroupBarrier();
+            sh_u[tid] = atomicLoad(&sh_h[tid]);
+            workgroupBarrier();
+            if (tid == 0u) {
+                var acc: u32 = 0u;
+                var chosen: u32 = 0u;
+                for (var b: i32 = 255; b >= 0; b = b - 1) {
+                    let c = sh_u[u32(b)];
+                    if (acc + c >= kleft) {
+                        chosen = u32(b);
+                        break;
+                    }
+                    acc = acc + c;
+                }
+                sh_u[0] = chosen;
+                sh_u[1] = acc;
+            }
+            workgroupBarrier();
+            let chosen = sh_u[0];
+            let gt_delta = sh_u[1];
+            prefix = prefix | (chosen << sh);
+            mask = mask | (0xffu << sh);
+            kleft = kleft - gt_delta;
+        }
+        let thr = prefix;
+        let tie_quota = kleft;
+        let chunk = (n + 255u) / 256u;
+        let start = min(tid * chunk, n);
+        let end = min(start + chunk, n);
+        var gt_local: u32 = 0u;
+        var ties_local: u32 = 0u;
+        for (var i: u32 = start; i < end; i = i + 1u) {
+            let key = f32_key(r0(scores + i));
+            if (key > thr) {
+                gt_local = gt_local + 1u;
+            } else if (key == thr) {
+                ties_local = ties_local + 1u;
             }
         }
-        let ones = u32(reduce_sum_256(cnt, tid));
-        if (ones >= kleft) {
-            prefix = prefix | bit;
-        } else {
-            kleft = kleft - ones;
+        sh_u[tid] = ties_local;
+        workgroupBarrier();
+        if (tid == 0u) {
+            var acc: u32 = 0u;
+            for (var t: u32 = 0u; t < 256u; t = t + 1u) {
+                let v = sh_u[t];
+                sh_u[t] = acc;
+                acc = acc + v;
+            }
+        }
+        workgroupBarrier();
+        let ties_before = sh_u[tid];
+        var tie_take: u32 = 0u;
+        if (ties_before < tie_quota) {
+            tie_take = min(ties_local, tie_quota - ties_before);
+        }
+        let sel = gt_local + tie_take;
+        workgroupBarrier();
+        sh_u[tid] = sel;
+        workgroupBarrier();
+        if (tid == 0u) {
+            var acc: u32 = 0u;
+            for (var t: u32 = 0u; t < 256u; t = t + 1u) {
+                let v = sh_u[t];
+                sh_u[t] = acc;
+                acc = acc + v;
+            }
+        }
+        workgroupBarrier();
+        var out_idx = sh_u[tid] * ratio;
+        var tie_emitted: u32 = 0u;
+        for (var i: u32 = start; i < end; i = i + 1u) {
+            let key = f32_key(r0(scores + i));
+            var chosen = false;
+            if (key > thr) {
+                chosen = true;
+            } else if (key == thr && tie_emitted < tie_take) {
+                chosen = true;
+                tie_emitted = tie_emitted + 1u;
+            }
+            if (chosen) {
+                for (var r: u32 = 0u; r < ratio; r = r + 1u) {
+                    B1[positions + out_idx + r] = i * ratio + r;
+                }
+                out_idx = out_idx + ratio;
+            }
         }
     }
-    let thr = prefix;
-    var gt_cnt: f32 = 0.0;
-    for (var i: u32 = tid; i < n; i = i + 256u) {
-        if (f32_key(r0(scores + i)) > thr) {
-            gt_cnt = gt_cnt + 1.0;
+    if (tid == 0u) {
+        let tail_base = k * ratio;
+        for (var r: u32 = 0u; r < tail_count; r = r + 1u) {
+            B1[positions + tail_base + r] = n * ratio + r;
         }
     }
-    let gt = u32(reduce_sum_256(gt_cnt, tid));
-    let tie_quota = k - gt;
-    let chunk = (n + 255u) / 256u;
-    let start = tid * chunk;
-    let end = min(start + chunk, n);
-    var ties: u32 = 0u;
-    for (var i: u32 = start; i < end; i = i + 1u) {
-        if (f32_key(r0(scores + i)) == thr) {
-            ties = ties + 1u;
+}
+
+// ---- Multi-workgroup 8-bit radix indexer selection ----
+// Scratch layout per token at `P.off2 + wg.y * P.h` (400 u32 words):
+//   [0..256)   histogram bins
+//   [256]      prefix (becomes threshold after 4th pass)
+//   [257]      kleft
+//   [258]      tie_quota
+//   [260..292) per-workgroup tie counts (up to 32 groups)
+//   [292..324) per-workgroup strictly-greater counts
+//   [324..356) per-workgroup ties prefix sum
+//   [356..388) per-workgroup output-block prefix sum
+const RADIX_ST_PREFIX: u32 = 256u;
+const RADIX_ST_KLEFT: u32 = 257u;
+const RADIX_ST_TIE_QUOTA: u32 = 258u;
+const RADIX_WG_TIES: u32 = 260u;
+const RADIX_WG_GT: u32 = 292u;
+const RADIX_WG_TIES_BEFORE: u32 = 324u;
+const RADIX_WG_OUT_BEFORE: u32 = 356u;
+
+fn reduce_sum_u32_256(val: u32, tid: u32) -> u32 {
+    sh_u[tid] = val;
+    workgroupBarrier();
+    for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {
+        if (tid < stride) {
+            sh_u[tid] = sh_u[tid] + sh_u[tid + stride];
+        }
+        workgroupBarrier();
+    }
+    return sh_u[0];
+}
+
+// B2 = scratch. Grid = (1, m). Zeroes histogram and initializes state.
+@compute @workgroup_size(256)
+fn indexer_radix_init(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let base = P.off2 + wg.y * P.h;
+    B2[base + tid] = 0u;
+    if (tid == 0u) {
+        B2[base + RADIX_ST_PREFIX] = 0u;
+        B2[base + RADIX_ST_KLEFT] = P.k;
+        B2[base + RADIX_ST_TIE_QUOTA] = P.k;
+    }
+}
+
+// B0 = scores, A2 = scratch (atomic view). Grid = (P.f, m).
+// P.a = ratio, P.b = pos, P.c = blocks stride, P.d = shift, P.e = mask, P.f = groups.
+@compute @workgroup_size(256)
+fn indexer_radix_hist(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let tokens = P.b + wg.y + 1u;
+    let n = tokens / P.a;
+    let scores = wg.y * P.c;
+    let base = P.off2 + wg.y * P.h;
+    let wg_chunk = (n + P.f - 1u) / P.f;
+    let wg_start = min(wg.x * wg_chunk, n);
+    let wg_end = min(wg_start + wg_chunk, n);
+    var prefix: u32 = 0u;
+    if (P.e != 0u) {
+        prefix = atomicLoad(&A2[base + RADIX_ST_PREFIX]);
+    }
+    atomicStore(&sh_h[tid], 0u);
+    workgroupBarrier();
+    for (var i: u32 = wg_start + tid; i < wg_end; i = i + 256u) {
+        let key = f32_key(r0(scores + i));
+        if ((key & P.e) == prefix) {
+            atomicAdd(&sh_h[(key >> P.d) & 0xffu], 1u);
         }
     }
-    sh_u[tid] = ties;
+    workgroupBarrier();
+    let c = atomicLoad(&sh_h[tid]);
+    if (c != 0u) {
+        atomicAdd(&A2[base + tid], c);
+    }
+}
+
+// B2 = scratch. Grid = (1, m). Picks winning byte, updates prefix/kleft, zeroes histogram.
+@compute @workgroup_size(256)
+fn indexer_radix_step(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let base = P.off2 + wg.y * P.h;
+    sh_u[tid] = B2[base + tid];
+    B2[base + tid] = 0u;
+    workgroupBarrier();
+    if (tid == 0u) {
+        let kleft = B2[base + RADIX_ST_KLEFT];
+        var acc: u32 = 0u;
+        var chosen: u32 = 0u;
+        for (var b: i32 = 255; b >= 0; b = b - 1) {
+            let c = sh_u[u32(b)];
+            if (acc + c >= kleft) {
+                chosen = u32(b);
+                break;
+            }
+            acc = acc + c;
+        }
+        B2[base + RADIX_ST_PREFIX] = B2[base + RADIX_ST_PREFIX] | (chosen << P.d);
+        let rem = kleft - acc;
+        B2[base + RADIX_ST_KLEFT] = rem;
+        B2[base + RADIX_ST_TIE_QUOTA] = rem;
+    }
+}
+
+// B0 = scores, B2 = scratch. Grid = (P.f, m). Counts gt and ties per workgroup slice.
+@compute @workgroup_size(256)
+fn indexer_radix_count(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let tokens = P.b + wg.y + 1u;
+    let n = tokens / P.a;
+    let scores = wg.y * P.c;
+    let base = P.off2 + wg.y * P.h;
+    let thr = B2[base + RADIX_ST_PREFIX];
+    let wg_chunk = (n + P.f - 1u) / P.f;
+    let wg_start = min(wg.x * wg_chunk, n);
+    let wg_end = min(wg_start + wg_chunk, n);
+    var gt_local: u32 = 0u;
+    var ties_local: u32 = 0u;
+    for (var i: u32 = wg_start + tid; i < wg_end; i = i + 256u) {
+        let key = f32_key(r0(scores + i));
+        if (key > thr) {
+            gt_local = gt_local + 1u;
+        } else if (key == thr) {
+            ties_local = ties_local + 1u;
+        }
+    }
+    let total_gt = reduce_sum_u32_256(gt_local, tid);
+    workgroupBarrier();
+    let total_ties = reduce_sum_u32_256(ties_local, tid);
+    if (tid == 0u) {
+        B2[base + RADIX_WG_GT + wg.x] = total_gt;
+        B2[base + RADIX_WG_TIES + wg.x] = total_ties;
+    }
+}
+
+// B2 = scratch. Grid = (1, m). Prefix-sums per-workgroup tie and output-block offsets.
+@compute @workgroup_size(256)
+fn indexer_radix_prefix(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    if (tid == 0u) {
+        let base = P.off2 + wg.y * P.h;
+        let tie_quota = B2[base + RADIX_ST_TIE_QUOTA];
+        var ties_acc: u32 = 0u;
+        var out_acc: u32 = 0u;
+        for (var g: u32 = 0u; g < P.f; g = g + 1u) {
+            let gt_g = B2[base + RADIX_WG_GT + g];
+            let ties_g = B2[base + RADIX_WG_TIES + g];
+            B2[base + RADIX_WG_TIES_BEFORE + g] = ties_acc;
+            B2[base + RADIX_WG_OUT_BEFORE + g] = out_acc;
+            var take_g: u32 = 0u;
+            if (ties_acc < tie_quota) {
+                take_g = min(ties_g, tie_quota - ties_acc);
+            }
+            ties_acc = ties_acc + ties_g;
+            out_acc = out_acc + gt_g + take_g;
+        }
+    }
+}
+
+// B0 = scores, B1 = scratch (positions at P.off1, radix scratch at P.off2). Grid = (P.f, m).
+@compute @workgroup_size(256)
+fn indexer_radix_emit(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let k = P.k;
+    let ratio = P.a;
+    let tokens = P.b + wg.y + 1u;
+    let n = tokens / ratio;
+    let tail_count = tokens % ratio;
+    let scores = wg.y * P.c;
+    let positions = P.off1 + wg.y * P.h;
+    let base = P.off2 + wg.y * P.h;
+    let thr = B1[base + RADIX_ST_PREFIX];
+    let tie_quota = B1[base + RADIX_ST_TIE_QUOTA];
+    let wg_ties_before = B1[base + RADIX_WG_TIES_BEFORE + wg.x];
+    let wg_out_before = B1[base + RADIX_WG_OUT_BEFORE + wg.x];
+    let wg_gt = B1[base + RADIX_WG_GT + wg.x];
+    let wg_ties = B1[base + RADIX_WG_TIES + wg.x];
+    let has_work = wg_gt != 0u || (wg_ties != 0u && wg_ties_before < tie_quota);
+    let wg_chunk = (n + P.f - 1u) / P.f;
+    let wg_start = min(wg.x * wg_chunk, n);
+    let wg_end = min(wg_start + wg_chunk, n);
+    let wg_len = wg_end - wg_start;
+    let lane_chunk = (wg_len + 255u) / 256u;
+    let l_start = min(wg_start + tid * lane_chunk, wg_end);
+    let l_end = min(l_start + lane_chunk, wg_end);
+
+    var gt_local: u32 = 0u;
+    var ties_local: u32 = 0u;
+    if (has_work) {
+        for (var i: u32 = l_start; i < l_end; i = i + 1u) {
+            let key = f32_key(r0(scores + i));
+            if (key > thr) {
+                gt_local = gt_local + 1u;
+            } else if (key == thr) {
+                ties_local = ties_local + 1u;
+            }
+        }
+    }
+    sh_u[tid] = ties_local;
     workgroupBarrier();
     if (tid == 0u) {
         var acc: u32 = 0u;
@@ -1062,20 +1346,12 @@ fn indexer_select_attended(
         }
     }
     workgroupBarrier();
-    let ties_before = sh_u[tid];
-    var sel: u32 = 0u;
-    var tie_local: u32 = 0u;
-    for (var i: u32 = start; i < end; i = i + 1u) {
-        let key = f32_key(r0(scores + i));
-        if (key > thr) {
-            sel = sel + 1u;
-        } else if (key == thr) {
-            if (ties_before + tie_local < tie_quota) {
-                sel = sel + 1u;
-            }
-            tie_local = tie_local + 1u;
-        }
+    let ties_before = wg_ties_before + sh_u[tid];
+    var tie_take: u32 = 0u;
+    if (ties_before < tie_quota) {
+        tie_take = min(ties_local, tie_quota - ties_before);
     }
+    let sel = gt_local + tie_take;
     workgroupBarrier();
     sh_u[tid] = sel;
     workgroupBarrier();
@@ -1088,27 +1364,27 @@ fn indexer_select_attended(
         }
     }
     workgroupBarrier();
-    var out_idx = sh_u[tid] * ratio;
-    var tie_local2: u32 = 0u;
-    for (var i: u32 = start; i < end; i = i + 1u) {
-        let key = f32_key(r0(scores + i));
-        var chosen = false;
-        if (key > thr) {
-            chosen = true;
-        } else if (key == thr) {
-            if (ties_before + tie_local2 < tie_quota) {
+    var out_idx = (wg_out_before + sh_u[tid]) * ratio;
+    var tie_emitted: u32 = 0u;
+    if (has_work) {
+        for (var i: u32 = l_start; i < l_end; i = i + 1u) {
+            let key = f32_key(r0(scores + i));
+            var chosen = false;
+            if (key > thr) {
                 chosen = true;
+            } else if (key == thr && tie_emitted < tie_take) {
+                chosen = true;
+                tie_emitted = tie_emitted + 1u;
             }
-            tie_local2 = tie_local2 + 1u;
-        }
-        if (chosen) {
-            for (var r: u32 = 0u; r < ratio; r = r + 1u) {
-                B1[positions + out_idx + r] = i * ratio + r;
+            if (chosen) {
+                for (var r: u32 = 0u; r < ratio; r = r + 1u) {
+                    B1[positions + out_idx + r] = i * ratio + r;
+                }
+                out_idx = out_idx + ratio;
             }
-            out_idx = out_idx + ratio;
         }
     }
-    if (tid == 0u) {
+    if (wg.x + 1u == P.f && tid == 0u) {
         let tail_base = k * ratio;
         for (var r: u32 = 0u; r < tail_count; r = r + 1u) {
             B1[positions + tail_base + r] = n * ratio + r;

@@ -326,6 +326,7 @@ fn regions(cfg: &Qwen4ExpConfig, draft: bool) -> (ScratchOffsets, Regions, u64) 
         iq,
         ik_raw: iq_raw + iqdim as u32,
         positions,
+        select_scratch: 0,
         attn_out,
         // Only short passes have a use for it.
         attn_partial: attn_out,

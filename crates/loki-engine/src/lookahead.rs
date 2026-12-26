@@ -79,6 +79,14 @@ const MAX_PASS_TOKENS: usize = 8;
 /// Shortest and longest repeated context that a continuation is copied from.
 const LOOKUP_MIN: usize = 3;
 const LOOKUP_MAX: usize = 16;
+/// History length above which `Lookahead::look_up` switches from a reverse linear scan
+/// to an incremental 3-gram chain index.
+const LOOKUP_INDEX_THRESHOLD: usize = 2048;
+/// Hash buckets for the 3-gram lookup index (power of two; 512 KiB).
+const LOOKUP_TABLE_LEN: usize = 1 << 17;
+const LOOKUP_TABLE_MASK: usize = LOOKUP_TABLE_LEN - 1;
+/// Most recent occurrences of the trailing 3-gram checked per lookup.
+const LOOKUP_MAX_PROBES: usize = 128;
 /// A copied token is forwarded if it is expected to be reached and right with at
 /// least this probability: an extra token makes a pass about 20 % longer and an
 /// accepted one saves half a pass.
@@ -177,6 +185,89 @@ impl DraftHabits {
     }
 }
 
+/// Incremental 3-gram chain index over long token histories so prompt lookup stays
+/// O(1) per decode round instead of scanning hundreds of thousands of tokens linearly.
+#[derive(Debug, Clone, Default)]
+struct NgramIndex {
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    indexed_len: usize,
+    first_token: u32,
+    last_token: u32,
+}
+
+impl NgramIndex {
+    fn hash3(a: u32, b: u32, c: u32) -> usize {
+        let mut x = (a as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (b as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ (c as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        ((x ^ (x >> 27)) as usize) & LOOKUP_TABLE_MASK
+    }
+
+    fn update(&mut self, history: &[u32]) {
+        if history.len() <= LOOKUP_MIN {
+            return;
+        }
+        let diverged = self.indexed_len > history.len()
+            || (self.indexed_len > 0
+                && (history[0] != self.first_token
+                    || history[self.indexed_len - 1] != self.last_token));
+        if diverged {
+            self.head.fill(0);
+            self.prev.clear();
+            self.indexed_len = 0;
+        }
+        if self.head.is_empty() {
+            self.head.resize(LOOKUP_TABLE_LEN, 0);
+        }
+        let start_end = self.indexed_len.max(LOOKUP_MIN);
+        if start_end < history.len() {
+            self.prev.resize(history.len(), 0);
+            for end in start_end..history.len() {
+                let h = Self::hash3(history[end - 3], history[end - 2], history[end - 1]);
+                self.prev[end] = self.head[h];
+                self.head[h] = end as u32;
+            }
+            self.indexed_len = history.len();
+            self.first_token = history[0];
+            self.last_token = history[history.len() - 1];
+        }
+    }
+
+    fn best_match(&mut self, history: &[u32], tail: &[u32]) -> (usize, usize) {
+        if tail.len() < LOOKUP_MIN || history.len() <= LOOKUP_MIN {
+            return (0, 0);
+        }
+        self.update(history);
+        let mut best = (0, 0);
+        let mut cur = self.head[Self::hash3(tail[2], tail[1], tail[0])] as usize;
+        let mut probes = 0usize;
+        while cur >= LOOKUP_MIN && probes < LOOKUP_MAX_PROBES {
+            probes += 1;
+            if history[cur - 1] == tail[0]
+                && history[cur - 2] == tail[1]
+                && history[cur - 3] == tail[2]
+            {
+                let mut length = LOOKUP_MIN;
+                let max_len = tail.len().min(cur);
+                while length < max_len && history[cur - 1 - length] == tail[length] {
+                    length += 1;
+                }
+                if length > best.0 {
+                    best = (length, cur);
+                    if length == LOOKUP_MAX {
+                        break;
+                    }
+                }
+            }
+            cur = self.prev[cur] as usize;
+        }
+        best
+    }
+}
+
 /// See the module documentation.
 #[derive(Debug, Clone)]
 pub struct Lookahead {
@@ -193,6 +284,7 @@ pub struct Lookahead {
     /// Hit rate of copied tokens by length of the repeated context.
     rates: [f32; 3],
     habits: DraftHabits,
+    index: NgramIndex,
     rounds: usize,
     offered: usize,
     accepted: usize,
@@ -212,6 +304,7 @@ impl Lookahead {
             copied: None,
             rates: [0.35, 0.6, 0.85],
             habits: DraftHabits::default(),
+            index: NgramIndex::default(),
             rounds: 0,
             offered: 0,
             accepted: 0,
@@ -346,6 +439,9 @@ impl Lookahead {
         drafts: &[u32],
         room: usize,
     ) -> Option<(usize, &'a [u32])> {
+        if room == 0 || history.len() <= LOOKUP_MIN {
+            return None;
+        }
         let tail: Vec<u32> = {
             let all = history.iter().rev().take(LOOKUP_MAX);
             drafts
@@ -356,21 +452,29 @@ impl Lookahead {
                 .copied()
                 .collect()
         };
-        let mut best = (0, 0);
-        // `end` tokens of the history precede the continuation, at least one.
-        for end in (LOOKUP_MIN..history.len()).rev() {
-            if history[end - 1] != tail[0] {
-                continue;
-            }
-            let earlier = history[..end].iter().rev();
-            let length = earlier.zip(&tail).take_while(|(a, b)| a == b).count();
-            if length > best.0 {
-                best = (length, end);
-                if length == LOOKUP_MAX {
-                    break;
+        if tail.len() < LOOKUP_MIN {
+            return None;
+        }
+        let best = if history.len() > LOOKUP_INDEX_THRESHOLD {
+            self.index.best_match(history, &tail)
+        } else {
+            let mut best = (0, 0);
+            // `end` tokens of the history precede the continuation, at least one.
+            for end in (LOOKUP_MIN..history.len()).rev() {
+                if history[end - 1] != tail[0] {
+                    continue;
+                }
+                let earlier = history[..end].iter().rev();
+                let length = earlier.zip(&tail).take_while(|(a, b)| a == b).count();
+                if length > best.0 {
+                    best = (length, end);
+                    if length == LOOKUP_MAX {
+                        break;
+                    }
                 }
             }
-        }
+            best
+        };
         let (length, end) = best;
         if length < LOOKUP_MIN {
             return None;
@@ -681,5 +785,51 @@ mod tests {
         decode(&mut script, 6, 10, &mut look, |_| None);
         assert_eq!(script.passes, vec![1; 10]);
         assert!(look.advance(&mut script, &[]).is_err());
+    }
+
+    #[test]
+    fn long_history_ngram_index_matches_linear_lookup_and_handles_growth() {
+        // Build a history above LOOKUP_INDEX_THRESHOLD with a unique repeated pattern
+        // early on, a longer repeat later, and incremental decode growth.
+        let mut history: Vec<u32> = (0..4_000u32).map(|i| 100 + (i % 997)).collect();
+        let pattern = [10u32, 11, 12, 13, 14, 15, 16, 17];
+        history[500..508].copy_from_slice(&pattern);
+        history[508..512].copy_from_slice(&[70, 71, 72, 73]);
+        history[3_100..3_108].copy_from_slice(&pattern);
+        history[3_108..3_112].copy_from_slice(&[80, 81, 82, 83]);
+        // Append the pattern prefix so the latest occurrence (3100) must win.
+        history.extend_from_slice(&pattern);
+
+        let mut look = Lookahead::new(4, false);
+        let (class, copies) = look.look_up(&history, &[], 4).expect("match found");
+        assert_eq!(class, 1); // length 8 -> class 1 (initial rate 0.6 -> worth 1 token)
+        assert_eq!(copies, &[80]);
+
+        // Grow history incrementally with a brand new longer match (length 10) and confirm
+        // the incremental update picks it up without rebuilding from scratch.
+        let longer = [20u32, 21, 22, 23, 24, 25, 26, 27, 28, 29];
+        history.extend_from_slice(&longer);
+        history.extend_from_slice(&[90, 91, 92, 93]);
+        history.extend_from_slice(&longer);
+        let (class2, copies2) = look.look_up(&history, &[], 4).expect("longer match found");
+        assert_eq!(class2, 2); // length 10 -> class 2 (rate 0.85 -> worth 4 tokens)
+        assert_eq!(copies2, &[90, 91, 92, 93]);
+
+        // Test draft continuation lookup (`drafts` non-empty).
+        let base_len = history.len() - 1;
+        let (class3, copies3) = look
+            .look_up(&history[..base_len], &[29], 4)
+            .expect("draft match found");
+        assert_eq!(class3, 2);
+        assert_eq!(copies3, &[90, 91, 92, 93]);
+
+        // Test shrinking/diverging history cleanly rebuilds the index.
+        let mut alt: Vec<u32> = (0..3_000u32).map(|i| 500 + (i % 701)).collect();
+        alt[100..110].copy_from_slice(&longer);
+        alt[110..114].copy_from_slice(&[61, 62, 63, 64]);
+        alt.extend_from_slice(&longer);
+        let (class4, copies4) = look.look_up(&alt, &[], 4).expect("rebuilt match found");
+        assert_eq!(class4, 2);
+        assert_eq!(copies4, &[61, 62, 63, 64]);
     }
 }

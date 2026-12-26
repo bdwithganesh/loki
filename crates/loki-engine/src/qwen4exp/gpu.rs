@@ -190,6 +190,12 @@ const INDEX_SCORES: [(&str, usize); 2] = [("indexer_scores", 4), ("indexer_score
 const ATTENTION_SPLITS: usize = MAX_ATTENDED.div_ceil(256);
 /// Blocks that they score.
 const SCORE_GROUP_BLOCKS: u32 = 256;
+/// Workgroups per token for multi-workgroup 8-bit radix indexer selection in short passes,
+/// and the block count above which it replaces the single-workgroup kernel.
+const INDEXER_RADIX_GROUPS: u32 = 32;
+const INDEXER_RADIX_MIN_BLOCKS: u32 = 4096;
+/// Scratch words per token for multi-workgroup radix selection (256 histogram + state + 4*32 WG offsets).
+const INDEXER_RADIX_SCRATCH_WORDS: usize = 400;
 /// Token ids follow merge order, so low ones cover most text in Latin script and
 /// code. Drafts consider only the ids below `DRAFT_COMMON_VOCAB` unless
 /// `DRAFT_RARE_LIMIT` of the last `DRAFT_RARE_WINDOW` tokens lie above: a rare
@@ -3170,6 +3176,12 @@ impl Qwen4ExpGpuShared {
             "indexer_q_norm_rope",
             "indexer_pool",
             "indexer_select_attended",
+            "indexer_radix_init",
+            "indexer_radix_hist",
+            "indexer_radix_step",
+            "indexer_radix_count",
+            "indexer_radix_prefix",
+            "indexer_radix_emit",
             "moe_route_select",
             "moe_combine_hc_norm",
             "mtp_input",
@@ -3440,6 +3452,7 @@ struct ScratchOffsets {
     iq: u32,
     ik_raw: u32,
     positions: u32,
+    select_scratch: u32,
     attn_out: u32,
     /// What the `ATTENTION_SPLITS` workgroups for a head of keys have found.
     attn_partial: u32,
@@ -3497,6 +3510,7 @@ impl ScratchOffsets {
             iq: self.iq + delta,
             ik_raw: self.ik_raw + delta,
             positions: self.positions + delta,
+            select_scratch: self.select_scratch + delta,
             attn_out: self.attn_out + delta,
             attn_partial: self.attn_partial + delta,
             router_logits: self.router_logits + delta,
@@ -3610,6 +3624,7 @@ fn build_scratch(cfg: &Qwen4ExpConfig, draft: bool) -> Result<ScratchOffsets, En
     let ik_raw = alloc!(idim);
     let iq = alloc4!(iqdim);
     let positions = alloc!(MAX_ATTENDED);
+    let select_scratch = alloc4!(INDEXER_RADIX_SCRATCH_WORDS);
     let attn_out = alloc4!(qdim);
     // Results for up to three more queries than there are, then two values for each.
     let partial = (cfg.n_head / cfg.n_head_kv).next_multiple_of(4) * (cfg.head_dim + 2);
@@ -3663,6 +3678,7 @@ fn build_scratch(cfg: &Qwen4ExpConfig, draft: bool) -> Result<ScratchOffsets, En
         iq,
         ik_raw,
         positions,
+        select_scratch,
         attn_out,
         attn_partial,
         router_logits,
@@ -5477,19 +5493,53 @@ impl Qwen4ExpGpuRunner {
                         m.div_ceil(group_tokens) as u32,
                     ),
                 );
-                let p = OpParams::new()
-                    .k(budget_blocks)
-                    .a(ratio as u32)
-                    .b(pos as u32)
-                    .c(blocks)
-                    .off(1, so.positions)
-                    .h(stride);
-                batch.ops(
-                    "indexer_select_attended",
-                    p,
-                    [scores, scratch, d, d, d, d, d, d],
-                    (1, m as u32),
-                );
+                if work.long.is_none() && blocks > INDEXER_RADIX_MIN_BLOCKS && budget_blocks > 0 {
+                    let g = INDEXER_RADIX_GROUPS;
+                    let base_p = OpParams::new()
+                        .k(budget_blocks)
+                        .a(ratio as u32)
+                        .b(pos as u32)
+                        .c(blocks)
+                        .f(g)
+                        .off(1, so.positions)
+                        .off(2, so.select_scratch)
+                        .h(stride);
+                    let only_s = [d, d, scratch, d, d, d, d, d];
+                    let scores_s = [scores, d, scratch, d, d, d, d, d];
+                    batch.ops("indexer_radix_init", base_p, only_s, (1, m as u32));
+                    for (shift, mask) in [
+                        (24u32, 0u32),
+                        (16u32, 0xff00_0000u32),
+                        (8u32, 0xffff_0000u32),
+                        (0u32, 0xffff_ff00u32),
+                    ] {
+                        let rp = base_p.d(shift).e(mask);
+                        batch.ops("indexer_radix_hist", rp, scores_s, (g, m as u32));
+                        batch.ops("indexer_radix_step", rp, only_s, (1, m as u32));
+                    }
+                    batch.ops("indexer_radix_count", base_p, scores_s, (g, m as u32));
+                    batch.ops("indexer_radix_prefix", base_p, only_s, (1, m as u32));
+                    batch.ops(
+                        "indexer_radix_emit",
+                        base_p,
+                        [scores, scratch, d, d, d, d, d, d],
+                        (g, m as u32),
+                    );
+                } else {
+                    let p = OpParams::new()
+                        .k(budget_blocks)
+                        .a(ratio as u32)
+                        .b(pos as u32)
+                        .c(blocks)
+                        .off(1, so.positions)
+                        .h(stride);
+                    batch.ops(
+                        "indexer_select_attended",
+                        p,
+                        [scores, scratch, d, d, d, d, d, d],
+                        (1, m as u32),
+                    );
+                }
             }
         }
         // A span each, however many tokens the pass has, and always more than one: this way
@@ -6241,6 +6291,332 @@ mod tests {
             );
             assert!(gpu_pos.windows(2).all(|w| w[0] < w[1]));
             assert!(gpu_pos.iter().all(|&p| p < tail_start + tail as u32));
+        }
+    }
+
+    fn gpu_indexer_select_radix(
+        scores: &[f32],
+        budget_blocks: usize,
+        ratio: usize,
+        tail_count: usize,
+        out_words: usize,
+    ) -> Option<Vec<u32>> {
+        let (_, device, queue) = create_gpu_device().ok()?;
+        let entries_list = [
+            "indexer_radix_init",
+            "indexer_radix_hist",
+            "indexer_radix_step",
+            "indexer_radix_count",
+            "indexer_radix_prefix",
+            "indexer_radix_emit",
+        ];
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("test-radix-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("test-radix-pl"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test-radix-mod"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/qwen4_ops.wgsl").into()),
+        });
+        let pipes: HashMap<&str, wgpu::ComputePipeline> = entries_list
+            .into_iter()
+            .map(|e| (e, make_pipe(&device, &pl, &module, e)))
+            .collect();
+        let pos_off = 0u32;
+        let sel_off = out_words.next_multiple_of(4) as u32;
+        let scratch_words = sel_off as usize + INDEXER_RADIX_SCRATCH_WORDS;
+        let b_scores = storage_init(&device, "test-radix-scores", bytemuck::cast_slice(scores));
+        let b_scratch = storage_buffer(&device, "test-radix-scratch", (scratch_words * 4) as u64);
+        let dummy = storage_init(&device, "test-radix-dummy", &[0u8; 16]);
+        let g = INDEXER_RADIX_GROUPS;
+        let base_p = OpParams::new()
+            .k(budget_blocks)
+            .a(ratio as u32)
+            .b((scores.len() * ratio + tail_count - 1) as u32)
+            .c(scores.len() as u32)
+            .f(g)
+            .off(1, pos_off)
+            .off(2, sel_off)
+            .h(scratch_words as u32);
+        let make_bg = |p: OpParams, bufs: [&wgpu::Buffer; 8]| {
+            let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("test-radix-p"),
+                contents: bytemuck::cast_slice(&p.0),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let entries = [
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: pbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bufs[0].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: bufs[1].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: bufs[2].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: bufs[3].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: bufs[4].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: bufs[5].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: bufs[6].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: bufs[7].as_entire_binding(),
+                },
+            ];
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("test-radix-bg"),
+                layout: &bgl,
+                entries: &entries,
+            })
+        };
+        let only_s = [
+            &dummy, &dummy, &b_scratch, &dummy, &dummy, &dummy, &dummy, &dummy,
+        ];
+        let scores_s = [
+            &b_scores, &dummy, &b_scratch, &dummy, &dummy, &dummy, &dummy, &dummy,
+        ];
+        let emit_s = [
+            &b_scores, &b_scratch, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy,
+        ];
+        let dispatches = vec![
+            ("indexer_radix_init", make_bg(base_p, only_s), 1u32),
+            (
+                "indexer_radix_hist",
+                make_bg(base_p.d(24).e(0), scores_s),
+                g,
+            ),
+            ("indexer_radix_step", make_bg(base_p.d(24).e(0), only_s), 1),
+            (
+                "indexer_radix_hist",
+                make_bg(base_p.d(16).e(0xff00_0000), scores_s),
+                g,
+            ),
+            (
+                "indexer_radix_step",
+                make_bg(base_p.d(16).e(0xff00_0000), only_s),
+                1,
+            ),
+            (
+                "indexer_radix_hist",
+                make_bg(base_p.d(8).e(0xffff_0000), scores_s),
+                g,
+            ),
+            (
+                "indexer_radix_step",
+                make_bg(base_p.d(8).e(0xffff_0000), only_s),
+                1,
+            ),
+            (
+                "indexer_radix_hist",
+                make_bg(base_p.d(0).e(0xffff_ff00), scores_s),
+                g,
+            ),
+            (
+                "indexer_radix_step",
+                make_bg(base_p.d(0).e(0xffff_ff00), only_s),
+                1,
+            ),
+            ("indexer_radix_count", make_bg(base_p, scores_s), g),
+            ("indexer_radix_prefix", make_bg(base_p, only_s), 1),
+            ("indexer_radix_emit", make_bg(base_p, emit_s), g),
+        ];
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-radix-enc"),
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("test-radix-pass"),
+                timestamp_writes: None,
+            });
+            for (name, bg, gx) in &dispatches {
+                pass.set_pipeline(&pipes[*name]);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(*gx, 1, 1);
+            }
+        }
+        queue.submit(Some(enc.finish()));
+        let raw = read_back(&device, &queue, &b_scratch, (out_words * 4) as u64);
+        Some(
+            raw.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn gpu_indexer_radix_matches_cpu_including_large_context() {
+        use crate::qwen4exp::ops::{indexer_attended_positions, select_indexer_blocks};
+        let Some(_) = gpu_indexer_select_radix(&[0.0, 1.0], 1, 4, 0, 8) else {
+            eprintln!(
+                "skipping gpu_indexer_radix_matches_cpu_including_large_context: no GPU adapter"
+            );
+            return;
+        };
+        let large_ties: Vec<f32> = (0..87_351u32)
+            .map(|i| {
+                if i % 37 == 0 {
+                    42.5
+                } else {
+                    ((i.wrapping_mul(2654435761) >> 16) % 4096) as f32 * 0.01
+                }
+            })
+            .collect();
+        let cases: Vec<(Vec<f32>, usize, usize, usize)> = vec![
+            // Smaller than INDEXER_RADIX_GROUPS (32): tests empty trailing workgroups.
+            (vec![0.0; 12], 5, 4, 0),
+            ((0..20).map(|i| (i % 4) as f32).collect(), 3, 4, 2),
+            (
+                (0..64).map(|i| ((i * 29 + 5) % 17) as f32 - 8.0).collect(),
+                7,
+                3,
+                1,
+            ),
+            (
+                (0..8_192)
+                    .map(|i| ((i * 13 + 7) % 23) as f32 * -0.25)
+                    .collect(),
+                512,
+                4,
+                3,
+            ),
+            // 349K-token context with dense ties spanning all 32 workgroups.
+            (large_ties, 512, 4, 2),
+        ];
+        for (scores, budget, ratio, tail) in cases {
+            let n = scores.len();
+            let out_len = budget * ratio + tail;
+            let cpu_sel = select_indexer_blocks(&scores, budget);
+            let cpu_pos: Vec<u32> = indexer_attended_positions(n, tail, ratio, &cpu_sel)
+                .into_iter()
+                .map(|p| p as u32)
+                .collect();
+            let single = gpu_indexer_select(&scores, budget, ratio, tail, out_len).unwrap();
+            let radix = gpu_indexer_select_radix(&scores, budget, ratio, tail, out_len).unwrap();
+            assert_eq!(
+                single[..cpu_pos.len()],
+                cpu_pos[..],
+                "single-WG 8-bit radix mismatch (n={n}, budget={budget}, ratio={ratio}, tail={tail})"
+            );
+            assert_eq!(
+                radix[..cpu_pos.len()],
+                cpu_pos[..],
+                "multi-WG 8-bit radix mismatch (n={n}, budget={budget}, ratio={ratio}, tail={tail})"
+            );
         }
     }
 
