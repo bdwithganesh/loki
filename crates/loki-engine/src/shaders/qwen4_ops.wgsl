@@ -773,6 +773,86 @@ fn qsa_k_norm_rope_store(
     workgroupBarrier();
 }
 
+// B0 = k_raw, B1 = v_raw, B2 = k_norm, B3 = rotary table, B4 = kv_k (packed 4 x i8),
+// B5 = kv_v (packed 4 x i8), B6 = kv_scales [pos, 2 * n_head_kv] f32 absmax.
+// P.n = n_head_kv, P.k = hd (multiple of 4, <= 256), P.a = rope_dim, P.b = pos,
+// P.c = kvdim, P.off0..2, P.f0 = eps.
+@compute @workgroup_size(256)
+fn qsa_k_norm_rope_store_i8(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let h = wg.x;
+    if (h >= P.n) {
+        return;
+    }
+    let td = wg.y * P.h;
+    let pos = P.b + wg.y;
+    let hd = P.k;
+    var ss: f32 = 0.0;
+    if (tid < hd) {
+        let x = r0(P.off0 + td + h * hd + tid);
+        ss = x * x;
+    }
+    let total = reduce_sum_256(ss, tid);
+    let inv = 1.0 / sqrt(total / f32(hd) + fp(P.f0));
+    if (tid < hd) {
+        sh_f[tid] = r0(P.off0 + td + h * hd + tid) * inv * r2(P.off2 + tid);
+    }
+    workgroupBarrier();
+    var kval: f32 = 0.0;
+    var vval: f32 = 0.0;
+    if (tid < hd) {
+        kval = rope_from_shared(tid, hd, P.a, pos);
+        vval = r1(P.off1 + td + h * hd + tid);
+    }
+    workgroupBarrier();
+    let k_amax = reduce_max_256(abs(kval), tid);
+    let v_amax = reduce_max_256(abs(vval), tid);
+    if (tid < hd) {
+        sh_f[tid] = kval;
+        sh_f[256u + tid] = vval;
+    }
+    workgroupBarrier();
+    var k_scale: f32 = 0.0;
+    var k_inv: f32 = 0.0;
+    if (k_amax > 1.0e-30 && k_amax < 3.0e38) {
+        k_scale = k_amax;
+        k_inv = 1.0 / k_amax;
+    }
+    var v_scale: f32 = 0.0;
+    var v_inv: f32 = 0.0;
+    if (v_amax > 1.0e-30 && v_amax < 3.0e38) {
+        v_scale = v_amax;
+        v_inv = 1.0 / v_amax;
+    }
+    if (tid == 0u) {
+        let sbase = pos * 2u * P.n;
+        B6[sbase + h] = bitcast<u32>(k_scale);
+        B6[sbase + P.n + h] = bitcast<u32>(v_scale);
+    }
+    let words = hd >> 2u;
+    if (tid < words) {
+        let base = tid * 4u;
+        let k4 = vec4<f32>(
+            sh_f[base],
+            sh_f[base + 1u],
+            sh_f[base + 2u],
+            sh_f[base + 3u],
+        ) * k_inv;
+        let v4 = vec4<f32>(
+            sh_f[256u + base],
+            sh_f[256u + base + 1u],
+            sh_f[256u + base + 2u],
+            sh_f[256u + base + 3u],
+        ) * v_inv;
+        let dst = ((pos * P.c + h * hd) >> 2u) + tid;
+        B4[dst] = pack4x8snorm(k4);
+        B5[dst] = pack4x8snorm(v4);
+    }
+    workgroupBarrier();
+}
+
 // B0 = iq_raw, B1 = index_q_norm, B2 = rotary table, B3 = out iq.
 // P.n = iheads, P.k = idim, P.a = rope_dim, P.b = pos, P.off0..3, P.f0 = eps.
 @compute @workgroup_size(256)

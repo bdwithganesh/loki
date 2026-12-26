@@ -767,14 +767,17 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   measured release parity with the Q5_0 GGUF checkpoint: identical greedy France `Paris` + stop
   248,046 and identical 64-token Eiffel stream) and convert with `loki convert`; other legacy v3
   architectures are inspect-only.
-  `loki info` adds a `qwen4exp` summary and `file_bytes` and reports the actual `f32` KV type
-  (serve `/props` follows); `loki run`/`serve` work with the
+  `loki info` adds a `qwen4exp` summary and `file_bytes` and reports the CPU validation
+  runner's `f32` KV type (`run`/`serve` report the selected runner's `f32` on CPU or
+  `f16`/`int8` on GPU); `loki run`/`serve` work with the
   default CPU path (backend label `cpu (qwen4exp)`), the `qwen4` tokenizer pre-tokenizer and
   native chat-template rendering (thinking-off prefix, reasoning/tool handling, and
   template-compatible JSON spacing/key-order/literal UTF-8 for tools and tool calls), and stop
   ids 248,046 + 248,044. `--device cpu` keeps the CPU path (backend label `cpu (qwen4exp)`);
   `--device auto` selects the wgpu hybrid runner when an adapter is visible and falls back to
-  CPU otherwise. `--kv-type int8`, paged KV, `--prompt-cache-dir`/snapshots,
+  CPU otherwise. On the GPU runner `--kv-type int8` stores the sparse QSA K/V cache as packed
+  symmetric int8 with per-(position, kv-head) f32 absmax scales (the CPU runner keeps an f32
+  cache and rejects `--kv-type int8`). Paged KV, `--prompt-cache-dir`/snapshots,
   separate draft models on the GPU, MoE expert format/fast-path and
   non-default GPU weight-format flags, and partial GPU offload (`--gpu-layers N` with `1 <= N < 40`)
   remain deferred and rejected with clear `UnsupportedFeature` errors. `loki info`/
@@ -1918,8 +1921,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   SafeTensors/PyTorch `.bin`/HF directories for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/
   `muse-glimmer`, and canonical Qwen4 legacy v3 `.ninfer` containers, which `loki convert` supports
   too. Other legacy v3 containers, legacy GGML and ONNX files and split GGUF checkpoints without an
-  adapter are inspect-only with clear hints. For `qwen4exp` and `muse-glimmer`, paged KV, snapshots,
-  int8 KV and video are rejected at load.
+  adapter are inspect-only with clear hints. For `qwen4exp`, paged KV, snapshots and video are
+  rejected at load (`--kv-type int8` is supported on the GPU runner only); for `muse-glimmer`,
+  paged KV, snapshots, int8 KV and video are rejected at load.
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);

@@ -1317,6 +1317,7 @@ pub struct Qwen4ExpGpuShared {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     cfg: Qwen4ExpConfig,
+    kv_type: crate::config::KvCacheType,
     gguf: Arc<GgufFile>,
     bgl: wgpu::BindGroupLayout,
     _layout: wgpu::PipelineLayout,
@@ -2198,6 +2199,8 @@ struct StateWords {
     layers: u64,
     /// Keys of one layer; values take as much again.
     kv: u64,
+    /// Per-(position, kv_head) K and V f32 scales for `Int8` KV caches (0 for `F16`).
+    kv_scales: u64,
     /// Pooled index keys of one layer.
     pooled: u64,
     /// Index scores of the blocks for every token of a pass.
@@ -2211,7 +2214,12 @@ struct StateWords {
 }
 
 impl StateWords {
-    fn new(cfg: &Qwen4ExpConfig, capacity: usize, draft: bool) -> Result<Self, EngineError> {
+    fn new(
+        cfg: &Qwen4ExpConfig,
+        capacity: usize,
+        draft: bool,
+        kv_type: crate::config::KvCacheType,
+    ) -> Result<Self, EngineError> {
         let product = |label: &str, factors: &[usize]| {
             factors
                 .iter()
@@ -2221,10 +2229,36 @@ impl StateWords {
         let attention_layers = cfg.qsa_layers() + draft as usize;
         let blocks = index_blocks(cfg, capacity);
         let idim = cfg.indexer_head_dim;
+        let (kv, kv_scales) = match kv_type {
+            crate::config::KvCacheType::F16 => (
+                // Two half floats per word.
+                product("KV cache", &[capacity, cfg.kv_dim()])?.div_ceil(2),
+                0,
+            ),
+            crate::config::KvCacheType::Int8 => {
+                if cfg.head_dim % 4 != 0 {
+                    return Err(EngineError::UnsupportedFeature(format!(
+                        "qwen4exp gpu: --kv-type int8 requires head_dim to be a multiple of 4 (got {})",
+                        cfg.head_dim
+                    )));
+                }
+                (
+                    // Four signed bytes per word.
+                    product("KV cache", &[capacity, cfg.kv_dim()])?.div_ceil(4),
+                    // One f32 scale per (K, V) x kv_head per position.
+                    product("KV scales", &[capacity, 2 * cfg.n_head_kv])?,
+                )
+            }
+            other => {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "qwen4exp gpu: unsupported KV cache type {other}; use f16 or int8"
+                )));
+            }
+        };
         Ok(Self {
             layers: attention_layers as u64,
-            // Two half floats per word.
-            kv: product("KV cache", &[capacity, cfg.kv_dim()])?.div_ceil(2),
+            kv,
+            kv_scales,
             pooled: product("indexer pool", &[blocks, idim])?.div_ceil(2),
             scores: product("index scores", &[blocks, PREFILL_CHUNK_TOKENS])?,
             index_ring: product(
@@ -2251,9 +2285,10 @@ impl StateWords {
     }
 
     /// Every kind of buffer with its label, words and number of buffers.
-    fn buffers(&self) -> [(&'static str, u64, u64); 8] {
+    fn buffers(&self) -> [(&'static str, u64, u64); 9] {
         [
             ("sparse K or V cache", self.kv, 2 * self.layers),
+            ("sparse KV scales", self.kv_scales, self.layers),
             ("indexer block pool", self.pooled, self.layers),
             ("index scores", self.scores, 1),
             ("indexer ring", self.index_ring, 1),
@@ -2271,11 +2306,12 @@ impl StateWords {
     }
 }
 
-/// Attention cache of one layer: half-float keys and values per position, and a
-/// pooled index key per block of positions.
+/// Attention cache of one layer: half-float or int8 keys and values per position,
+/// optional per-head f32 absmax scales for int8, and a pooled index key per block.
 struct AttentionCache {
     k: wgpu::Buffer,
     v: wgpu::Buffer,
+    scales: Option<wgpu::Buffer>,
     pooled: wgpu::Buffer,
 }
 
@@ -2297,6 +2333,8 @@ impl PositionBuffers {
                 .map(|_| AttentionCache {
                     k: buffer("loki-qwen4-kv-k", state.kv),
                     v: buffer("loki-qwen4-kv-v", state.kv),
+                    scales: (state.kv_scales > 0)
+                        .then(|| buffer("loki-qwen4-kv-scales", state.kv_scales)),
                     pooled: buffer("loki-qwen4-pooled", state.pooled),
                 })
                 .collect(),
@@ -2313,18 +2351,47 @@ impl PositionBuffers {
         resize: &Resize<'_>,
         cfg: &Qwen4ExpConfig,
         state: &StateWords,
+        kv_type: crate::config::KvCacheType,
         rows: usize,
         placement: Placement,
     ) -> Result<(), EngineError> {
         let scores =
             resize.allocate("loki-qwen4-index-scores", state.scores * 4, Placement::Vram)?;
         let rope = resize.allocate("loki-qwen4-rope", state.rope * 4, Placement::Vram)?;
-        let kept = (rows * cfg.kv_dim() * 2) as u64;
+        let kv_row_bytes = if kv_type == crate::config::KvCacheType::Int8 {
+            cfg.kv_dim()
+        } else {
+            cfg.kv_dim() * 2
+        };
+        let kept = (rows * kv_row_bytes) as u64;
+        let kept_scales = (rows * 2 * cfg.n_head_kv * 4) as u64;
         let kept_blocks = (index_blocks(cfg, rows) * cfg.indexer_head_dim * 2) as u64;
         for layer in &mut self.layers {
             let kv = state.kv * 4;
             resize.replace(&mut layer.k, "loki-qwen4-kv-k", kv, kept, placement)?;
             resize.replace(&mut layer.v, "loki-qwen4-kv-v", kv, kept, placement)?;
+            // Per-head int8 scales are tiny and read on every attended token: keep in VRAM when possible.
+            if let Some(scales) = &mut layer.scales {
+                let bytes = state.kv_scales * 4;
+                if resize
+                    .replace(
+                        scales,
+                        "loki-qwen4-kv-scales",
+                        bytes,
+                        kept_scales,
+                        Placement::Vram,
+                    )
+                    .is_err()
+                {
+                    resize.replace(
+                        scales,
+                        "loki-qwen4-kv-scales",
+                        bytes,
+                        kept_scales,
+                        placement,
+                    )?;
+                }
+            }
             // Every token reads the pooled keys of all blocks: worth some VRAM.
             let pooled = state.pooled * 4;
             let label = "loki-qwen4-pooled";
@@ -2350,6 +2417,7 @@ fn validate_gpu_capacity(
     cfg: &Qwen4ExpConfig,
     capacity: usize,
     draft: bool,
+    kv_type: crate::config::KvCacheType,
     max_buffer_bytes: u64,
     max_binding_bytes: u64,
 ) -> Result<CapacitySizes, EngineError> {
@@ -2358,7 +2426,7 @@ fn validate_gpu_capacity(
             "qwen4exp context capacity must be positive".into(),
         ));
     }
-    let state = StateWords::new(cfg, capacity, draft)?;
+    let state = StateWords::new(cfg, capacity, draft, kv_type)?;
     for (label, words, _) in state.buffers() {
         if words > u32::MAX as u64 {
             return Err(EngineError::UnsupportedFeature(format!(
@@ -2414,6 +2482,29 @@ impl Qwen4ExpGpuShared {
         moe_cache_mib: Option<u64>,
         draft: bool,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::new_with_kv_type(
+            gguf,
+            cfg,
+            capacity,
+            slots,
+            vram_budget_mib,
+            moe_cache_mib,
+            draft,
+            crate::config::KvCacheType::F16,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_kv_type(
+        gguf: Arc<GgufFile>,
+        cfg: Qwen4ExpConfig,
+        capacity: usize,
+        slots: usize,
+        vram_budget_mib: Option<u64>,
+        moe_cache_mib: Option<u64>,
+        draft: bool,
+        kv_type: crate::config::KvCacheType,
+    ) -> Result<Arc<Self>, EngineError> {
         validate_gpu_geometry(&cfg)?;
         if capacity == 0 {
             return Err(EngineError::Inference(
@@ -2431,8 +2522,14 @@ impl Qwen4ExpGpuShared {
         let max_buffer_bytes = limits.max_buffer_size;
         let max_storage_bind = limits.max_storage_buffer_binding_size as u64;
         let max_binding_bytes = max_buffer_bytes.min(max_storage_bind);
-        let cap_sizes =
-            validate_gpu_capacity(&cfg, capacity, draft, max_buffer_bytes, max_binding_bytes)?;
+        let cap_sizes = validate_gpu_capacity(
+            &cfg,
+            capacity,
+            draft,
+            kv_type,
+            max_buffer_bytes,
+            max_binding_bytes,
+        )?;
         // Catch wgpu validation/OOM errors as clean EngineErrors instead of
         // letting the uncaptured-error handler panic (e.g. VRAM exhaustion on
         // a card smaller than the requested expert cache).
@@ -3173,6 +3270,7 @@ impl Qwen4ExpGpuShared {
             "ple_conv_write",
             "qsa_q_norm_rope_gate",
             "qsa_k_norm_rope_store",
+            "qsa_k_norm_rope_store_i8",
             "indexer_q_norm_rope",
             "indexer_pool",
             "indexer_select_attended",
@@ -3201,7 +3299,12 @@ impl Qwen4ExpGpuShared {
                 label: Some("loki-qwen4-attention"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
-            for entry in ["qsa_attention", "qsa_attention_join", scores] {
+            for entry in [
+                "qsa_attention",
+                "qsa_attention_i8",
+                "qsa_attention_join",
+                scores,
+            ] {
                 pipes
                     .entry(entry)
                     .or_insert_with(|| make_pipe(&device, &layout, &module, entry));
@@ -3281,6 +3384,7 @@ impl Qwen4ExpGpuShared {
             device: Arc::clone(&device),
             queue: Arc::clone(&queue),
             cfg,
+            kv_type,
             gguf,
             bgl,
             _layout: layout,
@@ -3751,19 +3855,27 @@ impl InVram for Qwen4ExpGpuRunner {
 
     fn rows(&self) -> Vec<Rows<'_>> {
         let cfg = &self.shared.cfg;
-        let half = cfg.kv_dim() as u64 * 2;
+        let kv_row = if self.shared.kv_type == crate::config::KvCacheType::Int8 {
+            cfg.kv_dim() as u64
+        } else {
+            cfg.kv_dim() as u64 * 2
+        };
+        let scale_row = (2 * cfg.n_head_kv * 4) as u64;
         let keys = cfg.indexer_head_dim as u64 * 2;
-        self.cache
-            .layers
-            .iter()
-            .flat_map(|cache| {
-                [
-                    Rows::new(&cache.k, half),
-                    Rows::new(&cache.v, half),
-                    Rows::of_groups(&cache.pooled, keys, cfg.indexer_compress_ratio),
-                ]
-            })
-            .collect()
+        let mut out = Vec::with_capacity(self.cache.layers.len() * 4);
+        for cache in &self.cache.layers {
+            out.push(Rows::new(&cache.k, kv_row));
+            out.push(Rows::new(&cache.v, kv_row));
+            if let Some(scales) = &cache.scales {
+                out.push(Rows::new(scales, scale_row));
+            }
+            out.push(Rows::of_groups(
+                &cache.pooled,
+                keys,
+                cfg.indexer_compress_ratio,
+            ));
+        }
+        out
     }
 
     fn state(&self, _pos: usize, _marks: Marks) -> Vec<(&wgpu::Buffer, u64)> {
@@ -3843,9 +3955,15 @@ impl Qwen4ExpGpuRunner {
         let max_storage_bind = limits.max_storage_buffer_binding_size as u64;
         let max_binding_bytes = max_buffer_bytes.min(max_storage_bind);
         let draft = shared.mtp.is_some();
-        let state =
-            validate_gpu_capacity(&cfg, capacity, draft, max_buffer_bytes, max_binding_bytes)?
-                .state;
+        let state = validate_gpu_capacity(
+            &cfg,
+            capacity,
+            draft,
+            shared.kv_type,
+            max_buffer_bytes,
+            max_binding_bytes,
+        )?
+        .state;
         let so = build_scratch(&cfg, draft)?;
         let scope = ErrorScope::new(device);
         let scratch = storage_buffer(
@@ -3945,7 +4063,7 @@ impl Qwen4ExpGpuRunner {
         }
         let shared = Arc::clone(&self.shared);
         let cfg = &shared.cfg;
-        let state = StateWords::new(cfg, capacity, self.can_draft())?;
+        let state = StateWords::new(cfg, capacity, self.can_draft(), shared.kv_type)?;
         let placement = if capacity <= shared.layout_info.configured_capacity {
             Placement::Vram
         } else {
@@ -3960,7 +4078,8 @@ impl Qwen4ExpGpuRunner {
         // replaced ones alive.
         shared.forget_bind_groups(self.gpu_id);
         let resize = Resize::begin(&shared.device, &shared.queue);
-        self.cache.resize(&resize, cfg, &state, rows, placement)?;
+        self.cache
+            .resize(&resize, cfg, &state, shared.kv_type, rows, placement)?;
         resize.release_replaced();
         self.capacity = capacity;
         self.write_rope_table();
@@ -4025,11 +4144,11 @@ impl Qwen4ExpGpuRunner {
     }
 
     pub fn kv_type(&self) -> crate::config::KvCacheType {
-        crate::config::KvCacheType::F16
+        self.shared.kv_type
     }
 
     pub fn kv_type_label(&self) -> &'static str {
-        "f16"
+        self.shared.kv_type.as_str()
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -4037,8 +4156,13 @@ impl Qwen4ExpGpuRunner {
     }
 
     pub fn state_bytes_at(&self, capacity: usize) -> usize {
-        StateWords::new(&self.shared.cfg, capacity, self.can_draft())
-            .map_or(usize::MAX, |state| state.bytes() as usize)
+        StateWords::new(
+            &self.shared.cfg,
+            capacity,
+            self.can_draft(),
+            self.shared.kv_type,
+        )
+        .map_or(usize::MAX, |state| state.bytes() as usize)
     }
 
     /// Logits after the last forwarded token.
@@ -5393,12 +5517,21 @@ impl Qwen4ExpGpuRunner {
             .off(2, w.k_norm_off)
             .f0(cfg.rms_eps)
             .h(stride);
-        batch.ops(
-            "qsa_k_norm_rope_store",
-            p,
-            [scratch, scratch, aux, rope, &cache.k, &cache.v, d, d],
-            (cfg.n_head_kv as u32, m),
-        );
+        if let Some(scales) = &cache.scales {
+            batch.ops(
+                "qsa_k_norm_rope_store_i8",
+                p,
+                [scratch, scratch, aux, rope, &cache.k, &cache.v, scales, d],
+                (cfg.n_head_kv as u32, m),
+            );
+        } else {
+            batch.ops(
+                "qsa_k_norm_rope_store",
+                p,
+                [scratch, scratch, aux, rope, &cache.k, &cache.v, d, d],
+                (cfg.n_head_kv as u32, m),
+            );
+        }
         let p = OpParams::new()
             .k(idim)
             .a(cfg.rope_dim as u32)
@@ -5561,9 +5694,21 @@ impl Qwen4ExpGpuRunner {
             .off(6, so.attn_partial)
             .f0(1.0 / (hd as f32).sqrt())
             .h(stride);
-        let buffers = [scratch, scratch, &cache.k, &cache.v, scratch, scratch, d, d];
         let kv_heads = cfg.n_head_kv as u32;
-        batch.ops("qsa_attention", p, buffers, (kv_heads * splits, m));
+        let (attn_entry, buffers) = if let Some(scales) = &cache.scales {
+            (
+                "qsa_attention_i8",
+                [
+                    scratch, scratch, &cache.k, &cache.v, scratch, scratch, scales, d,
+                ],
+            )
+        } else {
+            (
+                "qsa_attention",
+                [scratch, scratch, &cache.k, &cache.v, scratch, scratch, d, d],
+            )
+        };
+        batch.ops(attn_entry, p, buffers, (kv_heads * splits, m));
         if splits > 1 {
             batch.ops("qsa_attention_join", p, buffers, (kv_heads, m));
         }
@@ -7036,9 +7181,11 @@ mod tests {
 
     #[test]
     fn capacity_limits_are_enforced_before_allocation() {
+        use crate::config::KvCacheType;
         let cfg = synthetic_config();
         let generous = 1u64 << 40;
-        let ok = validate_gpu_capacity(&cfg, 8, false, generous, generous).unwrap();
+        let ok =
+            validate_gpu_capacity(&cfg, 8, false, KvCacheType::F16, generous, generous).unwrap();
         assert!(ok.scratch_bytes > 0);
         assert_eq!(
             ok.state_bytes,
@@ -7048,16 +7195,32 @@ mod tests {
                 .map(|b| b.1 * b.2 * 4)
                 .sum::<u64>()
         );
-        let draft = validate_gpu_capacity(&cfg, 8, true, generous, generous).unwrap();
+        let i8_large =
+            validate_gpu_capacity(&cfg, 1024, false, KvCacheType::Int8, generous, generous)
+                .unwrap();
+        let f16_large =
+            validate_gpu_capacity(&cfg, 1024, false, KvCacheType::F16, generous, generous).unwrap();
+        assert_eq!(i8_large.state.kv * 2, f16_large.state.kv);
+        assert!(i8_large.state.kv_scales > 0);
+        assert!(i8_large.state_bytes < f16_large.state_bytes);
+        let draft =
+            validate_gpu_capacity(&cfg, 8, true, KvCacheType::F16, generous, generous).unwrap();
         assert!(draft.state_bytes > ok.state_bytes);
         assert!(draft.scratch_bytes > ok.scratch_bytes);
         assert!(ok.readback_bytes > 0);
-        let err = validate_gpu_capacity(&cfg, 8, false, 1024, 1024)
+        let err = validate_gpu_capacity(&cfg, 8, false, KvCacheType::F16, 1024, 1024)
             .expect_err("tiny buffer limit must reject the scratch arena");
         assert!(matches!(err, EngineError::UnsupportedFeature(_)));
         assert!(err.to_string().contains("adapter buffer"), "{err}");
-        let err = validate_gpu_capacity(&cfg, 2_000_000_000, false, generous, generous)
-            .expect_err("huge context must be rejected before allocation");
+        let err = validate_gpu_capacity(
+            &cfg,
+            2_000_000_000,
+            false,
+            KvCacheType::F16,
+            generous,
+            generous,
+        )
+        .expect_err("huge context must be rejected before allocation");
         assert!(matches!(err, EngineError::UnsupportedFeature(_)));
         let text = err.to_string();
         assert!(text.contains("u32") || text.contains("buffer"), "{text}");

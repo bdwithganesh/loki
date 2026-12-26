@@ -30,6 +30,7 @@ var<workgroup> queries: array<vec4<f32>, QUERY_VEC4S>;
 // Scores, then weights, of the positions that the lanes are at.
 var<workgroup> grid: array<vec4<f32>, GRID>;
 var<workgroup> rows: array<u32, LANES>;
+var<workgroup> v_scales: array<f32, LANES>;
 var<workgroup> red: array<vec4<f32>, REDUCED>;
 var<workgroup> top: array<vec4<f32>, QUADS>;
 var<workgroup> decay: array<vec4<f32>, QUADS>;
@@ -198,6 +199,185 @@ fn qsa_attention(
         V5[partial + QUERY_VEC4S + QUADS + lane] = total[lane];
     }
     // Add up the parts, for one query of every quad at a time.
+    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+        workgroupBarrier();
+        for (var q: u32 = 0u; q < QUADS; q = q + 1u) {
+            grid[q * LANES + lane] = sums[q * 4u + i];
+        }
+        workgroupBarrier();
+        for (var at: u32 = lane; at < QUADS * HD4; at = at + LANES) {
+            let quad = at / HD4;
+            let query = quad * 4u + i;
+            if (query < QUERIES) {
+                var sum = grid[quad * LANES + at % HD4];
+                for (var other: u32 = 1u; other < PARTS; other = other + 1u) {
+                    sum = sum + grid[quad * LANES + other * HD4 + at % HD4];
+                }
+                if (P.a > 1u) {
+                    V5[partial + query * HD4 + at % HD4] = sum;
+                } else {
+                    let to = slot / 4u + query_at(kv_head, query) + at % HD4;
+                    V5[P.off5 / 4u + to] = sum / total[quad][i] * V1[P.off1 / 4u + to];
+                }
+            }
+        }
+    }
+}
+
+// Same as `qsa_attention`, reading packed int8 keys/values from B2/B3 (`unpack4x8snorm`)
+// and per-(position, kv_head) f32 absmax scales from B6 (`[pos, 2 * n_head_kv]`).
+@compute @workgroup_size(LANES)
+fn qsa_attention_i8(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let slot = wg.y * P.h;
+    let split = wg.x % P.a;
+    let kv_head = wg.x / P.a;
+    let kv_heads = P.c / (HD4 * 4u);
+    let pos_end = P.e + wg.y + 1u;
+    var attended = pos_end;
+    if (P.d != 0u) {
+        attended = P.n + pos_end % P.d;
+    }
+    let share = ((attended - 1u) / LANES / P.a + 1u) * LANES;
+    let end = min(attended, (split + 1u) * share);
+    let step = P.c / 4u;
+    for (var i: u32 = lane; i < QUADS * HD4; i = i + LANES) {
+        let first = i / HD4 * 4u;
+        var four = mat4x4<f32>();
+        for (var q: u32 = 0u; q < 4u; q = q + 1u) {
+            if (first + q < QUERIES) {
+                four[q] = V0[(P.off0 + slot) / 4u + query_at(kv_head, first + q) + i % HD4];
+            }
+        }
+        let turned = transpose(four);
+        queries[i * 4u] = turned[0];
+        queries[i * 4u + 1u] = turned[1];
+        queries[i * 4u + 2u] = turned[2];
+        queries[i * 4u + 3u] = turned[3];
+    }
+    if (lane < QUADS) {
+        top[lane] = vec4<f32>(LOWEST);
+        total[lane] = vec4<f32>(0.0);
+    }
+    let dim = lane % HD4;
+    let part = lane / HD4;
+    var sums = array<vec4<f32>, HEADS>();
+    for (var first: u32 = split * share; first < end; first = first + LANES) {
+        workgroupBarrier();
+        var score = array<vec4<f32>, QUADS>();
+        var row = kv_head * HD4;
+        var k_scale: f32 = 0.0;
+        var v_scale: f32 = 0.0;
+        let j = first + lane;
+        if (j < end) {
+            var position = j;
+            if (P.d != 0u) {
+                position = B4[P.off4 + slot + j];
+            }
+            row = row + position * step;
+            let sbase = position * 2u * kv_heads;
+            k_scale = bitcast<f32>(B6[sbase + kv_head]);
+            v_scale = bitcast<f32>(B6[sbase + kv_heads + kv_head]);
+            for (var d: u32 = 0u; d < HD4; d = d + KEY_WAVE) {
+                var keys = array<vec4<f32>, KEY_WAVE>();
+                for (var i: u32 = 0u; i < KEY_WAVE; i = i + 1u) {
+                    keys[i] = unpack4x8snorm(B2[row + d + i]);
+                }
+                for (var i: u32 = 0u; i < KEY_WAVE; i = i + 1u) {
+                    let key = keys[i];
+                    for (var q: u32 = 0u; q < QUADS; q = q + 1u) {
+                        let at = (q * HD4 + d + i) * 4u;
+                        score[q] = fma(queries[at + 3u], key.wwww,
+                            fma(queries[at + 2u], key.zzzz,
+                            fma(queries[at + 1u], key.yyyy,
+                            fma(queries[at], key.xxxx, score[q]))));
+                    }
+                }
+            }
+        }
+        rows[lane] = row;
+        v_scales[lane] = v_scale;
+        let k_factor = k_scale * fp(P.f0);
+        for (var q: u32 = 0u; q < QUADS; q = q + 1u) {
+            grid[q * LANES + lane] = select(
+                vec4<f32>(LOWEST), score[q] * k_factor, j < end);
+        }
+        workgroupBarrier();
+        for (var i: u32 = lane; i < REDUCED; i = i + LANES) {
+            let column = i / 16u * LANES + i % 16u;
+            var most = grid[column];
+            for (var at: u32 = 16u; at < LANES; at = at + 16u) {
+                most = max(most, grid[column + at]);
+            }
+            red[i] = most;
+        }
+        workgroupBarrier();
+        if (lane < QUADS) {
+            var most = top[lane];
+            for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+                most = max(most, red[lane * 16u + i]);
+            }
+            decay[lane] = exp(top[lane] - most);
+            top[lane] = most;
+        }
+        workgroupBarrier();
+        for (var q: u32 = 0u; q < QUADS; q = q + 1u) {
+            grid[q * LANES + lane] = exp(grid[q * LANES + lane] - top[q]);
+        }
+        workgroupBarrier();
+        if (part < PARTS) {
+            for (var q: u32 = 0u; q < QUADS; q = q + 1u) {
+                let shrink = decay[q];
+                for (var i: u32 = 0u; i < 4u; i = i + 1u) {
+                    sums[q * 4u + i] = sums[q * 4u + i] * shrink[i];
+                }
+            }
+            for (var from_lane: u32 = part; from_lane < LANES;
+                from_lane = from_lane + VALUE_WAVE * PARTS) {
+                var values = array<vec4<f32>, VALUE_WAVE>();
+                for (var i: u32 = 0u; i < VALUE_WAVE; i = i + 1u) {
+                    let idx = min(from_lane + i * PARTS, LANES - 1u);
+                    values[i] = unpack4x8snorm(B3[rows[idx] + dim]) * v_scales[idx];
+                }
+                for (var i: u32 = 0u; i < VALUE_WAVE; i = i + 1u) {
+                    let at = from_lane + i * PARTS;
+                    if (at < LANES) {
+                        for (var q: u32 = 0u; q < QUADS; q = q + 1u) {
+                            let weights = grid[q * LANES + at];
+                            sums[q * 4u] = fma(weights.xxxx, values[i], sums[q * 4u]);
+                            sums[q * 4u + 1u] = fma(weights.yyyy, values[i], sums[q * 4u + 1u]);
+                            sums[q * 4u + 2u] = fma(weights.zzzz, values[i], sums[q * 4u + 2u]);
+                            sums[q * 4u + 3u] = fma(weights.wwww, values[i], sums[q * 4u + 3u]);
+                        }
+                    }
+                }
+            }
+        }
+        for (var i: u32 = lane; i < REDUCED; i = i + LANES) {
+            let column = i / 16u * LANES + i % 16u;
+            var weights = grid[column];
+            for (var at: u32 = 16u; at < LANES; at = at + 16u) {
+                weights = weights + grid[column + at];
+            }
+            red[i] = weights;
+        }
+        workgroupBarrier();
+        if (lane < QUADS) {
+            var weights = fma(total[lane], decay[lane], red[lane * 16u]);
+            for (var i: u32 = 1u; i < 16u; i = i + 1u) {
+                weights = weights + red[lane * 16u + i];
+            }
+            total[lane] = weights;
+        }
+    }
+    workgroupBarrier();
+    let partial = (P.off6 + slot) / 4u + wg.x * PARTIAL_VEC4S;
+    if (P.a > 1u && lane < QUADS) {
+        V5[partial + QUERY_VEC4S + lane] = top[lane];
+        V5[partial + QUERY_VEC4S + QUADS + lane] = total[lane];
+    }
     for (var i: u32 = 0u; i < 4u; i = i + 1u) {
         workgroupBarrier();
         for (var q: u32 = 0u; q < QUADS; q = q + 1u) {

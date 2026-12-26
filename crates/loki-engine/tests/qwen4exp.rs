@@ -2326,7 +2326,7 @@ fn qwen4exp_rejects_gpu_and_deferred_options() {
 
     // Auto resolves to the wgpu hybrid runner when a GPU adapter exists and
     // falls back to the CPU runner otherwise; the reported KV type is the
-    // actual f32 cache and the slot estimate matches state_bytes_at.
+    // actual cache (f32 on CPU, f16 on the GPU) and the slot estimate matches state_bytes_at.
     #[cfg(feature = "gpu")]
     let gpu_available = gpu_available();
     #[cfg(not(feature = "gpu"))]
@@ -2360,11 +2360,24 @@ fn qwen4exp_rejects_gpu_and_deferred_options() {
         );
         assert!(info.qwen4exp.as_ref().unwrap().gpu.is_none());
     }
-    assert_eq!(info.kv_type, "f32");
+    // The CPU runner keeps an f32 cache; the GPU runner stores half floats by default.
+    assert_eq!(info.kv_type, if gpu_available { "f16" } else { "f32" });
+    let f16_kv_bytes = info.kv_cache_bytes;
     assert_eq!(
         gpu_engine.kv_cache_bytes_at(64, KvCacheType::F16).unwrap(),
-        info.kv_cache_bytes
+        f16_kv_bytes
     );
+    drop(gpu_engine);
+    if gpu_available {
+        let mut o = base.clone();
+        o.device = Device::Auto;
+        o.kv_type = KvCacheType::Int8;
+        let int8_engine = Engine::load(&path, o).expect("auto load with int8 KV");
+        let int8_info = int8_engine.info();
+        assert_eq!(int8_info.kv_type, "int8");
+        assert!(int8_info.kv_cache_bytes < f16_kv_bytes);
+        drop(int8_engine);
+    }
 
     // Explicit --device gpu / --gpu-layers validation.
     if gpu_available {
@@ -2828,4 +2841,94 @@ fn image_rows_and_positions_match_between_cpu_and_gpu() {
         let got = gpu.forward_token(5, 7).unwrap().to_vec();
         assert!(far(&got, &want) < 2e-3, "gpu {known}: {}", far(&got, &want));
     }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_int8_kv_parity_and_resize() {
+    use loki_engine::qwen4exp::{Qwen4ExpGpuRunner, Qwen4ExpGpuShared};
+    use loki_engine::KvCacheType;
+    if !gpu_available() {
+        return eprintln!("skipping qwen4exp_synthetic_gpu_int8_kv_parity_and_resize: no GPU");
+    }
+    let gguf = Arc::new(tiny_gguf());
+    let mut cfg = tiny_config();
+    // Force sparse indexer selection past 4 tokens (budget = 4, compress_ratio = 2 -> 2 blocks).
+    cfg.indexer_budget = 4;
+    cfg.indexer_compress_ratio = 2;
+
+    let f16_shared = Qwen4ExpGpuShared::new_with_kv_type(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        8,
+        1,
+        None,
+        Some(1),
+        false,
+        KvCacheType::F16,
+    )
+    .unwrap();
+    let i8_shared = Qwen4ExpGpuShared::new_with_kv_type(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        8,
+        1,
+        None,
+        Some(1),
+        false,
+        KvCacheType::Int8,
+    )
+    .unwrap();
+    let mut f16 = Qwen4ExpGpuRunner::from_shared(f16_shared, 8).unwrap();
+    let mut i8 = Qwen4ExpGpuRunner::from_shared(i8_shared, 8).unwrap();
+    assert_eq!(f16.kv_type(), KvCacheType::F16);
+    assert_eq!(i8.kv_type(), KvCacheType::Int8);
+    assert_eq!(i8.kv_type_label(), "int8");
+    // tiny_config has head_dim=4 so 4-byte f32 scales equal the 4-byte KV savings;
+    // realistic head_dim (e.g. 256) cuts QSA KV + scales by ~49%.
+    assert!(
+        i8.state_bytes_at(1024) <= f16.state_bytes_at(1024),
+        "int8 {} should be <= f16 {}",
+        i8.state_bytes_at(1024),
+        f16.state_bytes_at(1024)
+    );
+
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    // Dense + sparse tokens within initial VRAM capacity (8).
+    let prompt = [1u32, 3, 5, 2, 7, 4, 6];
+    let f16_logits = f16.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+    let i8_logits = i8.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+    assert!(i8_logits.iter().all(|v| v.is_finite()));
+    let d1 = max_diff(&f16_logits, &i8_logits);
+    assert!(d1 < 5e-2, "int8 vs f16 prefill diff too large: {d1}");
+
+    // Grow both runners past configured_capacity (8 -> 16) so KV spills to Host memory,
+    // preserving existing int8 KV rows and scales.
+    f16.resize(16).unwrap();
+    i8.resize(16).unwrap();
+    for (offset, &tok) in [2u32, 8, 1, 9, 3].iter().enumerate() {
+        let pos = prompt.len() + offset;
+        let lf = f16.forward_token(tok, pos).unwrap().to_vec();
+        let li = i8.forward_token(tok, pos).unwrap().to_vec();
+        assert!(li.iter().all(|v| v.is_finite()));
+        let d = max_diff(&lf, &li);
+        assert!(
+            d < 5e-2,
+            "int8 vs f16 host-spilled decode diff at pos {pos}: {d}"
+        );
+    }
+
+    // Rewind and replay stays consistent with f16.
+    f16.rewind(9).unwrap();
+    i8.rewind(9).unwrap();
+    let lf = f16.forward_token(4, 9).unwrap().to_vec();
+    let li = i8.forward_token(4, 9).unwrap().to_vec();
+    let d = max_diff(&lf, &li);
+    assert!(d < 5e-2, "int8 vs f16 post-rewind diff: {d}");
 }

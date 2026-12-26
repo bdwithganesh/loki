@@ -296,6 +296,12 @@ fn dedicated_option_validators_accept_defaults_and_reject_deferred_features() {
     o.moe_expert_cache_mib = Some(1024);
     assert!(validate_qwen4exp_options(&o).is_ok());
     let mut o2 = o.clone();
+    o2.kv_type = KvCacheType::Int8;
+    assert!(validate_qwen4exp_options(&o2).is_ok());
+    let mut o2 = o.clone();
+    o2.kv_type = KvCacheType::F32;
+    assert!(validate_qwen4exp_options(&o2).is_err());
+    let mut o2 = o.clone();
     o2.moe_expert_format = MoeExpertFormat::Raw;
     assert!(validate_qwen4exp_options(&o2).is_err());
     let mut o2 = o.clone();

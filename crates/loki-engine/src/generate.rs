@@ -2829,7 +2829,7 @@ fn qwen4exp_backends(
                 )
             })
         });
-        let shared = match crate::qwen4exp::gpu::Qwen4ExpGpuShared::new(
+        let shared = match crate::qwen4exp::gpu::Qwen4ExpGpuShared::new_with_kv_type(
             Arc::clone(gguf),
             cfg.clone(),
             capacity,
@@ -2840,6 +2840,7 @@ fn qwen4exp_backends(
                 options.speculative,
                 SpeculativeMode::Off | SpeculativeMode::Prompt
             ),
+            options.kv_type,
         ) {
             Ok(shared) => shared,
             Err(error) if device == Device::Auto => {
@@ -3245,11 +3246,12 @@ fn validate_muse_auto_cpu_fallback(options: &EngineOptions) -> Result<(), Engine
 /// Validate options for the `qwen4exp` architecture.
 ///
 /// GPU/hybrid execution (`--device gpu|auto` with `--gpu-layers all|auto` or
-/// `N >= n_layer`, or the default `Auto`/`All`) accepts `--vram-budget-mib`
-/// and `--moe-expert-cache-mib`. The pure CPU path keeps rejecting those
-/// GPU-only options and speculative decoding, and paged KV, snapshots, int8 KV,
-/// GPU weight-format selection and MoE expert format/fast-path flags stay
-/// rejected on both paths.
+/// `N >= n_layer`, or the default `Auto`/`All`) accepts `--vram-budget-mib`,
+/// `--moe-expert-cache-mib` and `--kv-type f16|int8`. The pure CPU path keeps
+/// rejecting those GPU-only options and speculative decoding; paged KV,
+/// snapshots, GPU weight-format selection and MoE expert format/fast-path flags
+/// stay rejected on both paths, and `--kv-type int8` is rejected on CPU because
+/// the CPU runner keeps an f32 cache.
 pub fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("qwen4exp: {msg}"));
     reject_standard_offload_flags("qwen4exp", options)?;
@@ -3277,9 +3279,14 @@ pub fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineEr
             "paged KV cache is not implemented; omit --kv-page-dir",
         ));
     }
-    if options.kv_type != KvCacheType::F16 {
+    if on_cpu && options.kv_type != KvCacheType::F16 {
         return Err(unsupported(
-            "qwen4exp uses an f32 KV cache; the int8 KV option is not implemented",
+            "qwen4exp uses an f32 KV cache on CPU; --kv-type int8 requires the GPU backend",
+        ));
+    }
+    if !on_cpu && !matches!(options.kv_type, KvCacheType::F16 | KvCacheType::Int8) {
+        return Err(unsupported(
+            "qwen4exp GPU backend supports --kv-type f16 or int8",
         ));
     }
     if options.moe_expert_format != MoeExpertFormat::Auto

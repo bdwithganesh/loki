@@ -314,8 +314,9 @@ in [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md).
   (prompt-lookup / draft GGUF) is supported while the GPU hybrid runner falls back to
   standard decode.
 - Image input needs `--mmproj`; see [VISION.md](VISION.md).
-- Paged KV, slot snapshots/persistent prompt caches and int8 KV are not implemented for this
-  architecture; the runners use an in-memory f32 KV cache.
+- Paged KV, slot snapshots/persistent prompt caches and int8 KV are not implemented on this CPU
+  backend (int8 KV is available on the GPU runner; see [QWEN4EXP_GPU.md](QWEN4EXP_GPU.md)); the
+  CPU runners use an in-memory f32 KV cache.
 - Sparse indexer selection beyond the 2048-token dense-equivalent range is covered by unit
   tests (selection, causality, tail handling) but has not been benchmarked on a real
   long-context prompt; the f32 CPU path is expected to be slow at long contexts because

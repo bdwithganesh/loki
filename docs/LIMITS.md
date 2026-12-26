@@ -33,12 +33,14 @@ multiple of 256.
 
 ## Models with an engine of their own
 
-Qwen4 and Muse-Glimmer. For them, these are not supported: `--kv-type int8`, `--kv-page-dir`,
+Qwen4 and Muse-Glimmer. For them, these are not supported: `--kv-page-dir`,
 `--prompt-cache-dir`, saved slots, other values of `--gpu-weights`, and `--offload-mode`.
+Muse-Glimmer also rejects `--kv-type int8`; Qwen4 accepts it on the GPU runner (its CPU
+runner keeps an f32 cache and rejects `--kv-type int8`).
 
 | Model | Notes |
 |---|---|
-| Qwen4-35B-A3B | next-token prediction and repetition of the prompt speed up the GPU engine. `--gpu-layers` takes all layers or none |
+| Qwen4-35B-A3B | next-token prediction and repetition of the prompt speed up the GPU engine. `--gpu-layers` takes all layers or none; `--kv-type int8` halves the sparse KV cache on the GPU |
 | Muse-Glimmer 1.5 30B | on the GPU, matrices in F32, IQ4_XS, Q5_K and Q6_K; other types run on the processor. A DFlash-2 draft model needs the whole model on the GPU, and leaves room for one conversation at a time on 16 GB |
 
 A draft model in GGUF of the same kind works for them on the processor only.

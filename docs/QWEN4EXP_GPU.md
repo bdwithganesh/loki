@@ -79,7 +79,7 @@ sample, or need logits for another reason, get exact logits of all rows.
 | Hyper-connection read | Yes | - | grouped RMSNorm (batched across prefill tokens), fused concatenated down+inject GEMV with row-split SiLU epilogue, fused up-GEMV + sigmoid + stream-mix kernel; no separate hc_mix or inject dispatch |
 | Hyper-connection write | Yes | - | fused `hc_write_norm` updates the stack and applies the next grouped RMS norm in one dispatch per stream |
 | GDN layer | Yes | - | concatenated `qkv|beta_alpha` Q8_0/f32 GEMV/GEMM, depthwise causal conv + SiLU (token loop inside the kernel for prefill), combined q/k L2 norm+scale, gated delta-rule recurrence (token loop inside the kernel for prefill), gated output norm + tiled reorder, `ssm_out` GEMV/GEMM |
-| QSA sparse attention layer | Yes | - | concatenated `q|k|v` and `indexer q|k` GEMVs/GEMMs, q/k RMSNorm + partial RoPE + sigmoid gate (batched across prefill tokens), indexer q norm/RoPE, indexer block pooling, indexer block scoring, f32-KV attention with gate (batched across prefill tokens), output GEMV/GEMM |
+| QSA sparse attention layer | Yes | - | concatenated `q|k|v` and `indexer q|k` GEMVs/GEMMs, q/k RMSNorm + partial RoPE + sigmoid gate (batched across prefill tokens), indexer q norm/RoPE, indexer block pooling, indexer block scoring, f16/int8-KV attention with gate (batched across prefill tokens; `--kv-type int8` adds packed int8 store/read and per-head f32 absmax scales), output GEMV/GEMM |
 | Indexer top-k block selection / attended positions | Yes | - | `indexer_select_attended` radix-selects the top `budget_blocks` scores with lower-index tie-breaking and emits the ascending attended-position list on the GPU; no score readback. Dense context uses direct positions with no list write |
 | Hyper-connection FFN read | Yes | - | same fused kernels as the attention read |
 | MoE router logits + softmax/top-k | Yes | index staging | router GEMV/GEMM on GPU; `moe_route_select` computes softmax, top-k (total-order keys; ties prefer lower expert indices) and renormalized weights on GPU, flags non-finite logits (host rejects with `EngineError::Inference`), and only the compact top-k **indices + 1 flag word** (`9 u32` per layer for decode, `chunk * 9` for batched prefill) are read back to drive cache staging |
@@ -139,11 +139,10 @@ a clean `EngineError` (suggesting lower `--moe-expert-cache-mib`/
 `--vram-budget-mib` or `--device cpu`), never a wgpu uncaptured-error panic.
 Minimum VRAM for the default cache is roughly 11.7 GiB on the reference
 checkpoint; smaller cards should pass a smaller budget/cache. Context capacity
-is also validated: at `--ctx-size 131072` the two f32 KV buffers alone are
-~2.7 GB each (over the 2 GiB storage-binding limit measured on this adapter),
-so that request is rejected early with a clear error; use a capacity whose
-per-buffer KV/indexer state fits the adapter limits (the default
-min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
+is also validated: a request whose per-buffer KV/indexer state exceeds the
+adapter's buffer/storage-binding limit is rejected early with a clear error; use
+a capacity that fits (the default min(context, 8192) fits easily, and
+`--kv-type int8` halves the sparse K/V buffers). `Qwen4ExpGpuLayout` reports
 `configured_capacity`, `state_vram_bytes_per_slot`,
 `scratch_vram_bytes_per_slot`, `active_expert_bytes` and
 `batch_active_expert_bytes`.
@@ -186,8 +185,11 @@ min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
   `loki --vram-budget-mib N info model` works), and their `ModelInfo` reports
   the CPU validation path (`qwen4exp.gpu` absent). The wgpu hybrid layout is
   reported by `loki run`/`serve` (`/props`) through `ModelInfo.qwen4exp.gpu`.
-- Still rejected on both paths: `--kv-type int8` (the runner uses an f32 KV cache
-  and reports `kv_type = "f32"`), paged KV (`--kv-page-dir*`), persistent prompt
+- `--kv-type f16|int8`: on the GPU backend, `f16` is the default and `int8` stores
+  per-(position, kv-head) symmetric int8 QSA K/V with a companion f32 absmax scale table
+  (2× smaller K/V buffers and 2× less host-KV PCIe traffic once a long context grows past
+  VRAM capacity). The CPU runner still uses f32 KV and rejects `--kv-type int8`.
+- Still rejected on both paths: paged KV (`--kv-page-dir*`), persistent prompt
   cache (`--prompt-cache-dir`), separate draft models, speculative decoding on the
   CPU, `--moe-expert-format` / `--moe-fast-path` flags, non-default
   `--gpu-weights` (raw Q8_0/Q4_K/Q5_K/Q6_K/F32 weights are executed directly),
@@ -346,9 +348,16 @@ min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
 - `qwen4exp_rejects_gpu_and_deferred_options` (env-gated real checkpoint): CPU
   deferred rejections, `Device::Auto` resolving to GPU hybrid with layout/backend
   assertions when an adapter exists (CPU fallback label otherwise), reported
-  `kv_type = "f32"` and `kv_cache_bytes_at == info.kv_cache_bytes`, explicit GPU
+  `kv_type = "f16"` on GPU / `"f32"` on CPU and
+  `kv_cache_bytes_at == info.kv_cache_bytes`, a GPU `--kv-type int8` load reporting
+  `kv_type = "int8"` and smaller `kv_cache_bytes`, explicit GPU
   partial-offload / zero-budget / over-max rejections, and `--device gpu
   --gpu-layers 0` selecting the CPU runner.
+- `qwen4exp_synthetic_gpu_int8_kv_parity_and_resize`: tiny synthetic fixture compares
+  f16 and int8 per-head QSA KV caches over dense and sparse prefill and decode
+  (max abs logit difference < 5e-2, finite int8 logits), grows capacity from 8 to 16
+  positions so KV spills to host memory while scales stay VRAM-preferred, then
+  rewinds and replays; also checks `kv_type`/label and int8 state bytes <= f16.
 - `qwen4exp_gpu_real_smoke_and_speed` (`LOKI_QWEN4EXP_MODEL` + adapter): loads
   with `--device gpu`, reports the layout, runs greedy France cold/warm (batched
   prefill chunks from the CPU tokenizer prompt), Eiffel 16 tokens, asserts
@@ -413,6 +422,21 @@ plus raw-quant expert GEMV, the per-layer router-index readback drain, and
 host encode/staging. Reported figures are a small number of single-session
 runs; expect variation with GPU clocks and with other processes sharing the GPU.
 
+**Int8 KV long-context check (2026-12-26):** one slot, release build, RTX 4080 Vulkan,
+`--kv-type int8`, incremental prefix up to 349K prompt tokens, median of three greedy
+160-token probes per length (f16 values are the preceding build in the same session):
+
+| Prompt tokens | Prefill (int8) | Prefill (f16) | Decode median (int8) | Decode median (f16) |
+|---|---|---|---|---|
+| 2,754 | 1,130.6 tok/s | 1,077.6 tok/s | 177.1 tok/s | 168.2 tok/s |
+| 42,564 | 1,271.4 tok/s | 1,266.9 tok/s | 130.5 tok/s | 135.0 tok/s |
+| 173,875 | 1,110.3 tok/s (118.3 s) | 1,001.4 tok/s (131.1 s) | 148.8 tok/s | 127.4 tok/s |
+| 349,427 | 1,065.4 tok/s (164.8 s) | 851.3 tok/s (206.2 s) | 144.8 tok/s | 132.7 tok/s |
+
+MTP acceptance was 84.6-88.4%; a needle-in-a-haystack probe at 349K returned its hidden
+key (`KESTREL-94827-DELTA`). Greedy probe hashes differ from f16 because KV values are
+quantized: int8 is a long-context memory/speed trade-off, not exact-output parity.
+
 ## Remaining TODOs / limits
 
 - **Per-layer router-index readback** (CPU-managed path only): routing selection and weights now run on
@@ -448,7 +472,6 @@ runs; expect variation with GPU clocks and with other processes sharing the GPU.
   but SIMD dequant, prefetching and overlap with GPU compute remain open.
 - **Partial layer offload**: `--gpu-layers N` with `1 <= N < 40` is still
   rejected; only full-stack hybrid or CPU is supported.
-- **Deferred features unchanged**: MTP/nextn block 40 execution/drafting, paged KV,
-  slot snapshots/persistent prompt caches, int8 KV, and MTP-generated drafts
-  are not implemented for this architecture. CPU speculative decoding is supported;
-  the GPU hybrid runner falls back to standard decode.
+- **Deferred features**: paged KV, slot snapshots/persistent prompt caches and
+  partial layer offload remain unimplemented for this architecture; the CPU runner
+  keeps an f32 KV cache and rejects `--kv-type int8`.
