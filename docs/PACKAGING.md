@@ -1,37 +1,44 @@
 # Packaging & Native Installers
 
 Loki is a CLI + docs distribution: the release binary (`loki` / `loki.exe`) plus `README.md`,
-`LICENSE` and this document. No GUI is required for any package. This directory layout and the
-release workflow provide the **scaffolding** for native installers on Windows, Linux and macOS:
+`LICENSE` and this document. No GUI is required for any package. The release workflow builds
+portable archives and native installers for Windows, Linux and macOS, with the Loki icon shipped
+in the executable, package metadata, menus and desktop entries:
 
 | Path | Purpose |
 |---|---|
-| `packaging/windows/build-windows.ps1` | Builds the portable ZIP (+ `.sha256`), smoke-tests it, and optionally drives WiX/NSIS |
-| `packaging/windows/loki.wxs` | WiX Toolset v4+ MSI definition (per-machine, PATH, Start menu shortcut, ARP metadata) |
-| `packaging/windows/loki.nsi` | NSIS 3.x installer script (per-machine, PATH update/removal, uninstaller, ARP metadata) |
-| `packaging/linux/build-linux.sh` | Builds `.tar.gz` (always) plus `.deb` (when `dpkg-deb` exists) and `.rpm` (when `rpmbuild` exists) |
+| `assets/icon.svg` | Master Loki app icon (vector; also the chat page favicon) |
+| `assets/icons/loki-<size>.png` | Rendered 16, 24, 32, 48, 64, 128, 256, 512 and 1024 px icons |
+| `assets/loki.ico`, `assets/loki.icns`, `assets/loki.rc` | Windows and macOS packed icons and the resource script embedded into `loki.exe` |
+| `scripts/make_icons.py` | Rebuilds the 128 px render (from 512), `loki.ico` and `loki.icns` from the PNG sizes |
+| `packaging/windows/build-windows.ps1` | Builds the portable ZIP (+ `.sha256`), smoke-tests it, and drives WiX/NSIS |
+| `packaging/windows/loki.wxs` | WiX Toolset v4/v5 MSI definition (per-machine, PATH, Start menu shortcut with icon, ARP icon/metadata) |
+| `packaging/windows/loki.nsi` | NSIS 3.x installer script (per-machine, PATH update/removal, icons, uninstaller, ARP metadata) |
+| `packaging/linux/build-linux.sh` | Builds `.tar.gz` (always) plus `.deb` (when `dpkg-deb` exists), `.rpm` (when `rpmbuild` exists) and `.AppImage` (when `appimagetool` exists) |
+| `packaging/linux/loki.desktop` | Linux desktop entry installed by the `.deb`, `.rpm` and AppImage |
 | `packaging/linux/deb-control` | Debian control template rendered by `build-linux.sh` |
 | `packaging/linux/loki.spec` | RPM spec file used by `rpmbuild -bb` |
-| `packaging/macos/build-macos.sh` | Builds a component `.pkg` (`pkgbuild`) and a `.dmg` (`hdiutil`); signing/notarization hooks via env vars |
-| `.github/workflows/release.yml` | Builds, tests and publishes the files of a release |
+| `packaging/macos/build-macos.sh` | Builds a portable `.tar.gz`, component `.pkg` (`pkgbuild`) and `.dmg` (`hdiutil`) with `Loki.icns`; signing/notarization hooks via env vars |
+| `.github/workflows/release.yml` | Builds, tests and publishes the files of a release, including every native installer |
 
 The files of a release come from the workflow described in [Releases](#releases), which tests each of
-them. The installers for Windows, macOS and RPM below are **not** part of a release: only their
-scripts exist, see [Honest verification status](#honest-verification-status).
+them. The workflow builds Windows ZIP/MSI/NSIS, Linux tar.gz/deb/rpm/AppImage and macOS
+tar.gz/pkg/dmg installers.
 
 ## Artifact matrix
 
 | OS | Artifact | Naming | Built by | Tooling required | CI runner | Default install location |
 |---|---|---|---|---|---|---|
 | Windows | Portable ZIP | `dist/loki-<version>-<triple>.zip` + `.zip.sha256` | `packaging/windows/build-windows.ps1` | PowerShell 5.1+ | `windows-latest` (MSVC triple) | Extract anywhere; run `loki.exe` |
-| Windows | MSI (optional) | `dist/loki-<version>-x64.msi` + `.sha256` | `build-windows.ps1` when `wix` is found (pass `-Msi` to request explicitly) → `loki.wxs` | WiX Toolset v4+ (`wix` CLI) | `windows-latest` (best effort) | `C:\Program Files\Loki\` |
-| Windows | NSIS installer (optional) | `dist/loki-<version>-x64-setup.exe` + `.sha256` | `build-windows.ps1` when `makensis` is found (pass `-Nsis` to request explicitly) → `loki.nsi` | NSIS 3.x (`makensis`) | `windows-latest` (best effort) | `C:\Program Files\Loki\` (changeable) |
-| Linux | Portable tarball | `dist/loki-<version>-linux-<arch>.tar.gz` + `.sha256` | `packaging/linux/build-linux.sh` | bash, tar, sha256sum/shasum | `ubuntu-latest` | Extract anywhere; `loki` on `PATH` if placed in one |
-| Linux | `.deb` (optional tool) | `dist/loki_<version>_<arch>.deb` + `.sha256` | `build-linux.sh` | `dpkg-deb` | `ubuntu-latest` (preinstalled) | `/usr/bin/loki` |
-| Linux | `.rpm` (optional tool) | `dist/loki-<version>-<release>.<arch>.rpm` + `.sha256` | `build-linux.sh` → `loki.spec` | `rpmbuild` | `ubuntu-latest` (`apt-get install rpm`, best effort) | `/usr/bin/loki` |
-| Linux | AppImage (optional) | — | **Not implemented** (deferred) | — | — | — |
-| macOS | Component `.pkg` | `dist/loki-<version>-macos-<arch>.pkg` + `.sha256` | `packaging/macos/build-macos.sh` | `pkgbuild`, `pkgutil` (Xcode CLT) | `macos-14` (arm64), `macos-15-intel` (x86_64) | `/usr/local/bin/loki`, docs under `/usr/local/share/doc/loki/` |
-| macOS | `.dmg` | `dist/loki-<version>-macos-<arch>.dmg` + `.sha256` | `build-macos.sh` (skip with `--skip-dmg`) | `hdiutil` (macOS) | same | Open the DMG, run the `.pkg` inside |
+| Windows | MSI | `dist/loki-<version>-x64.msi` + `.sha256` | `build-windows.ps1` (auto when `wix` is found; `-Msi` requests it) + `loki.wxs` | WiX Toolset v4/v5 (`wix` CLI; CI pins v5) | `windows-latest` | `C:\Program Files\Loki\` |
+| Windows | NSIS installer | `dist/loki-<version>-x64-setup.exe` + `.sha256` | `build-windows.ps1` (auto when `makensis` is found; `-Nsis` requests it) + `loki.nsi` | NSIS 3.x (`makensis`) | `windows-latest` | `C:\Program Files\Loki\` (changeable) |
+| Linux | Portable tarball | `dist/loki-<version>-linux-<arch>.tar.gz` + `.sha256` | `packaging/linux/build-linux.sh` | bash, tar, sha256sum/shasum | `ubuntu-22.04` / `ubuntu-22.04-arm` | Extract anywhere; `loki` on `PATH` if placed in one |
+| Linux | `.deb` | `dist/loki_<version>_<arch>.deb` + `.sha256` | `build-linux.sh` | `dpkg-deb` | `ubuntu-22.04` / `ubuntu-22.04-arm` (preinstalled) | `/usr/bin/loki`, icons/desktop in `/usr/share/` |
+| Linux | `.rpm` | `dist/loki-<version>-<release>.<rpm_arch>.rpm` + `.sha256` | `build-linux.sh` + `loki.spec` | `rpmbuild` | `ubuntu-22.04` / `ubuntu-22.04-arm` (`apt-get install rpm`) | `/usr/bin/loki`, icons/desktop in `/usr/share/` |
+| Linux | AppImage | `dist/loki-<version>-linux-<arch>.AppImage` + `.sha256` | `build-linux.sh` | `appimagetool` (`APPIMAGETOOL` or PATH; CI downloads the continuous AppImage) | `ubuntu-22.04` / `ubuntu-22.04-arm` | Run the AppImage; it contains `AppRun`, `loki.desktop`, icons, docs and `usr/bin/loki` |
+| macOS | Portable tarball | `dist/loki-<version>-macos-<arch>.tar.gz` + `.sha256` | `packaging/macos/build-macos.sh` | tar, shasum | `macos-latest` (arm64), `macos-15-intel` (x86_64) | Extract anywhere; `Loki.icns` beside the binary |
+| macOS | Component `.pkg` | `dist/loki-<version>-macos-<arch>.pkg` + `.sha256` | `packaging/macos/build-macos.sh` | `pkgbuild`, `pkgutil` (Xcode CLT) | same | `/usr/local/bin/loki`, docs under `/usr/local/share/doc/loki/`, icon `/usr/local/share/loki/loki.icns` |
+| macOS | `.dmg` | `dist/loki-<version>-macos-<arch>.dmg` + `.sha256` | `build-macos.sh` (skip with `--skip-dmg`) | `hdiutil` (macOS); optional `SetFile` for the volume icon | same | Open the DMG, run the `.pkg` inside; `Loki.icns` and `.VolumeIcon.icns` included |
 | macOS | Homebrew formula (optional) | — | **Not implemented** (deferred) | — | — | — |
 
 Notes:
@@ -40,13 +47,19 @@ Notes:
   leading `v` is stripped from explicit overrides/tags.
 - Windows `<triple>` comes from `rustc -vV` (`x86_64-pc-windows-gnu` on the local GNU toolchain,
   `x86_64-pc-windows-msvc` on the GitHub `windows-latest` runner). Override with `-TargetTriple`
-  or `LOKI_TARGET_TRIPLE`.
-- Linux/macOS `<arch>`: `amd64`/`arm64` for Linux, `arm64`/`x86_64` for macOS.
+  or `LOKI_TARGET_TRIPLE`. The MSI/NSIS installers target 64-bit x64 Windows; the portable ZIP
+  follows whichever 64-bit Windows target triple built `loki.exe`.
+- Linux/macOS `<arch>`: `amd64`/`arm64` for Linux, `arm64`/`x86_64` for macOS; RPM filenames use
+  `x86_64`/`aarch64`.
+- Icons: `assets/loki.ico` is embedded into `loki.exe` by `crates/loki-cli/build.rs` when
+  `windres` (GNU) or `rc.exe` (MSVC) is available, and is installed with the Windows packages;
+  Linux packages install `loki.svg` plus PNG icons 16–512 px under
+  `/usr/share/icons/hicolor/` and `/usr/share/applications/loki.desktop`; macOS packages and
+  DMGs include `Loki.icns`. The same master icon is the chat page favicon.
 - Every built artifact gets a `sha256sum`-compatible `<artifact>.sha256` file next to it
-  (`<hex>  <filename>`, LF line ending, UTF-8 without BOM).
-- The optional Windows installer definitions target **64-bit x64 Windows only**; the ZIP works
-  for any Windows target triple that produces a `loki.exe`.
-- No GUI, MSI UI, winget manifest, Inno Setup script, AppImage or Homebrew formula is included.
+  (`<hex>  <filename>`, LF line ending, UTF-8 without BOM). Release CI uploads the artifacts and
+  computes a combined `SHA256SUMS` at publish time.
+- No GUI, MSI UI, winget manifest, Homebrew formula or Inno Setup script is included.
 
 ## Prerequisites
 
@@ -65,8 +78,10 @@ Windows:
 
 - Windows PowerShell 5.1+ or PowerShell 7+ (the script was run with Windows PowerShell 5.1).
 - Portable ZIP: no extra tools.
-- MSI: WiX Toolset **v4 or newer** — the `wix` CLI (install with `dotnet tool install -g wix`;
-  it lands in `%USERPROFILE%\.dotnet\tools\wix.exe`, which `build-windows.ps1` also checks).
+- MSI: WiX Toolset **v4 or v5** (the `wix` CLI; install with
+  `dotnet tool install --global wix --version "5.*"`). Pin v5: WiX v7 prints an interactive
+  Open Source Maintenance Fee EULA that fails unattended builds. It lands in
+  `%USERPROFILE%\.dotnet\tools\wix.exe`, which `build-windows.ps1` also checks.
   WiX v3 `candle`/`light` uses the older v3 schema and cannot compile `loki.wxs` as-is.
 - NSIS: NSIS 3.x (`makensis`; e.g. `choco install nsis -y` or nsis.sourceforge.io). The script
   compiles the optional third-party **EnVar** plugin if it is present in
@@ -78,7 +93,9 @@ Linux:
 - bash, coreutils (`install`, `sha256sum`), `tar`, `awk`, `sed`, `find`.
 - `.deb`: `dpkg-deb` (package `dpkg` on Debian/Ubuntu; `dpkg-dev` also provides `dpkg-deb`).
 - `.rpm`: `rpmbuild` (package `rpm-build` on Fedora/RHEL; package `rpm` on Debian/Ubuntu).
-- AppImage: not implemented (see below).
+- AppImage: `appimagetool` (`APPIMAGETOOL` env variable or on `PATH`). The release workflow
+  downloads `appimagetool-<arch>.AppImage` from the AppImage continuous release; the script runs
+  it with `APPIMAGE_EXTRACT_AND_RUN=1`, so FUSE is not needed to build an AppImage.
 
 macOS:
 
@@ -113,7 +130,7 @@ Parameters:
 | `-BinaryPath <path>` | Existing release `loki.exe`; defaults to `target\release\loki.exe`, built via `cargo build --release -p loki-cli` if missing |
 | `-OutputDir <dir>` | Artifact directory (default `<repo>\dist`) |
 | `-TargetTriple <triple>` | ZIP name triple (default `$env:LOKI_TARGET_TRIPLE`, then `rustc -vV` host, then `PROCESSOR_ARCHITECTURE`) |
-| `-Msi` | Explicitly request the WiX MSI (`loki-<version>-x64.msi`, built with the `wix` CLI, WiX v4+). The MSI is built whenever `wix` is found, with or without this switch; when WiX is unavailable the clear skip line becomes a warning (and an error with `-Strict`) |
+| `-Msi` | Explicitly request the WiX MSI (`loki-<version>-x64.msi`, built with the `wix` CLI, WiX v4/v5). The MSI is built whenever `wix` is found, with or without this switch; when WiX is unavailable the clear skip line becomes a warning (and an error with `-Strict`) |
 | `-Nsis` | Explicitly request the NSIS installer (`loki-<version>-x64-setup.exe`, built with `makensis`). Built whenever `makensis` is found; when NSIS is unavailable the clear skip line becomes a warning (and an error with `-Strict`) |
 | `-Strict` | Turn missing MSI/NSIS packagers into errors (useful in release CI when the tools are expected) |
 | `-Build` | Force `cargo build --release -p loki-cli` even if `target\release\loki.exe` exists |
@@ -122,7 +139,7 @@ What the script does, in order:
 
 1. Parses `[workspace.package]` from `Cargo.toml` for version, license and repository URL.
 2. Resolves the binary and the target triple (`rustc -vV` host).
-3. Stages `loki.exe`, `README.md`, `LICENSE` and `docs\PACKAGING.md` under
+3. Stages `loki.exe`, `loki.ico`, `README.md`, `LICENSE` and `docs\PACKAGING.md` under
    `target\package-staging\windows\loki-<version>-<triple>\`.
 4. Writes `dist\loki-<version>-<triple>.zip` with **forward-slash** entry names under a single
    top-level folder `loki-<version>-<triple>/` (built explicitly with `ZipArchive`, independent of
@@ -131,14 +148,17 @@ What the script does, in order:
    to a temp directory, and running the extracted `loki.exe --version` and `loki.exe --help`
    (checks exit code, version string, `Usage:` line). The temp directory is removed afterwards.
 6. Writes and re-verifies `loki-<version>-<triple>.zip.sha256`.
-7. MSI: when the `wix` CLI (WiX v4+) is found, runs
+7. MSI: when the `wix` CLI (WiX v4/v5) is found, runs
    `wix build -arch x64 -d Version=<v> -d StagingDir=<stage> -d ProjectUrl=<url> -d Manufacturer="Loki Contributors" -o dist\loki-<v>-x64.msi packaging\windows\loki.wxs`,
    requires a numeric `Major.Minor[.Build]` version, checks the output exists and writes its
-   `.sha256`. When `wix` is absent, prints `[skip] MSI skipped: ...` (a `WARNING:` when `-Msi`
+   `.sha256`. The MSI embeds the icon (`Icon`/`ARPPRODUCTICON`), installs `loki.ico`, and gives the
+   Start menu shortcut the Loki icon. When `wix` is absent, prints `[skip] MSI skipped: ...` (a `WARNING:` when `-Msi`
    was passed; an error with `-Strict`).
 8. NSIS: when `makensis` (NSIS 3.x) is found, runs
    `makensis /V2 /DVERSION=<v> /DVERSION4=<x.x.x.x> /DSTAGING_DIR=<stage> /DOUTFILE=<exe path> /DPROJECT_URL=<url> /DMANUFACTURER="Loki Contributors" /DESTIMATED_SIZE_KB=<kb> packaging\windows\loki.nsi`,
-   checks the output exists and writes its `.sha256`. When `makensis` is absent, prints
+   checks the output exists and writes its `.sha256`. The installer/uninstaller use `loki.ico`
+   (`MUI_ICON`/`MUI_UNICON`), install `loki.ico` and give the Start menu shortcut and ARP
+   `DisplayIcon` the Loki icon. When `makensis` is absent, prints
    `[skip] NSIS installer skipped: ...` (a `WARNING:` when `-Nsis` was passed; an error with
    `-Strict`).
 9. Any real build, tool or verification failure exits with code 1.
@@ -147,10 +167,11 @@ What the script does, in order:
 
 ```bash
 # Uses target/release/loki (builds it with cargo if missing); always makes .tar.gz,
-# plus .deb when dpkg-deb exists and .rpm when rpmbuild exists
+# plus .deb when dpkg-deb exists, .rpm when rpmbuild exists and .AppImage when
+# appimagetool exists
 bash packaging/linux/build-linux.sh
 
-# Explicit arch/binary/output and strict optional artifacts
+# Explicit arch/binary/output and fail if any packager is missing
 bash packaging/linux/build-linux.sh --arch amd64 --binary target/release/loki --out-dir dist --strict
 ```
 
@@ -164,12 +185,18 @@ Arguments / environment:
 | `--out-dir <dir>` | — | Output directory (default `<repo>/dist`) |
 | `--release <n>` | `LOKI_RPM_RELEASE` | RPM release number (default `1`) |
 | `--maintainer <text>` | `LOKI_MAINTAINER` | `Maintainer:` field for the `.deb` (default `Loki Contributors <loki-infer@users.noreply.github.com>`, a placeholder — replace with the real maintainer contact before publishing) |
-| `--strict` | — | Fail instead of skipping `.deb`/`.rpm` when the tool is unavailable |
+| `--strict` | — | Fail instead of skipping `.deb`/`.rpm`/`.AppImage` when the tool is unavailable |
+| — | `APPIMAGETOOL` | Path to `appimagetool` (default: found on `PATH`) |
 | `-h`, `--help` | — | Usage |
 
 Behavior:
 
-- Stages the payload under `$WORK/stage` (`usr/bin/loki`, `usr/share/doc/loki/{README.md,LICENSE,PACKAGING.md}`).
+- Stages the payload under `$WORK/stage` (`usr/bin/loki`,
+  `usr/share/doc/loki/{README.md,LICENSE,PACKAGING.md}`,
+  `usr/share/applications/loki.desktop`,
+  `usr/share/icons/hicolor/scalable/apps/loki.svg` and
+  `usr/share/icons/hicolor/{16x16..512x512}/apps/loki.png`). The same icons/desktop entry are
+  installed in the `.deb`, `.rpm` and AppDir roots.
 - Smoke-runs the staged binary (`--version`) only when target arch matches a Linux host; otherwise
   prints `[skip] smoke test`.
 - **tar.gz** (`loki-<version>-linux-<arch>.tar.gz`): top-level folder
@@ -184,10 +211,17 @@ Behavior:
 - **rpm**: runs `rpmbuild -bb --quiet --define "_topdir <work>/rpm" --define "loki_version <v>"
   --define "loki_release <r>" --define "loki_staging_dir <stage>" --target <x86_64|aarch64>
   packaging/linux/loki.spec` and copies the resulting `loki-*.rpm` to `dist/`. `loki.spec`
-  installs from the staged root, disables the debuginfo subpackage and RPM post-install binary
-  rewriting (the binary is already built and stripped by Cargo), and leaves RPM's automatic ELF
-  dependency generation enabled.
-- **AppImage** is not built; the script prints a note.
+  installs from the staged root (including the desktop entry and hicolor icons), disables the
+  debuginfo subpackage and RPM post-install binary rewriting (the binary is already built and
+  stripped by Cargo), and leaves RPM's automatic ELF dependency generation enabled.
+- **AppImage**: when `appimagetool` is found (or `APPIMAGETOOL` is set) the script builds
+  `Loki.AppDir` with `usr/bin/loki`, docs, `loki.desktop`, `loki.png`, `.DirIcon`, the full
+  hicolor icon tree and an `AppRun` script that runs `usr/bin/loki`. It invokes
+  `APPIMAGE_EXTRACT_AND_RUN=1 ARCH=<x86_64|aarch64> appimagetool --no-appstream <AppDir> <out>`
+  (retrying without `--no-appstream` for older tools), checks the output, smoke-runs
+  `--version` via `APPIMAGE_EXTRACT_AND_RUN=1` on a matching host, and writes
+  `loki-<version>-linux-<arch>.AppImage.sha256`. Without the tool it prints a clear
+  `[skip]` (or fails with `--strict`).
 - Checksums: `sha256sum` (or `shasum -a 256`) output in `<artifact>.sha256`.
 
 ### macOS
@@ -224,16 +258,20 @@ Behavior:
 
 - Refuses to run on non-macOS hosts.
 - Smoke-runs the binary (`--version`) when the target arch equals the host arch.
-- Stages `/usr/local/bin/loki` and `/usr/local/share/doc/loki/{README.md,LICENSE,PACKAGING.md}`,
-  signs (or ad-hoc signs) the binary, and builds the component package with
+- Stages `/usr/local/bin/loki`, `/usr/local/share/doc/loki/{README.md,LICENSE,PACKAGING.md}`
+  and `/usr/local/share/loki/loki.icns`, signs (or ad-hoc signs) the binary, and builds the
+  component package with
   `pkgbuild --root <stage> --identifier org.loki-infer.loki --version <v> --install-location / --ownership recommended [--sign <identity>]`
   into `dist/loki-<version>-macos-<arch>.pkg`. `pkgutil --check-signature` is run when signed;
   `pkgutil --payload-files` is printed when the OS supports it.
+- Writes the portable `dist/loki-<version>-macos-<arch>.tar.gz` containing the binary,
+  `README.md`, `LICENSE`, `docs/PACKAGING.md` and `Loki.icns`.
 - If notarization is configured (and the `.pkg` is signed), submits the `.pkg` with
   `xcrun notarytool submit --wait`, then `xcrun stapler staple` and `xcrun stapler validate`.
 - Unless `--skip-dmg`: creates `dist/loki-<version>-macos-<arch>.dmg` with
   `hdiutil create -volname "Loki <version>" -srcfolder <dmg-root> -ov -format UDZO` containing the
-  `.pkg`, `README.md` and `LICENSE`; verifies it with `hdiutil verify`; signs it when
+  `.pkg`, `README.md`, `LICENSE`, `Loki.icns` and `.VolumeIcon.icns` (with the custom-icon bit set
+  when `SetFile` is available); verifies it with `hdiutil verify`; signs it when
   `MACOS_APP_SIGN_IDENTITY` is set; notarizes + staples it when notarization is configured; writes
   the `.sha256`.
 - Notarizing the `.dmg` requires `MACOS_APP_SIGN_IDENTITY` in addition to `MACOS_SIGN_IDENTITY`
@@ -244,19 +282,23 @@ Behavior:
 ## Releases
 
 Nothing runs on GitHub by itself. After a tag `vX.Y.Z` that equals the version in `Cargo.toml` was
-pushed, `gh workflow run release.yml --ref vX.Y.Z` starts `.github/workflows/release.yml`. It
-builds these files, installs or unpacks each, lets it answer a question with SmolLM2-135M, and
-publishes them with the matching part of `CHANGELOG.md` and a file of checksums:
+pushed, `gh workflow run release.yml --ref vX.Y.Z` starts `.github/workflows/release.yml`. For
+each platform it builds the portable archive and native installers below, validates the Windows
+MSI/NSIS install-and-uninstall cycle and the Linux deb/AppImage contents/install, unpacks the
+portable archive, lets the packaged binary answer a question with SmolLM2-135M, and (for a tag)
+publishes them with the matching part of `CHANGELOG.md` and one combined `SHA256SUMS`:
 
-| File | Built on |
+| Files | Built on |
 |---|---|
-| `loki-windows-x64.zip` | Windows Server, with the C runtime inside the program |
-| `loki-linux-x64.tar.gz`, `loki-linux-x64.deb` | Ubuntu 22.04, needs glibc 2.35 or newer |
-| `loki-linux-arm64.tar.gz`, `loki-linux-arm64.deb` | Ubuntu 22.04 |
-| `loki-macos-arm64.tar.gz`, `loki-macos-x64.tar.gz` | macOS on Apple silicon and Intel |
+| `loki-<version>-x86_64-pc-windows-msvc.zip`, `loki-<version>-x64.msi`, `loki-<version>-x64-setup.exe` | Windows Server, static C runtime |
+| `loki-<version>-linux-amd64.tar.gz`, `loki_<version>_amd64.deb`, `loki-<version>-1.x86_64.rpm`, `loki-<version>-linux-amd64.AppImage` | Ubuntu 22.04, needs glibc 2.35 or newer |
+| `loki-<version>-linux-arm64.tar.gz`, `loki_<version>_arm64.deb`, `loki-<version>-1.aarch64.rpm`, `loki-<version>-linux-arm64.AppImage` | Ubuntu 22.04 ARM |
+| `loki-<version>-macos-arm64.tar.gz`, `.pkg`, `.dmg` | macOS on Apple silicon |
+| `loki-<version>-macos-x86_64.tar.gz`, `.pkg`, `.dmg` | macOS on Intel |
 
-`gh workflow run release.yml --ref BRANCH` does the same without publishing. Nothing is signed yet:
-Windows and macOS warn about a program from the internet that they do not know.
+`gh workflow run release.yml --ref BRANCH` does the same without publishing (the installer tools
+and artifacts are uploaded as workflow artifacts). Nothing is signed yet: Windows and macOS warn
+about a program from the internet that they do not know.
 
 ## Install locations, PATH behavior and uninstall
 
@@ -264,9 +306,9 @@ Windows and macOS warn about a program from the internet that they do not know.
 
 | Artifact | Files | PATH | Uninstall |
 |---|---|---|---|
-| Portable ZIP | Extract to any folder: `loki.exe`, `README.md`, `LICENSE`, `docs\PACKAGING.md` | Not modified; add the folder to `PATH` yourself if you want `loki` on `PATH` | Delete the extracted folder |
-| MSI (`loki.wxs`) | `C:\Program Files\Loki\{loki.exe, README.md, LICENSE, docs\PACKAGING.md}`; Start menu shortcut `Loki` | `Environment` element appends `[INSTALLFOLDER]` (`Part="last"`, `Action="set"`, `System="yes"`, `Permanent="no"`) to the **machine** `PATH`; Windows Installer removes the entry on uninstall | Settings → Apps → Loki, or `msiexec /x dist\loki-0.1.0-x64.msi` (or `/x {ProductCode}`) |
-| NSIS (`loki.nsi`) | Same layout plus `uninstall.exe`; Start menu shortcut `Loki` | Machine `PATH` (HKLM): `EnVar::AddValue` when the EnVar plugin was present at compile time, otherwise PowerShell `[Environment]::SetEnvironmentVariable('Path', ..., 'Machine')` via `nsExec`; change broadcast with `WM_SETTINGCHANGE`. Removed on uninstall (both paths) | Settings → Apps → Loki, or run `"C:\Program Files\Loki\uninstall.exe"` (silent: `/S`) |
+| Portable ZIP | Extract to any folder: `loki.exe`, `loki.ico`, `README.md`, `LICENSE`, `docs\PACKAGING.md` | Not modified; add the folder to `PATH` yourself if you want `loki` on `PATH` | Delete the extracted folder |
+| MSI (`loki.wxs`) | `C:\Program Files\Loki\{loki.exe, README.md, LICENSE, docs\PACKAGING.md}`, with `loki.ico` embedded as the package/ARP icon and beside `loki.exe`, Start menu shortcut `Loki` with the Loki icon | `Environment` element appends `[INSTALLFOLDER]` (`Part="last"`, `Action="set"`, `System="yes"`, `Permanent="no"`) to the **machine** `PATH`; Windows Installer removes the entry on uninstall | Settings → Apps → Loki, or `msiexec /x dist\loki-0.1.0-x64.msi` (or `/x {ProductCode}`) |
+| NSIS (`loki.nsi`) | Same layout plus `uninstall.exe`; installer/uninstaller icons from `loki.ico`; Start menu shortcut `Loki` | Machine `PATH` (HKLM): `EnVar::AddValue` when the EnVar plugin was present at compile time, otherwise PowerShell `[Environment]::SetEnvironmentVariable('Path', ..., 'Machine')` via `nsExec`; change broadcast with `WM_SETTINGCHANGE`. Removed on uninstall (both paths) | Settings → Apps → Loki, or run `"C:\Program Files\Loki\uninstall.exe"` (silent: `/S`) |
 
 Windows notes:
 
@@ -278,20 +320,23 @@ Windows notes:
 - Both installers write Add/Remove Programs metadata under
   `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Loki`; the NSIS installer also stores
   `InstallDir` under `HKLM\Software\Loki` and creates `%ProgramData%\Microsoft\Windows\Start Menu\Programs\Loki\Loki.lnk`.
+  The executable itself also carries `loki.ico` as its Win32 resource (`crates/loki-cli/build.rs`
+  invokes `windres`/`rc.exe` via `assets/loki.rc`).
 - New `PATH` entries are visible to newly started shells/processes; already-open terminals keep
   their old environment until restarted.
 - The NSIS PowerShell fallback rewrites the machine `PATH` through .NET, which may convert the
   value's registry type from `REG_EXPAND_SZ` to `REG_SZ` with variables already expanded; it
   avoids the 1024-character `ReadRegStr`/`WriteRegExpandStr` limit and never drops existing entries.
-  The EnVar path preserves the registry type. Neither path has been executed in this environment.
+  The EnVar path preserves the registry type.
 
 ### Linux
 
 | Artifact | Files | PATH | Uninstall |
 |---|---|---|---|
 | tar.gz | `loki-<version>-linux-<arch>/{loki, README.md, LICENSE, docs/PACKAGING.md}` | Not modified; move `loki` into a directory on `PATH` if desired | Remove the extracted directory |
-| `.deb` | `/usr/bin/loki`, `/usr/share/doc/loki/{README.md, LICENSE, PACKAGING.md, copyright}` | `/usr/bin` is on `PATH` | `sudo apt remove loki` (or `sudo dpkg -r loki`) |
-| `.rpm` | `/usr/bin/loki`, `/usr/share/doc/loki/{README.md, LICENSE, PACKAGING.md}` (`%{_docdir}` on the build distro) | `/usr/bin` is on `PATH` | `sudo dnf remove loki` / `sudo rpm -e loki` |
+| `.deb` | `/usr/bin/loki`, `/usr/share/doc/loki/{README.md, LICENSE, PACKAGING.md, copyright}`, `/usr/share/applications/loki.desktop`, `/usr/share/icons/hicolor/{scalable/apps/loki.svg,{16..512}x{16..512}/apps/loki.png}` | `/usr/bin` is on `PATH` | `sudo apt remove loki` (or `sudo dpkg -r loki`) |
+| `.rpm` | `/usr/bin/loki`, `/usr/share/doc/loki/{README.md, LICENSE, PACKAGING.md}` (`%{_docdir}` on the build distro), `/usr/share/applications/loki.desktop`, `/usr/share/icons/hicolor/...` | `/usr/bin` is on `PATH` | `sudo dnf remove loki` / `sudo rpm -e loki` |
+| AppImage | Self-contained SquashFS image: `AppRun`, `usr/bin/loki`, `loki.desktop`, `loki.png`, `.DirIcon`, hicolor icons, docs | Not modified; run the AppImage directly (`chmod +x` if needed) | Delete the `.AppImage` file |
 
 Linux notes:
 
@@ -302,15 +347,18 @@ Linux notes:
   runner/distro lowers the required symbol versions. There is no `dpkg-shlibdeps`-computed version
   constraint in `Depends`, so very old glibc systems may refuse or fail to load the binary — build
   on the oldest distro you intend to support if that matters.
-- `loki.spec` installs the prebuilt binary and docs from the staging root; no `Source0` tarball,
-  no build step, no debuginfo package. The changelog entry is a fixed `0.1.0-1` entry; update it
-  when cutting versioned releases.
+- `loki.spec` installs the prebuilt binary, docs, desktop entry and hicolor icons from the
+  staging root; no `Source0` tarball, no build step, no debuginfo package. The changelog entry is
+  a fixed `0.1.0-1` entry; update it when cutting versioned releases.
+- The desktop entry runs `loki serve --open` in a terminal; `loki.desktop` and the icon tree are
+  also inside the AppDir used by `appimagetool`.
 
 ### macOS
 
 | Artifact | Files | PATH | Uninstall |
 |---|---|---|---|
-| `.pkg` / `.dmg` | `/usr/local/bin/loki`, `/usr/local/share/doc/loki/{README.md, LICENSE, PACKAGING.md}`; receipt identifier `org.loki-infer.loki` | `/usr/local/bin` is part of the default `PATH` on macOS (Intel and Apple Silicon) | `sudo rm -f /usr/local/bin/loki && sudo rm -rf /usr/local/share/doc/loki && sudo pkgutil --forget org.loki-infer.loki` |
+| tar.gz | `loki-<version>-macos-<arch>/{loki, README.md, LICENSE, docs/PACKAGING.md, Loki.icns}` | Not modified; move `loki` into a directory on `PATH` if desired | Remove the extracted directory |
+| `.pkg` / `.dmg` | `/usr/local/bin/loki`, `/usr/local/share/doc/loki/{README.md, LICENSE, PACKAGING.md}`, `/usr/local/share/loki/loki.icns`; DMG also contains the `.pkg`, `README.md`, `LICENSE`, `Loki.icns`; receipt identifier `org.loki-infer.loki` | `/usr/local/bin` is part of the default `PATH` on macOS (Intel and Apple Silicon) | `sudo rm -f /usr/local/bin/loki && sudo rm -rf /usr/local/share/doc/loki /usr/local/share/loki && sudo pkgutil --forget org.loki-infer.loki` |
 
 macOS notes:
 
@@ -322,8 +370,9 @@ macOS notes:
 - The binary is ad-hoc signed when no `MACOS_APP_SIGN_IDENTITY` is provided (this is enough to run
   locally on Apple Silicon). Distributed packages need Developer ID signing + notarization to pass
   Gatekeeper without warnings.
-- The `.dmg` is a plain disk image containing the `.pkg`, `README.md` and `LICENSE` (no
-  Applications symlink or drag-install app bundle, since Loki is a CLI).
+- The `.dmg` is a plain disk image containing the `.pkg`, `README.md`, `LICENSE` and `Loki.icns`
+  (plus `.VolumeIcon.icns` for the volume icon; no Applications symlink or drag-install app
+  bundle, since Loki is a CLI).
 
 ## Signing, notarization and checksums
 

@@ -1,8 +1,10 @@
 name: Release
 
 # Only runs when it is started by hand: `gh workflow run release.yml --ref v1.2.3`. It builds
-# Loki for every platform and lets each binary answer a question with a real model. Started
-# for a tag it publishes the files, for a branch it does not.
+# Loki for every platform, produces portable archives and native installers (ZIP/MSI/NSIS on
+# Windows, tar.gz/deb/rpm/AppImage on Linux, tar.gz/pkg/dmg on macOS), and lets each packaged
+# binary answer a question with a real model. Started for a tag it publishes the files, for a
+# branch it does not.
 
 on:
   workflow_dispatch:
@@ -20,23 +22,23 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: windows-x64, runner: windows-latest }
+          - { name: windows-x64, runner: windows-latest, os: windows, arch: x64 }
           # The oldest system there is, so that the binary runs on newer ones as well.
-          - { name: linux-x64, runner: ubuntu-22.04 }
-          - { name: linux-arm64, runner: ubuntu-22.04-arm }
-          - { name: macos-arm64, runner: macos-latest }
-          - { name: macos-x64, runner: macos-15-intel }
+          - { name: linux-x64, runner: ubuntu-22.04, os: linux, arch: amd64, appimage_arch: x86_64 }
+          - { name: linux-arm64, runner: ubuntu-22.04-arm, os: linux, arch: arm64, appimage_arch: aarch64 }
+          - { name: macos-arm64, runner: macos-latest, os: macos, arch: arm64 }
+          - { name: macos-x64, runner: macos-15-intel, os: macos, arch: x86_64 }
     defaults:
       run:
         shell: bash
     env:
       # Without this, the Windows binary needs a runtime that not every computer has.
-      RUSTFLAGS: ${{ matrix.name == 'windows-x64' && '-C target-feature=+crt-static' || '' }}
+      RUSTFLAGS: ${{ matrix.os == 'windows' && '-C target-feature=+crt-static' || '' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -50,36 +52,100 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p loki-cli
 
-      - name: Package
+      - name: Install Windows installer tools
+        if: matrix.os == 'windows'
+        shell: pwsh
         run: |
-          mkdir -p "stage/loki" dist
-          cp README.md LICENSE CHANGELOG.md stage/loki/
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp target/release/loki.exe stage/loki/
-            (cd stage && 7z a -bso0 "../dist/loki-${{ matrix.name }}.zip" loki)
-          else
-            cp target/release/loki stage/loki/
-            strip stage/loki/loki
-            tar -C stage -czf "dist/loki-${{ matrix.name }}.tar.gz" loki
-          fi
+          dotnet tool install --global wix --version "5.*"
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          choco install nsis -y --no-progress
 
-      - name: Package for Debian and Ubuntu
-        if: runner.os == 'Linux'
+      - name: Build Windows portable ZIP, MSI and NSIS installer
+        if: matrix.os == 'windows'
+        shell: pwsh
         run: |
-          bash packaging/linux/build-linux.sh --binary stage/loki/loki --out-dir deb
-          cp deb/*.deb "dist/loki-${{ matrix.name }}.deb"
-          sudo dpkg -i "dist/loki-${{ matrix.name }}.deb"
+          $env:Path = "$env:USERPROFILE\.dotnet\tools;$env:Path"
+          ./packaging/windows/build-windows.ps1 -BinaryPath "${{ github.workspace }}\target\release\loki.exe" -TargetTriple x86_64-pc-windows-msvc -Msi -Nsis -Strict
+
+      - name: Install Linux packaging tools
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm desktop-file-utils
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.appimage_arch }}.AppImage"
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+
+      - name: Build Linux tar.gz, deb, rpm and AppImage
+        if: matrix.os == 'linux'
+        run: |
+          bash packaging/linux/build-linux.sh --strict \
+            --binary target/release/loki --arch ${{ matrix.arch }} --out-dir dist
+
+      - name: Build macOS tar.gz, pkg and dmg
+        if: matrix.os == 'macos'
+        run: |
+          bash packaging/macos/build-macos.sh \
+            --binary target/release/loki --arch ${{ matrix.arch }} --out-dir dist
+
+      - name: Install and uninstall Windows packages
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem dist -Filter *.msi | Select-Object -First 1).FullName
+          $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn') -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "MSI install failed with exit code $($p.ExitCode)" }
+          & "$env:ProgramFiles\Loki\loki.exe" --version
+          $p = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn') -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "MSI uninstall failed with exit code $($p.ExitCode)" }
+          $setup = (Get-ChildItem dist -Filter *-setup.exe | Select-Object -First 1).FullName
+          $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "NSIS install failed with exit code $($p.ExitCode)" }
+          & "$env:ProgramFiles\Loki\loki.exe" --version
+          $uninstaller = Join-Path $env:ProgramFiles 'Loki\uninstall.exe'
+          $p = Start-Process $uninstaller -ArgumentList '/S' -Wait -PassThru
+          Start-Sleep -Seconds 3
+          if ($p.ExitCode -ne 0) { throw "NSIS uninstall failed with exit code $($p.ExitCode)" }
+
+      - name: Install and validate Linux packages
+        if: matrix.os == 'linux'
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          test -f dist/loki-${version}-linux-${{ matrix.arch }}.tar.gz
+          test -f dist/loki_${version}_${{ matrix.arch }}.deb
+          test -f dist/loki-${version}-1.${{ matrix.arch == 'amd64' && 'x86_64' || 'aarch64' }}.rpm
+          test -f dist/loki-${version}-linux-${{ matrix.arch }}.AppImage
+          sudo dpkg -i "dist/loki_${version}_${{ matrix.arch }}.deb"
           loki --version
+          test -f /usr/share/applications/loki.desktop
+          desktop-file-validate /usr/share/applications/loki.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/loki.png
+          test -f /usr/share/icons/hicolor/scalable/apps/loki.svg
+          rpm -qpl dist/loki-${version}-*.rpm | grep -q '^/usr/share/applications/loki.desktop$'
+          rpm -qpl dist/loki-${version}-*.rpm | grep -q '^/usr/share/icons/hicolor/256x256/apps/loki.png$'
+          (cd dist && APPIMAGE_EXTRACT_AND_RUN=1 "./loki-${version}-linux-${{ matrix.arch }}.AppImage" --version)
 
       - name: Ask the packaged binary a question
         run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           mkdir try && cd try
-          if [ "$RUNNER_OS" = Windows ]; then
-            7z x -bso0 "../dist/loki-${{ matrix.name }}.zip"
-          else
-            tar -xzf "../dist/loki-${{ matrix.name }}.tar.gz"
-          fi
-          loki=$PWD/loki/loki
+          case "${{ matrix.os }}" in
+            windows)
+              zip="../dist/loki-${version}-x86_64-pc-windows-msvc.zip"
+              7z x -bso0 "$zip"
+              loki="$PWD/loki-${version}-x86_64-pc-windows-msvc/loki.exe"
+              ;;
+            linux)
+              tar -xzf "../dist/loki-${version}-linux-${{ matrix.arch }}.tar.gz"
+              loki="$PWD/loki-${version}-linux-${{ matrix.arch }}/loki"
+              ;;
+            macos)
+              tar -xzf "../dist/loki-${version}-macos-${{ matrix.arch }}.tar.gz"
+              loki="$PWD/loki-${version}-macos-${{ matrix.arch }}/loki"
+              ;;
+          esac
+          "$loki" --version
           "$loki" doctor
           for device in cpu auto; do
             "$loki" run smollm2-135m-instruct "What is the capital of France?" \
@@ -91,7 +157,16 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: loki-${{ matrix.name }}
-          path: dist/*
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/*.AppImage
+            dist/*.msi
+            dist/*.exe
+            dist/*.pkg
+            dist/*.dmg
           if-no-files-found: error
 
   publish:
@@ -111,9 +186,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          sha256sum loki-* > SHA256SUMS
+          shopt -s nullglob
+          files=(loki-* loki_*)
+          sha256sum "${files[@]}" > SHA256SUMS
           # The part of the changelog about this version.
           awk -v version="${GITHUB_REF_NAME#v}" \
             '/^## /{found = ($2 == version); next} found' ../CHANGELOG.md > ../notes.md
           gh release create "$GITHUB_REF_NAME" --title "Loki ${GITHUB_REF_NAME#v}" \
-            --notes-file ../notes.md loki-* SHA256SUMS
+            --notes-file ../notes.md "${files[@]}" SHA256SUMS

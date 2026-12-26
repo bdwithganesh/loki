@@ -10,7 +10,7 @@ Steps:
   1. Reads version, license and repository URL from [workspace.package] in Cargo.toml.
   2. Locates target\release\loki.exe (builds it with `cargo build --release -p loki-cli`
      when missing or when -Build is given), or uses -BinaryPath.
-  3. Stages loki.exe, README.md, LICENSE and docs\PACKAGING.md under
+  3. Stages loki.exe, loki.ico, README.md, LICENSE and docs\PACKAGING.md under
      target\package-staging\windows\loki-<version>-<triple>\.
   4. Creates dist\loki-<version>-<triple>.zip (forward-slash entries, verified by listing,
      extraction and a loki --version / --help smoke run) and writes
@@ -413,6 +413,11 @@ try {
         Copy-Item -LiteralPath $doc.Source -Destination $doc.Destination -Force
     }
     Copy-Item -LiteralPath $binary -Destination (Join-Path $stageDir 'loki.exe') -Force
+    $iconSource = Join-Path $repoRoot 'assets\loki.ico'
+    if (-not (Test-Path -LiteralPath $iconSource -PathType Leaf)) {
+        throw "Icon asset not found: $iconSource"
+    }
+    Copy-Item -LiteralPath $iconSource -Destination (Join-Path $stageDir 'loki.ico') -Force
 
     Write-Host "Loki ${Version} ($license) - $projectUrl"
     Write-Host "binary:  $binary"
@@ -421,7 +426,7 @@ try {
     $artifacts = New-Object System.Collections.Generic.List[object]
 
     # --- Portable ZIP ---------------------------------------------------------
-    $relativeEntries = @('loki.exe', 'README.md', 'LICENSE', 'docs/PACKAGING.md')
+    $relativeEntries = @('loki.exe', 'loki.ico', 'README.md', 'LICENSE', 'docs/PACKAGING.md')
     $zipName = "loki-${Version}-${triple}.zip"
     $zipPath = Join-Path $outputRoot $zipName
     New-ZipFromStaging -StageDir $stageDir -TopDirName $topDirName -ZipPath $zipPath -RelativeEntries $relativeEntries

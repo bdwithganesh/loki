@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Loki
+GenericName=Local LLM inference
+Comment=Run large language models on your own computer
+Exec=loki serve --open
+Icon=loki
+Terminal=true
+Categories=Development;Utility;Science;
+Keywords=LLM;AI;GGUF;inference;chat;
+StartupNotify=false

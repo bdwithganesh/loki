@@ -52,7 +52,9 @@
       Description="Loki - pure-Rust GGUF LLM inference engine, server and CLI"
       Manufacturer="$(var.Manufacturer)" />
 
+    <Icon Id="LokiIcon" SourceFile="$(var.StagingDir)\loki.ico" />
     <!-- Add/Remove Programs metadata. -->
+    <Property Id="ARPPRODUCTICON" Value="LokiIcon" />
     <Property Id="ARPCOMMENTS" Value="Loki - pure-Rust GGUF LLM inference engine, server and CLI" />
     <Property Id="ARPHELPLINK" Value="$(var.ProjectUrl)" />
     <Property Id="ARPURLINFOABOUT" Value="$(var.ProjectUrl)" />
@@ -74,7 +76,8 @@
             Name="Loki"
             Description="Loki - pure-Rust GGUF LLM inference engine, server and CLI"
             Target="[INSTALLFOLDER]loki.exe"
-            WorkingDirectory="INSTALLFOLDER" />
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="LokiIcon" />
           <RemoveFolder Id="RemoveProgramMenuDir" On="uninstall" />
           <RegistryValue Root="HKLM" Key="Software\Loki" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
         </Component>
@@ -84,6 +87,7 @@
     <DirectoryRef Id="INSTALLFOLDER">
       <Component Id="LokiExe" Guid="2DC2604E-E727-4317-9226-B8600C373F44">
         <File Id="LokiExeFile" Source="$(var.StagingDir)\loki.exe" KeyPath="yes" />
+        <File Id="LokiIconFile" Source="$(var.StagingDir)\loki.ico" />
         <!-- Append the install directory to the machine PATH; removed again on uninstall. -->
         <Environment
           Id="LokiPathEnv"
@@ -95,6 +99,10 @@
           Permanent="no" />
       </Component>
 
+      <Directory Id="DocsFolder" Name="docs" />
+    </DirectoryRef>
+
+    <DirectoryRef Id="DocsFolder">
       <Component Id="LokiDocs" Guid="61DA263A-5DD3-4082-B599-23DCBB44EF3E">
         <File Id="LokiReadme" Source="$(var.StagingDir)\README.md" />
         <File Id="LokiLicense" Source="$(var.StagingDir)\LICENSE" KeyPath="yes" />

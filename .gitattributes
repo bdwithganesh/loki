@@ -3,6 +3,7 @@
 *.sh text eol=lf
 *.spec text eol=lf
 packaging/linux/deb-control text eol=lf
+*.desktop text eol=lf
 
 # Chat-template fixtures are embedded with include_str! and compared against LF
 # goldens; keep LF on every checkout (even with core.autocrlf=true on Windows).

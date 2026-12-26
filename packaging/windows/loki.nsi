@@ -44,6 +44,12 @@ Unicode true
 !ifndef ESTIMATED_SIZE_KB
   !define ESTIMATED_SIZE_KB 18000
 !endif
+!ifndef ICON_FILE
+  !define ICON_FILE "${STAGING_DIR}\loki.ico"
+!endif
+
+!define MUI_ICON "${ICON_FILE}"
+!define MUI_UNICON "${ICON_FILE}"
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
@@ -144,6 +150,7 @@ Section "Loki (required)" SecMain
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File "${STAGING_DIR}\loki.exe"
+  File "${STAGING_DIR}\loki.ico"
   File "${STAGING_DIR}\README.md"
   File "${STAGING_DIR}\LICENSE"
   SetOutPath "$INSTDIR\docs"
@@ -153,14 +160,14 @@ Section "Loki (required)" SecMain
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\Loki"
-  CreateShortCut "$SMPROGRAMS\Loki\Loki.lnk" "$INSTDIR\loki.exe" "" "$INSTDIR\loki.exe" 0
+  CreateShortCut "$SMPROGRAMS\Loki\Loki.lnk" "$INSTDIR\loki.exe" "" "$INSTDIR\loki.ico" 0
 
   WriteRegStr HKLM "Software\Loki" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Loki" "DisplayName" "Loki ${VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Loki" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Loki" "Publisher" "${MANUFACTURER}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Loki" "URLInfoAbout" "${PROJECT_URL}"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Loki" "DisplayIcon" "$INSTDIR\loki.exe"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Loki" "DisplayIcon" "$INSTDIR\loki.ico"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Loki" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Loki" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Loki" "NoModify" 1
@@ -188,6 +195,7 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\Loki"
 
   Delete "$INSTDIR\loki.exe"
+  Delete "$INSTDIR\loki.ico"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\docs\PACKAGING.md"

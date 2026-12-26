@@ -6,13 +6,11 @@
 #                                                  packaging/linux/deb-control)
 #   * loki-<version>-<release>.<arch>.rpm         (requires rpmbuild; built from
 #                                                  packaging/linux/loki.spec)
+#   * loki-<version>-linux-<arch>.AppImage        (requires appimagetool)
 #
-# AppImage is intentionally not built here (optional, deferred; see docs/PACKAGING.md).
+# The .deb, .rpm and AppImage carry the icons (assets/icon.svg + assets/icons/
+# loki-<size>.png), the desktop entry (packaging/linux/loki.desktop) and docs.
 # Every artifact gets a sha256sum-compatible "<name>.sha256" file in the output directory.
-#
-# NOTE: while the shell syntax and structure of this script were checked (bash -n), it has
-# not been executed on Linux or produced .deb/.rpm artifacts in the scaffolding environment
-# (dpkg-deb/rpmbuild were unavailable). See docs/PACKAGING.md for verification status.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,11 +38,12 @@ Options:
   --release <n>         RPM release number (default: $LOKI_RPM_RELEASE or 1)
   --maintainer <text>   Maintainer field for the .deb (default: $LOKI_MAINTAINER or
                         "Loki Contributors <loki-infer@users.noreply.github.com>")
-  --strict              Fail instead of skipping optional artifacts when dpkg-deb or
-                        rpmbuild is unavailable
+  --strict              Fail instead of skipping optional artifacts when dpkg-deb,
+                        rpmbuild or appimagetool is unavailable
   -h, --help            Show this help
 
-Environment: LOKI_BUILD_VERSION, LOKI_MAINTAINER, LOKI_RPM_RELEASE, CARGO.
+Environment: LOKI_BUILD_VERSION, LOKI_MAINTAINER, LOKI_RPM_RELEASE, CARGO,
+APPIMAGETOOL (path to appimagetool; default: found on PATH).
 EOF
 }
 
@@ -121,7 +120,7 @@ case "${ARCH}" in
   *) die "--arch must be amd64 or arm64 (got '${ARCH}')" ;;
 esac
 
-for required in README.md LICENSE docs/PACKAGING.md packaging/linux/deb-control packaging/linux/loki.spec; do
+for required in README.md LICENSE docs/PACKAGING.md packaging/linux/deb-control packaging/linux/loki.spec packaging/linux/loki.desktop assets/icon.svg assets/icons/loki-16.png assets/icons/loki-24.png assets/icons/loki-32.png assets/icons/loki-48.png assets/icons/loki-64.png assets/icons/loki-128.png assets/icons/loki-256.png assets/icons/loki-512.png; do
   [ -f "${REPO_ROOT}/${required}" ] || die "required file missing: ${REPO_ROOT}/${required}"
 done
 
@@ -169,6 +168,20 @@ write_checksum() {
   ( cd "${dir}" && ${HASHER} "${base}" > "${base}.sha256" )
 }
 
+# Installs icons and the desktop entry under `root` (the /usr tree of a package
+# or AppDir).
+install_icons_and_desktop() {
+  local root="$1" size
+  install -d "${root}/usr/share/applications" "${root}/usr/share/icons/hicolor/scalable/apps"
+  install -m 0644 "${REPO_ROOT}/packaging/linux/loki.desktop" "${root}/usr/share/applications/loki.desktop"
+  install -m 0644 "${REPO_ROOT}/assets/icon.svg" "${root}/usr/share/icons/hicolor/scalable/apps/loki.svg"
+  for size in 16 24 32 48 64 128 256 512; do
+    install -d "${root}/usr/share/icons/hicolor/${size}x${size}/apps"
+    install -m 0644 "${REPO_ROOT}/assets/icons/loki-${size}.png" \
+      "${root}/usr/share/icons/hicolor/${size}x${size}/apps/loki.png"
+  done
+}
+
 ARTIFACTS=()
 
 # ---------------------------------------------------------------------------
@@ -180,6 +193,7 @@ install -m 0755 "${BINARY}" "${STAGE}/usr/bin/loki"
 install -m 0644 "${REPO_ROOT}/README.md" "${STAGE}/usr/share/doc/loki/README.md"
 install -m 0644 "${REPO_ROOT}/LICENSE" "${STAGE}/usr/share/doc/loki/LICENSE"
 install -m 0644 "${REPO_ROOT}/docs/PACKAGING.md" "${STAGE}/usr/share/doc/loki/PACKAGING.md"
+install_icons_and_desktop "${STAGE}"
 
 # Native smoke test: only when the target arch matches the Linux host running this script.
 HOST_OS="$(uname -s)"
@@ -245,6 +259,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   install -m 0644 "${REPO_ROOT}/README.md" "${DEB_ROOT}/usr/share/doc/loki/README.md"
   install -m 0644 "${REPO_ROOT}/LICENSE" "${DEB_ROOT}/usr/share/doc/loki/LICENSE"
   install -m 0644 "${REPO_ROOT}/docs/PACKAGING.md" "${DEB_ROOT}/usr/share/doc/loki/PACKAGING.md"
+  install_icons_and_desktop "${DEB_ROOT}"
   write_debian_copyright "${DEB_ROOT}/usr/share/doc/loki/copyright"
   chmod 0644 "${DEB_ROOT}/usr/share/doc/loki/copyright"
 
@@ -299,7 +314,56 @@ else
   skip_optional "rpmbuild not found; .rpm not built (install rpm-build on Fedora/RHEL or rpm on Debian/Ubuntu)"
 fi
 
-echo "NOTE: AppImage is optional and not built by this script; see docs/PACKAGING.md."
+# ---------------------------------------------------------------------------
+# 4. AppImage via appimagetool
+# ---------------------------------------------------------------------------
+if [ -n "${APPIMAGETOOL:-}" ] || command -v appimagetool >/dev/null 2>&1; then
+  APPIMAGETOOL="${APPIMAGETOOL:-$(command -v appimagetool)}"
+  command -v "${APPIMAGETOOL}" >/dev/null 2>&1 || die "APPIMAGETOOL is not executable: ${APPIMAGETOOL}"
+  APPIMAGE_NAME="loki-${VERSION}-linux-${ARCH}.AppImage"
+  APPIMAGETOOL_OUT="${OUT_DIR}/${APPIMAGE_NAME}"
+  APPDIR="${WORK}/Loki.AppDir"
+  install -d "${APPDIR}/usr/bin" "${APPDIR}/usr/share/doc/loki"
+  install -m 0755 "${BINARY}" "${APPDIR}/usr/bin/loki"
+  install -m 0644 "${REPO_ROOT}/README.md" "${APPDIR}/usr/share/doc/loki/README.md"
+  install -m 0644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/doc/loki/LICENSE"
+  install -m 0644 "${REPO_ROOT}/docs/PACKAGING.md" "${APPDIR}/usr/share/doc/loki/PACKAGING.md"
+  install_icons_and_desktop "${APPDIR}"
+  install -m 0644 "${REPO_ROOT}/packaging/linux/loki.desktop" "${APPDIR}/loki.desktop"
+  install -m 0644 "${REPO_ROOT}/assets/icons/loki-256.png" "${APPDIR}/loki.png"
+  install -m 0644 "${REPO_ROOT}/assets/icons/loki-256.png" "${APPDIR}/.DirIcon"
+  cat > "${APPDIR}/AppRun" <<'EOF'
+#!/bin/sh
+HERE="$(dirname "$(readlink -f "$0")")"
+export PATH="$HERE/usr/bin:$PATH"
+exec "$HERE/usr/bin/loki" "$@"
+EOF
+  chmod 0755 "${APPDIR}/AppRun"
+  APPIMAGE_ARCH="x86_64"
+  if [ "${ARCH}" = "arm64" ]; then APPIMAGE_ARCH="aarch64"; fi
+  rm -f "${APPIMAGETOOL_OUT}"
+  if ! APPIMAGE_EXTRACT_AND_RUN=1 ARCH="${APPIMAGE_ARCH}" "${APPIMAGETOOL}" \
+      --no-appstream "${APPDIR}" "${APPIMAGETOOL_OUT}"; then
+    rm -f "${APPIMAGETOOL_OUT}"
+    APPIMAGE_EXTRACT_AND_RUN=1 ARCH="${APPIMAGE_ARCH}" "${APPIMAGETOOL}" \
+      "${APPDIR}" "${APPIMAGETOOL_OUT}"
+  fi
+  [ -s "${APPIMAGETOOL_OUT}" ] || die "appimagetool did not produce ${APPIMAGETOOL_OUT}"
+  chmod 0755 "${APPIMAGETOOL_OUT}"
+  if [ "${ARCH_MATCHES}" -eq 1 ]; then
+    APPIMAGE_VERSION="$(cd "${WORK}" && APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL_OUT}" --version)"
+    case "${APPIMAGE_VERSION}" in
+      *"${VERSION}"*) echo "smoke: AppImage ${APPIMAGE_VERSION}" ;;
+      *) die "AppImage printed '${APPIMAGE_VERSION}', expected it to contain '${VERSION}'" ;;
+    esac
+  fi
+  write_checksum "${APPIMAGETOOL_OUT}"
+  ARTIFACTS+=("${APPIMAGETOOL_OUT}")
+  echo "[appimage] ${APPIMAGE_NAME}"
+else
+  skip_optional "appimagetool not found; .AppImage not built (install appimagetool or set APPIMAGETOOL)"
+fi
+
 echo "Loki ${VERSION} (${ARCH}) artifacts in ${OUT_DIR}:"
 for artifact in "${ARTIFACTS[@]}"; do
   size="$(wc -c < "${artifact}" | tr -d '[:space:]')"

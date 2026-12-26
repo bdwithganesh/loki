@@ -13,6 +13,8 @@
 # Staging layout expected by %install:
 #   <loki_staging_dir>/usr/bin/loki
 #   <loki_staging_dir>/usr/share/doc/loki/{README.md,LICENSE,PACKAGING.md}
+#   <loki_staging_dir>/usr/share/applications/loki.desktop
+#   <loki_staging_dir>/usr/share/icons/hicolor/{scalable/apps/loki.svg,<size>x<size>/apps/loki.png}
 #
 # The binary is prebuilt by Cargo (release, stripped), so no build requirements or
 # debuginfo subpackage are needed and RPM's post-install binary rewriting is disabled.
@@ -52,6 +54,13 @@ install -m 0755 %{loki_staging_dir}/usr/bin/loki %{buildroot}%{_bindir}/loki
 install -m 0644 %{loki_staging_dir}/usr/share/doc/loki/README.md %{buildroot}%{_docdir}/loki/README.md
 install -m 0644 %{loki_staging_dir}/usr/share/doc/loki/LICENSE %{buildroot}%{_docdir}/loki/LICENSE
 install -m 0644 %{loki_staging_dir}/usr/share/doc/loki/PACKAGING.md %{buildroot}%{_docdir}/loki/PACKAGING.md
+install -d %{buildroot}%{_datadir}/applications %{buildroot}%{_datadir}/icons/hicolor/scalable/apps
+install -m 0644 %{loki_staging_dir}/usr/share/applications/loki.desktop %{buildroot}%{_datadir}/applications/loki.desktop
+install -m 0644 %{loki_staging_dir}/usr/share/icons/hicolor/scalable/apps/loki.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/loki.svg
+for size in 16 24 32 48 64 128 256 512; do
+  install -d %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps
+  install -m 0644 %{loki_staging_dir}/usr/share/icons/hicolor/${size}x${size}/apps/loki.png %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/loki.png
+done
 
 %files
 %{_bindir}/loki
@@ -59,6 +68,16 @@ install -m 0644 %{loki_staging_dir}/usr/share/doc/loki/PACKAGING.md %{buildroot}
 %{_docdir}/loki/README.md
 %{_docdir}/loki/LICENSE
 %{_docdir}/loki/PACKAGING.md
+%{_datadir}/applications/loki.desktop
+%{_datadir}/icons/hicolor/scalable/apps/loki.svg
+%{_datadir}/icons/hicolor/16x16/apps/loki.png
+%{_datadir}/icons/hicolor/24x24/apps/loki.png
+%{_datadir}/icons/hicolor/32x32/apps/loki.png
+%{_datadir}/icons/hicolor/48x48/apps/loki.png
+%{_datadir}/icons/hicolor/64x64/apps/loki.png
+%{_datadir}/icons/hicolor/128x128/apps/loki.png
+%{_datadir}/icons/hicolor/256x256/apps/loki.png
+%{_datadir}/icons/hicolor/512x512/apps/loki.png
 
 %changelog
 * Sun Dec 20 2026 Loki Contributors <loki-infer@users.noreply.github.com> - 0.1.0-1

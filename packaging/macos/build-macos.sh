@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Builds Loki's macOS packaging artifacts on a macOS host.
 #
+#   * loki-<version>-macos-<arch>.tar.gz portable tarball (binary, docs, Loki.icns)
 #   * loki-<version>-macos-<arch>.pkg   component package (pkgbuild) installing
-#                                        /usr/local/bin/loki and /usr/local/share/doc/loki/*
-#   * loki-<version>-macos-<arch>.dmg   disk image (hdiutil) containing the .pkg, README.md and
-#                                        LICENSE (skipped with --skip-dmg)
+#                                        /usr/local/bin/loki, docs and Loki.icns
+#   * loki-<version>-macos-<arch>.dmg   disk image (hdiutil) containing the .pkg, README.md,
+#                                        LICENSE and the icon (skipped with --skip-dmg)
 #
 # Signing / notarization hooks (all optional; without them the artifacts are unsigned):
 #   MACOS_APP_SIGN_IDENTITY   "Developer ID Application: ..." used to codesign the loki binary
@@ -123,7 +124,7 @@ case "${ARCH}" in
   *) die "--arch must be arm64 or x86_64 (got '${ARCH}')" ;;
 esac
 
-for required in README.md LICENSE docs/PACKAGING.md; do
+for required in README.md LICENSE docs/PACKAGING.md assets/loki.icns; do
   [ -f "${REPO_ROOT}/${required}" ] || die "required file missing: ${REPO_ROOT}/${required}"
 done
 
@@ -228,14 +229,15 @@ write_checksum() {
 ARTIFACTS=()
 
 # ---------------------------------------------------------------------------
-# Staging: /usr/local/bin/loki and /usr/local/share/doc/loki/*
+# Staging: /usr/local/bin/loki, docs and the icon under /usr/local/share/loki
 # ---------------------------------------------------------------------------
 STAGE="${WORK}/pkgroot"
-install -d "${STAGE}/usr/local/bin" "${STAGE}/usr/local/share/doc/loki"
+install -d "${STAGE}/usr/local/bin" "${STAGE}/usr/local/share/doc/loki" "${STAGE}/usr/local/share/loki"
 install -m 0755 "${BINARY}" "${STAGE}/usr/local/bin/loki"
 install -m 0644 "${REPO_ROOT}/README.md" "${STAGE}/usr/local/share/doc/loki/README.md"
 install -m 0644 "${REPO_ROOT}/LICENSE" "${STAGE}/usr/local/share/doc/loki/LICENSE"
 install -m 0644 "${REPO_ROOT}/docs/PACKAGING.md" "${STAGE}/usr/local/share/doc/loki/PACKAGING.md"
+install -m 0644 "${REPO_ROOT}/assets/loki.icns" "${STAGE}/usr/local/share/loki/loki.icns"
 STAGED_BINARY="${STAGE}/usr/local/bin/loki"
 
 if [ -n "${APP_SIGN_IDENTITY}" ]; then
@@ -250,6 +252,26 @@ elif command -v codesign >/dev/null 2>&1; then
 else
   echo "[warn] codesign not found; loki binary left unsigned"
 fi
+
+# ---------------------------------------------------------------------------
+# 0. Portable tarball: loki-<version>-macos-<arch>.tar.gz
+# ---------------------------------------------------------------------------
+TAR_TOP="loki-${VERSION}-macos-${ARCH}"
+TAR_DIR="${WORK}/tar"
+install -d "${TAR_DIR}/${TAR_TOP}/docs"
+install -m 0755 "${BINARY}" "${TAR_DIR}/${TAR_TOP}/loki"
+install -m 0644 "${REPO_ROOT}/README.md" "${TAR_DIR}/${TAR_TOP}/README.md"
+install -m 0644 "${REPO_ROOT}/LICENSE" "${TAR_DIR}/${TAR_TOP}/LICENSE"
+install -m 0644 "${REPO_ROOT}/docs/PACKAGING.md" "${TAR_DIR}/${TAR_TOP}/docs/PACKAGING.md"
+install -m 0644 "${REPO_ROOT}/assets/loki.icns" "${TAR_DIR}/${TAR_TOP}/Loki.icns"
+TAR_NAME="${TAR_TOP}.tar.gz"
+TAR_PATH="${OUT_DIR}/${TAR_NAME}"
+rm -f "${TAR_PATH}"
+COPYFILE_DISABLE=1 tar -C "${TAR_DIR}" -czf "${TAR_PATH}" "${TAR_TOP}"
+tar -tzf "${TAR_PATH}" >/dev/null
+write_checksum "${TAR_PATH}"
+ARTIFACTS+=("${TAR_PATH}")
+echo "[tar.gz] ${TAR_NAME}"
 
 # ---------------------------------------------------------------------------
 # 1. Component package (.pkg) via pkgbuild
@@ -298,6 +320,12 @@ else
   cp "${PKG_PATH}" "${DMG_ROOT}/${PKG_NAME}"
   cp "${REPO_ROOT}/README.md" "${DMG_ROOT}/README.md"
   cp "${REPO_ROOT}/LICENSE" "${DMG_ROOT}/LICENSE"
+  cp "${REPO_ROOT}/assets/loki.icns" "${DMG_ROOT}/Loki.icns"
+  cp "${REPO_ROOT}/assets/loki.icns" "${DMG_ROOT}/.VolumeIcon.icns"
+  if command -v SetFile >/dev/null 2>&1; then
+    SetFile -c icnC "${DMG_ROOT}/.VolumeIcon.icns" || true
+    SetFile -a C "${DMG_ROOT}" || true
+  fi
   rm -f "${DMG_PATH}"
   echo "[dmg] hdiutil create ${DMG_NAME}"
   hdiutil create -volname "Loki ${VERSION}" -srcfolder "${DMG_ROOT}" -ov -format UDZO "${DMG_PATH}"

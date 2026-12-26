@@ -42,9 +42,11 @@ No Python, no CUDA toolkit, no cloud: one program in Rust.
 
 ## Start
 
-Download a prebuilt binary from [Releases](https://github.com/bdwithganesh/loki/releases) (Windows
-x64 `.zip`, Linux x64/ARM64 `.tar.gz` and `.deb`, macOS Apple Silicon and Intel `.tar.gz`, with
-`SHA256SUMS`), or install from source with [Rust](https://rustup.rs) 1.89 or newer:
+Download a prebuilt binary or native installer from
+[Releases](https://github.com/bdwithganesh/loki/releases) (Windows x64 ZIP, MSI and NSIS setup;
+Linux x64/ARM64 `.tar.gz`, `.deb`, `.rpm` and AppImage; macOS Apple Silicon and Intel `.tar.gz`,
+`.pkg` and `.dmg`; with `SHA256SUMS`), or install from source with [Rust](https://rustup.rs) 1.89
+or newer:
 
 ```sh
 cargo install --locked --git https://github.com/bdwithganesh/loki loki-cli
