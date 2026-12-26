@@ -44,7 +44,8 @@ use crate::muse_glimmer::config::{MuseGlimmerConfig, ARCH as MUSE_GLIMMER_ARCH};
 #[cfg(feature = "gpu")]
 use crate::muse_glimmer::gpu::{
     create_shared as muse_gpu_create_shared, gpu_available as muse_gpu_available,
-    is_out_of_memory_error as muse_gpu_is_oom, plan_layers as muse_gpu_plan_layers,
+    is_out_of_memory_error as muse_gpu_is_oom,
+    plan_layers_with_kv_type as muse_gpu_plan_layers_with_kv_type,
     reduced_prefix_layers as muse_gpu_reduced_prefix,
     shared_create_runner as muse_gpu_shared_create_runner, shared_full_gpu as muse_gpu_shared_full,
     shared_label as muse_gpu_shared_label, shared_layers as muse_gpu_shared_layers,
@@ -3040,13 +3041,14 @@ fn muse_glimmer_backends(
                         ));
                     }
                 };
-                let planned = muse_gpu_plan_layers(
+                let planned = muse_gpu_plan_layers_with_kv_type(
                     gguf.as_ref(),
                     &cfg,
                     capacity,
                     slots,
                     budget_mib,
                     kv_limit,
+                    options.kv_type,
                 )?;
                 if planned == 0 {
                     return Err(EngineError::Inference(format!(
@@ -3068,6 +3070,7 @@ fn muse_glimmer_backends(
                 slots,
                 attempt_layers,
                 budget_mib,
+                options.kv_type,
             ) {
                 Ok(shared) => break shared,
                 Err(error)
@@ -3154,12 +3157,13 @@ fn muse_glimmer_backends(
 ///
 /// GPU/hybrid execution accepts `--device gpu|auto`, `--gpu-layers
 /// all|auto|N` (prefix hybrid for `1 <= N < n_layer`, full GPU for `N >=
-/// n_layer`; `all`/omitted/`auto` all use the VRAM planner) and
-/// `--vram-budget-mib`. The CPU path (`--device cpu` or `--gpu-layers 0`)
-/// accepts the default-compatible `--gpu-layers all` no-op but rejects
-/// `Fixed(N > 0)`, `Auto` and `--vram-budget-mib`. Paged KV, persistent
-/// prompt caches, speculative decoding, int8 KV, MoE expert-cache flags and
-/// non-default GPU weight formats stay rejected on both paths.
+/// n_layer`; `all`/omitted/`auto` all use the VRAM planner),
+/// `--vram-budget-mib` and `--kv-type f16|int8` (int8 applies to the GPU layers;
+/// the CPU tail of a hybrid keeps f32). The CPU path (`--device cpu` or
+/// `--gpu-layers 0`) accepts the default-compatible `--gpu-layers all` no-op but
+/// rejects `Fixed(N > 0)`, `Auto`, `--vram-budget-mib` and `--kv-type int8`.
+/// Paged KV, persistent prompt caches, speculative decoding, MoE expert-cache
+/// flags and non-default GPU weight formats stay rejected on both paths.
 pub fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("muse-glimmer: {msg}"));
     reject_standard_offload_flags("muse-glimmer", options)?;
@@ -3181,9 +3185,15 @@ pub fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError>
             "paged KV cache is not implemented; omit --kv-page-dir",
         ));
     }
-    if options.kv_type != KvCacheType::F16 {
+    let on_cpu = options.device == Device::Cpu || options.gpu_layers == GpuLayers::Fixed(0);
+    if on_cpu && options.kv_type != KvCacheType::F16 {
         return Err(unsupported(
-            "muse-glimmer uses an f32 KV cache; the int8 KV option is not implemented",
+            "muse-glimmer uses an f32 KV cache on CPU; --kv-type int8 requires the GPU backend",
+        ));
+    }
+    if !on_cpu && !matches!(options.kv_type, KvCacheType::F16 | KvCacheType::Int8) {
+        return Err(unsupported(
+            "muse-glimmer GPU backend supports --kv-type f16 or int8",
         ));
     }
     if options.moe_expert_cache_mib.is_some()
@@ -4622,7 +4632,16 @@ fn affordable_slots(
         let layers = |slots: usize, budget: u64| -> Option<usize> {
             if let Some(muse) = &muse {
                 let limit = muse_gpu_storage_limit().ok()?;
-                return muse_gpu_plan_layers(gguf, muse, context, slots, budget, limit).ok();
+                return muse_gpu_plan_layers_with_kv_type(
+                    gguf,
+                    muse,
+                    context,
+                    slots,
+                    budget,
+                    limit,
+                    options.kv_type,
+                )
+                .ok();
             }
             let (weights, kv_type) = (options.gpu_weights, options.kv_type);
             let plan = crate::planner::plan_gpu_layers(

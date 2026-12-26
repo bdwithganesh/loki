@@ -31,6 +31,7 @@ fn kv_offset() -> u32 { return row_meta[2u * ROWS + row] / 2u; }
 ",
     ring: false,
     splits: SPLITS,
+    int8: false,
 };
 
 /// For the sequences of a step: the length of the lists in its metadata.

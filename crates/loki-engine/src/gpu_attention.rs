@@ -71,6 +71,9 @@ pub(crate) struct Bindings {
     pub(crate) ring: bool,
     /// Most parts of the positions of a token.
     pub(crate) splits: usize,
+    /// If the caches hold packed int8 K/V rows with per-head f32 absmax scales
+    /// (`shaders/attention_i8.wgsl`) instead of pairs of half floats.
+    pub(crate) int8: bool,
 }
 
 /// If the kernels work for heads of this size and `group` of them per key/value head.
@@ -94,7 +97,11 @@ pub(crate) fn source(head: usize, group: usize, batch: usize, bindings: Bindings
     source.push_str(&format!("const RING: bool = {};\n", bindings.ring));
     source.push_str(PARAMS);
     source.push_str(bindings.source);
-    source.push_str(include_str!("shaders/attention.wgsl"));
+    if bindings.int8 {
+        source.push_str(include_str!("shaders/attention_i8.wgsl"));
+    } else {
+        source.push_str(include_str!("shaders/attention.wgsl"));
+    }
     source
 }
 
@@ -133,6 +140,7 @@ fn kv_offset() -> u32 { return 0u; }
 ",
         ring: true,
         splits: 4,
+        int8: false,
     };
     const HEAD: usize = 32;
     const GROUP: usize = 4;

@@ -2228,6 +2228,342 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
 }
 
 #[cfg(feature = "gpu")]
+fn expected_kv_bytes(
+    spec: &TinySpec,
+    capacity: usize,
+    gpu_layers: usize,
+    gpu_kv: KvCacheType,
+) -> usize {
+    expected_gpu_kv_bytes(spec, capacity, gpu_layers, gpu_kv)
+        + (gpu_layers..spec.n_layer)
+            .map(|layer| {
+                let ring = if spec.sliding[layer] {
+                    capacity.min(spec.sliding_window + 64)
+                } else {
+                    capacity
+                };
+                ring * spec.kv_dim() * 8
+            })
+            .sum::<usize>()
+}
+
+#[cfg(feature = "gpu")]
+fn expected_gpu_kv_bytes(
+    spec: &TinySpec,
+    capacity: usize,
+    gpu_layers: usize,
+    gpu_kv: KvCacheType,
+) -> usize {
+    let row = match gpu_kv {
+        KvCacheType::Int8 => spec.kv_dim() * 2 + 8 * spec.n_head_kv,
+        _ => spec.kv_dim() * 4,
+    };
+    (0..gpu_layers)
+        .map(|layer| {
+            let ring = if spec.sliding[layer] {
+                capacity.min(spec.sliding_window + 64)
+            } else {
+                capacity
+            };
+            ring * row
+        })
+        .sum()
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_synthetic_int8_kv_parity_ring_prompt_resize_and_hybrid() {
+    let spec = quant_spec();
+    let gguf = Arc::new(GgufFile::from_bytes(quant_gguf_bytes(&spec)).unwrap());
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    let layers = spec.n_layer;
+    let capacity = 160usize;
+    let mut f16 = match MuseGlimmerGpuRunner::new_with_kv_type(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        capacity,
+        layers,
+        None,
+        KvCacheType::F16,
+    ) {
+        Ok(r) => r,
+        Err(e) if is_gpu_unavailable(&e) => {
+            eprintln!("skipping gpu_synthetic_int8_kv_parity_ring_prompt_resize_and_hybrid: {e}");
+            return;
+        }
+        Err(e) => panic!("f16 runner init failed: {e}"),
+    };
+    let mut i8 = MuseGlimmerGpuRunner::new_with_kv_type(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        capacity,
+        layers,
+        None,
+        KvCacheType::Int8,
+    )
+    .expect("int8 runner init");
+    assert_eq!(f16.kv_type(), KvCacheType::F16);
+    assert_eq!(f16.kv_type_label(), "f16");
+    assert_eq!(i8.kv_type(), KvCacheType::Int8);
+    assert_eq!(i8.kv_type_label(), "int8");
+    let f16_bytes = expected_kv_bytes(&spec, capacity, layers, KvCacheType::F16);
+    let i8_bytes = expected_kv_bytes(&spec, capacity, layers, KvCacheType::Int8);
+    assert_eq!(f16_bytes, spec.split_state_bytes(capacity, layers));
+    assert_eq!(f16.kv_bytes(), f16_bytes);
+    assert_eq!(i8.kv_bytes(), i8_bytes);
+    assert!(i8_bytes < f16_bytes, "{i8_bytes} vs {f16_bytes}");
+    let isum = i8.summary();
+    assert_eq!(isum.kv_bytes_total_per_slot, i8_bytes);
+    assert_eq!(isum.kv_bytes_gpu, i8_bytes);
+    assert!(isum.gpu_ops.iter().any(|s| s.contains("int8")));
+    assert!(!isum.gpu_ops.iter().any(|s| s.contains("f16")));
+
+    // 140 tokens: the sliding rings wrap (window 4 + 64 = 68 rows), and the
+    // single-token decode path switches to split attention past 64 positions.
+    let tokens: Vec<u32> = (0..140).map(|i| ((i * 29 + 7) % 64) as u32).collect();
+    let mut f16_rows = Vec::new();
+    let mut i8_rows = Vec::new();
+    let mut mismatches = 0usize;
+    for (pos, &token) in tokens.iter().enumerate() {
+        let a = f16.forward_token(token, pos).unwrap().to_vec();
+        let b = i8.forward_token(token, pos).unwrap().to_vec();
+        assert!(b.iter().all(|v| v.is_finite()), "non-finite at {pos}");
+        if argmax(&a) != argmax(&b) {
+            mismatches += 1;
+        }
+        let d = max_abs_diff(&a, &b);
+        let scale = a.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-3);
+        assert!(
+            d <= 0.15 * scale + 1e-2,
+            "quantized logit error too large at {pos}: {d:e} vs scale {scale:e}"
+        );
+        f16_rows.push(a);
+        i8_rows.push(b);
+    }
+    let int8_diff = f16_rows
+        .iter()
+        .zip(&i8_rows)
+        .map(|(a, b)| max_abs_diff(a, b))
+        .fold(0.0f32, f32::max);
+    eprintln!(
+        "muse int8 vs f16 sequential max logit diff over 140 tokens: {int8_diff:e} (argmax mismatches {mismatches})"
+    );
+    assert!(int8_diff < 0.15, "int8 vs f16 diff {int8_diff}");
+
+    // Prompt batches through both attention paths: 8 tokens use share/merge,
+    // 140 tokens use attend; the latter wraps the rings and writes every scale.
+    for len in [8usize, 140] {
+        f16.reset();
+        i8.reset();
+        let a = f16.prefill_batch(&tokens[..len], 0, true).unwrap().unwrap();
+        let b = i8.prefill_batch(&tokens[..len], 0, true).unwrap().unwrap();
+        assert!(b.iter().all(|v| v.is_finite()));
+        let d = max_abs_diff(&a, &b);
+        eprintln!("muse int8 vs f16 prefill len {len} max diff: {d:e}");
+        assert!(d < 0.15, "int8 prefill len {len} diff {d}");
+        let seq_d = max_abs_diff(&b, &i8_rows[len - 1]);
+        assert!(
+            seq_d < 5e-3,
+            "int8 prefill len {len} vs sequential: {seq_d}"
+        );
+    }
+
+    // A sliding-layer checkpoint restores packed int8 rows and their scales.
+    i8.reset();
+    for pos in 0..70 {
+        if pos == 40 {
+            i8.checkpoint();
+        }
+        let _ = i8.forward_token(tokens[pos], pos).unwrap();
+    }
+    assert_eq!(i8.wind_back(40), 40);
+    for pos in 40..70 {
+        let got = i8.forward_token(tokens[pos], pos).unwrap();
+        let want = &i8_rows[pos];
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "int8 checkpoint replay at {pos}"
+        );
+    }
+
+    // Growing the context keeps packed rows and scales intact for both sliding and
+    // full layers.
+    let mut small = MuseGlimmerGpuRunner::new_with_kv_type(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        80,
+        layers,
+        None,
+        KvCacheType::Int8,
+    )
+    .expect("int8 small runner");
+    assert_eq!(
+        small.kv_bytes(),
+        expected_kv_bytes(&spec, 80, layers, KvCacheType::Int8)
+    );
+    for pos in 0..80 {
+        let _ = small.forward_token(tokens[pos], pos).unwrap();
+    }
+    small.resize(capacity).expect("int8 resize");
+    assert_eq!(small.kv_bytes(), i8_bytes);
+    for pos in 80..140 {
+        let got = small.forward_token(tokens[pos], pos).unwrap();
+        let d = max_abs_diff(got, &i8_rows[pos]);
+        assert!(d < 2e-3, "int8 resize continuation at {pos}: {d}");
+    }
+
+    // Hybrid prefix: GPU layers 0..2 are int8, the CPU tail keeps f32 KV.
+    let mut hybrid = MuseGlimmerHybridRunner::new_with_kv_type(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        capacity,
+        2,
+        None,
+        KvCacheType::Int8,
+    )
+    .expect("int8 hybrid runner");
+    assert_eq!(hybrid.kv_type(), KvCacheType::F32);
+    assert_eq!(hybrid.kv_type_label(), "int8 on the GPU, f32 on the CPU");
+    assert_eq!(
+        hybrid.gpu_kv_bytes_at(capacity),
+        expected_gpu_kv_bytes(&spec, capacity, 2, KvCacheType::Int8)
+    );
+    assert_eq!(
+        hybrid.kv_bytes_at(capacity),
+        expected_kv_bytes(&spec, capacity, 2, KvCacheType::Int8)
+    );
+    let mut cpu = MuseGlimmerRunner::new(Arc::clone(&gguf), cfg.clone(), capacity).unwrap();
+    let hybrid_logits = hybrid
+        .prefill_batch(&tokens[..8], 0, true)
+        .unwrap()
+        .unwrap();
+    let mut cpu_last = Vec::new();
+    for (pos, &token) in tokens[..8].iter().enumerate() {
+        cpu_last = cpu.forward_token(token, pos).unwrap().to_vec();
+    }
+    let hybrid_diff = max_abs_diff(&hybrid_logits, &cpu_last);
+    eprintln!("muse hybrid int8 GPU prefix vs CPU max diff: {hybrid_diff:e}");
+    assert!(hybrid_diff < 0.15, "hybrid int8 diff {hybrid_diff}");
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_synthetic_int8_kv_engine_and_planner() {
+    use loki_engine::muse_glimmer::gpu::{plan_layers, plan_layers_with_kv_type};
+    let spec = quant_spec();
+    let bytes = quant_gguf_bytes(&spec);
+    let gguf = GgufFile::from_bytes(bytes.clone()).unwrap();
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    let capacity = 64usize;
+    let f16_bytes = expected_kv_bytes(&spec, capacity, spec.n_layer, KvCacheType::F16);
+    let int8_bytes = expected_kv_bytes(&spec, capacity, spec.n_layer, KvCacheType::Int8);
+    assert!(int8_bytes < f16_bytes);
+
+    // Planner: int8 is accepted and never plans fewer layers than f16.
+    for mib in [1u64, 4, 16, 64, 1024] {
+        let f16 = plan_layers(&gguf, &cfg, capacity, 1, mib, u64::MAX).unwrap();
+        let i8 =
+            plan_layers_with_kv_type(&gguf, &cfg, capacity, 1, mib, u64::MAX, KvCacheType::Int8)
+                .unwrap();
+        assert!(i8 >= f16, "mib {mib}: int8 {i8} < f16 {f16}");
+    }
+    assert!(
+        plan_layers_with_kv_type(&gguf, &cfg, capacity, 1, 1024, u64::MAX, KvCacheType::F32)
+            .is_err()
+    );
+    let full_i8 = plan_layers_with_kv_type(
+        &gguf,
+        &cfg,
+        capacity,
+        1,
+        1024 * 1024,
+        u64::MAX,
+        KvCacheType::Int8,
+    )
+    .unwrap();
+    assert_eq!(full_i8, spec.n_layer);
+
+    let file = temp_gguf(&bytes, "gpu-int8-engine");
+    let options = |kv_type, layers| EngineOptions {
+        context_size: Some(capacity),
+        device: Device::Gpu,
+        gpu_layers: layers,
+        kv_type,
+        prompt_cache: false,
+        ..EngineOptions::default()
+    };
+    let f16_engine = match Engine::load(&file.path, options(KvCacheType::F16, GpuLayers::All)) {
+        Ok(engine) => engine,
+        Err(e) if is_gpu_unavailable(&e) => {
+            eprintln!("skipping gpu_synthetic_int8_kv_engine_and_planner: {e}");
+            return;
+        }
+        Err(e) => panic!("f16 engine load failed: {e}"),
+    };
+    assert_eq!(f16_engine.info().kv_type, "f16");
+    assert_eq!(f16_engine.info().kv_cache_bytes, f16_bytes);
+    drop(f16_engine);
+
+    let i8_engine = Engine::load(&file.path, options(KvCacheType::Int8, GpuLayers::All))
+        .expect("int8 full GPU engine load");
+    let info = i8_engine.info();
+    assert_eq!(info.kv_type, "int8");
+    assert_eq!(info.kv_cache_bytes, int8_bytes);
+    assert!(info.backend.contains("kv int8"), "{}", info.backend);
+    assert!(info
+        .muse_glimmer
+        .as_ref()
+        .and_then(|s| s.gpu.as_ref())
+        .expect("gpu summary")
+        .gpu_ops
+        .iter()
+        .any(|s| s.contains("int8")));
+    assert_eq!(
+        i8_engine.kv_cache_bytes_at(capacity, KvCacheType::F16),
+        Some(int8_bytes)
+    );
+    drop(i8_engine);
+
+    let hybrid_engine = Engine::load(&file.path, options(KvCacheType::Int8, GpuLayers::Fixed(2)))
+        .expect("int8 hybrid engine load");
+    let hinfo = hybrid_engine.info();
+    let hybrid_bytes = expected_kv_bytes(&spec, capacity, 2, KvCacheType::Int8);
+    assert_eq!(hinfo.kv_type, "int8 on the GPU, f32 on the CPU");
+    assert_eq!(hinfo.kv_cache_bytes, hybrid_bytes);
+    assert!(hinfo.backend.contains("kv int8"), "{}", hinfo.backend);
+    let hsum = hinfo
+        .muse_glimmer
+        .as_ref()
+        .and_then(|s| s.gpu.as_ref())
+        .expect("hybrid gpu summary");
+    assert_eq!(hsum.backend, "hybrid");
+    assert_eq!(hsum.gpu_layers, 2);
+    assert_eq!(hsum.cpu_layers, spec.n_layer - 2);
+    let gpu_only = expected_gpu_kv_bytes(&spec, capacity, 2, KvCacheType::Int8);
+    assert_eq!(hsum.kv_bytes_gpu, gpu_only);
+    assert_eq!(hsum.kv_bytes_cpu, hybrid_bytes - gpu_only);
+    assert_eq!(hsum.kv_bytes_gpu_total, gpu_only * hsum.slots);
+    assert_eq!(hsum.kv_bytes_total_per_slot, hybrid_bytes);
+    drop(hybrid_engine);
+
+    // CPU runner/fallback still rejects int8.
+    for opts in [
+        options(KvCacheType::Int8, GpuLayers::Fixed(0)),
+        EngineOptions {
+            device: Device::Cpu,
+            kv_type: KvCacheType::Int8,
+            ..options(KvCacheType::Int8, GpuLayers::All)
+        },
+    ] {
+        let err = Engine::load(&file.path, opts)
+            .err()
+            .expect("CPU + int8 must be rejected");
+        assert!(err.to_string().contains("int8"), "{err}");
+    }
+}
+
+#[cfg(feature = "gpu")]
 #[test]
 fn gpu_synthetic_budget_layer_and_type_validation() {
     let spec = quant_spec();
@@ -3041,6 +3377,77 @@ fn real_muse_glimmer_gpu_greedy_and_speed() {
         assert_eq!(chat_out.tokens, REAL_FRANCE_CHAT_GREEDY_TOKENS);
         assert_eq!(chat_out.finish_reason, FinishReason::Length);
     }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn real_muse_glimmer_gpu_int8_greedy() {
+    let Some(path) = real_model_path("real_muse_glimmer_gpu_int8_greedy") else {
+        return;
+    };
+    let prompt_text = "What is the capital of France? Reply with only the city name.";
+    let engine = match Engine::load(
+        &path,
+        EngineOptions {
+            context_size: Some(512),
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::Auto,
+            kv_type: KvCacheType::Int8,
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    ) {
+        Ok(engine) => engine,
+        Err(e) if is_gpu_unavailable(&e) => {
+            eprintln!("skipping real_muse_glimmer_gpu_int8_greedy: {e}");
+            return;
+        }
+        Err(e) => panic!("real muse int8 GPU load failed: {e}"),
+    };
+    let info = engine.info();
+    let summary = info
+        .muse_glimmer
+        .as_ref()
+        .and_then(|s| s.gpu.as_ref())
+        .expect("real muse int8 GPU summary");
+    eprintln!(
+        "muse real GPU int8: backend {}, kv_type {}, layers {}/{}, kv_gpu {:.1} MiB/slot, kv_cpu {} B, total/slot {}",
+        info.backend,
+        info.kv_type,
+        summary.gpu_layers,
+        summary.gpu_layers + summary.cpu_layers,
+        summary.kv_bytes_gpu as f64 / (1024.0 * 1024.0),
+        summary.kv_bytes_cpu,
+        summary.kv_bytes_total_per_slot
+    );
+    assert!(info.backend.contains("kv int8"), "{}", info.backend);
+    assert!(summary
+        .gpu_ops
+        .iter()
+        .any(|s| s == "gqa_attention_int8_full_and_sliding_ring"));
+    assert_eq!(
+        summary.kv_bytes_gpu_total,
+        summary.kv_bytes_gpu * summary.slots
+    );
+    let tokens = engine.tokenizer().encode_raw(prompt_text);
+    assert_eq!(tokens.len(), 15);
+    let mut req = GenerateRequest::new("", SamplingParams::greedy(8));
+    req.prompt_tokens = Some(tokens);
+    let out = engine.generate_text(&req).expect("real int8 GPU greedy");
+    let decoded = engine.tokenizer().decode(&out.tokens, true);
+    eprintln!(
+        "muse real GPU int8 greedy: tokens {:?}, decoded {decoded:?}, prompt {:.1} ms ({:.1} tok/s), decode {:.1} ms ({:.3} tok/s)",
+        out.tokens,
+        out.stats.prompt_ms,
+        out.stats.prompt_tokens as f64 * 1000.0 / out.stats.prompt_ms.max(1e-9),
+        out.stats.decode_ms,
+        out.stats.tokens_per_second
+    );
+    assert!(
+        decoded.to_ascii_lowercase().contains("paris"),
+        "decoded {decoded:?}"
+    );
+    assert_eq!(out.finish_reason, FinishReason::Stop);
 }
 
 #[test]

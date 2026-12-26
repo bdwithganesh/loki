@@ -11,7 +11,7 @@ command and HTTP endpoint in Loki. It mirrors the code-level validators (`loki i
 | `llama`, `mistral`, `qwen2`, `qwen3` | Yes (dense transformer, AVX-512/AVX2/scalar) | Yes: full GPU + `--gpu-layers N\|auto` hybrid | GGUF single/split; SafeTensors (single/sharded/HF dir); PyTorch `.bin` (single/sharded/HF dir) | `f16` (default) or `int8` | `Some` unified offload plan (`cpu`/`gpu`/hybrid/tier plan) | No | No | Yes: SafeTensors, PyTorch `.bin`, HF dir, split GGUF merge (`--to gguf`, optional `--quant`) |
 | `qwen3moe`, `mixtral` | Yes (batched MoE + shared raw expert cache) | Yes: full GPU/hybrid, raw or packed MoE experts, VRAM expert LRU | GGUF single/split; SafeTensors (single/sharded/HF dir); PyTorch `.bin` (single/sharded/HF dir) | `f16` or `int8` | `Some` unified offload plan | No | No | Yes: same as dense (MoE gather materialization budget applies) |
 | `qwen4exp` | Yes (40 text layers, PLE n-gram table, f32 state) | Yes: wgpu hybrid (`gpu (... hybrid)`) with dense VRAM weights + VRAM expert LRU; partial `--gpu-layers N` deferred | GGUF single/split; canonical Qwen4-35B-A3B legacy v3 `.ninfer` | `f32` (CPU); `f16` (default) or `int8` (GPU) | `None` (dedicated layout in `ModelInfo.qwen4exp`; GPU layout in `qwen4exp.gpu`) | GPU: built-in draft block (MTP); CPU: skipped with warning | Yes, with `--mmproj` | Yes for canonical Qwen4 `.ninfer` (transforms streamed to GGUF); no GGUF→GGUF conversion |
-| `muse-glimmer` | Yes (dense 52-layer text, bounded sliding rings) | Yes: wgpu GPU/hybrid prefix planner (GPU prefix + CPU tail) | GGUF single/split | `f32` | `None` (`ModelInfo.muse_glimmer.gpu` holds layout) | No | Yes, with `--mmproj` | No (no HF synthesis; GGUF-only) |
+| `muse-glimmer` | Yes (dense 52-layer text, bounded sliding rings) | Yes: wgpu GPU/hybrid prefix planner (GPU prefix + CPU tail) | GGUF single/split | `f32` (CPU); `f16` (default) or `int8` (GPU; hybrid CPU tail f32) | `None` (`ModelInfo.muse_glimmer.gpu` holds layout) | No | Yes, with `--mmproj` | No (no HF synthesis; GGUF-only) |
 
 ### Format notes
 
@@ -51,9 +51,10 @@ command and HTTP endpoint in Loki. It mirrors the code-level validators (`loki i
 - Dedicated architectures never publish a generic advisory `offload` plan: `ModelInfo.offload`
   and `/props.offload` stay absent/`None`; their layout is reported in the architecture-specific
   summary. Standard dense/MoE architectures expose the unified `offload` plan.
-- `kv_type` is reported as `f32` on the `qwen4exp` CPU runner, `f16` (default) or `int8` on
-  the `qwen4exp` GPU runner, `f32` for `muse-glimmer`, and as the selected `f16`/`int8` format
-  for standard dense/MoE models.
+- `kv_type` is reported as `f32` on the `qwen4exp` and `muse-glimmer` CPU runners, `f16`
+  (default) or `int8` on their GPU runners, `"f16 on the GPU, f32 on the CPU"` /
+  `"int8 on the GPU, f32 on the CPU"` for hybrid `muse-glimmer` runs, and as the selected
+  `f16`/`int8` format for standard dense/MoE models.
 - Warnings surface deferred/validated components, such as the draft block of `qwen4exp` on the CPU.
 
 ## Deferred / Unsupported Options Reference
@@ -66,7 +67,7 @@ GPU/hybrid path, `Reject` = explicit `UnsupportedFeature`/validation error.
 | `llama`/`mistral`/`qwen2`/`qwen3` | Yes | Yes | Yes (GPU) | Yes | Yes | n/a | n/a | Yes | Yes (MoE only for cache flags) | Yes | Yes | All/auto/N |
 | `qwen3moe`/`mixtral` | Yes | Yes | GPU only (rejected for MoE Phase 1) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | All/auto/N |
 | `qwen4exp` | CPU: prompt lookup and draft GGUF; GPU: prompt lookup and the built-in draft block | Reject | Reject | GPU | Reject | Reject | Reject | Reject | GPU path only (`>0`, max 131072 MiB) | Reject | GPU path only | All/Auto/0 or N >= 40 (partial rejected) |
-| `muse-glimmer` | CPU: prompt lookup and draft GGUF; GPU: a DFlash-2 draft model, if the whole model is on the GPU | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Reject | GPU path only | GPU path only (all/auto/N) |
+| `muse-glimmer` | CPU: prompt lookup and draft GGUF; GPU: a DFlash-2 draft model, if the whole model is on the GPU | Reject | Reject | GPU | Reject | Reject | Reject | Reject | Reject | Reject | GPU path only | GPU path only (all/auto/N) |
 
 Additional rules enforced by the engine:
 

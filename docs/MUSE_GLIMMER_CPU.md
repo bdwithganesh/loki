@@ -10,7 +10,9 @@ GPU-resident IQ4_XS/Q5_K/Q6_K/F32 layers and hands the residual stream to the
 CPU tail when not all layers fit VRAM (see
 [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md)). Image input takes an `mmproj` file
 ([`VISION.md`](VISION.md)). The DFlash2 drafter/execution, batched prompt prefill, paged KV, slot snapshots, persistent prompt
-caches and int8/F16 KV are deferred and rejected by the loader. CPU speculative decoding
+caches and int8 KV are rejected by the loader on the CPU path (the GPU/hybrid
+runner supports `--kv-type int8` for its GPU layers; see
+[`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md)). CPU speculative decoding
 (prompt-lookup / draft GGUF) is supported; GPU/hybrid falls back to standard decode. See
 [`SPECULATION.md`](SPECULATION.md).
 
@@ -227,7 +229,7 @@ caches and paging are not implemented for this backend and report
   dedicated summary/GPU layout is authoritative). Deferred
   options are rejected with `UnsupportedFeature("muse-glimmer: ...")` on both
   paths: persistent prompt-cache directories,
-  paged KV flags, int8 KV, MoE cache/format/fast-path options and non-default
+  paged KV flags, int8 KV on the CPU path (the GPU runner accepts it), MoE cache/format/fast-path options and non-default
   GPU weight formats. Speculative options are accepted: the CPU runner implements
   prompt-lookup/draft verification while GPU/hybrid falls back to standard decode.
 - Slot snapshot save/restore returns clear unsupported errors on CPU, GPU and
@@ -380,8 +382,8 @@ final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
   speculative decoding is supported; GPU/hybrid falls back to standard decode.
 - GPU/hybrid execution is implemented in
   [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md); the CPU path described here is
-  unchanged. F16/int8 KV, paged KV, slot snapshots and persistent prompt caches
-  remain deferred.
+  unchanged. On the CPU path, int8 KV, paged KV, slot snapshots and persistent prompt caches
+  remain deferred (`--kv-type int8` is supported on the GPU runner).
 - Every generated token streams the full ~14.2 GiB weights from the mmap/OS cache; up to
   128 tokens of a prompt share one pass. Full-model logit reference is not available
   locally; synthetic HF oracle parity, tokenizer and chat goldens are exact.

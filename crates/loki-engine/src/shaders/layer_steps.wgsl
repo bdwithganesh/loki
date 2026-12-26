@@ -25,6 +25,8 @@ struct Params {
 @group(0) @binding(1) var<storage, read_write> act: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> aux: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> kv: array<vec2<u32>>;
+// Word view of the same cache binding, for the int8 store.
+@group(0) @binding(4) var<storage, read_write> kv_words: array<u32>;
 
 const LANES: u32 = 64u;
 // Of the kernels that normalise. Every layer waits four times for one of them.
@@ -117,6 +119,76 @@ fn store(
         let row = (p.start + wg.y) % p.span * 2u * p.n;
         kv[row + i] = halves(act[p.a + wg.y * p.a_step + i]);
         kv[row + p.n + i] = halves(act[p.b + wg.y * p.b_step + i]);
+    }
+}
+
+// Packed int8 keys and values of one position and head, with one f32 absmax scale
+// per head: row = K (p.n words), V (p.n words), then p.n / p.vectors K scales and as
+// many V scales. `p.vectors` is the vec4s (and words) of a head; `p.a`/`p.b` are
+// `(token, head)` grids; `p.span` is the ring/table rows. Grid: (heads, tokens).
+@compute @workgroup_size(LANES)
+fn store_i8(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let head = wg.x;
+    let hd4 = p.vectors;
+    let heads = p.n / hd4;
+    if (head >= heads) {
+        return;
+    }
+    let token = wg.y;
+    let slot = (p.start + token) % p.span;
+    let row_words = 2u * p.n + 2u * heads;
+    let row = slot * row_words;
+    let k_at = p.a + token * p.a_step + head * hd4;
+    let v_at = p.b + token * p.b_step + head * hd4;
+    var kmax: f32 = 0.0;
+    var vmax: f32 = 0.0;
+    for (var d: u32 = lane; d < hd4; d = d + LANES) {
+        let k = abs(act[k_at + d]);
+        let v = abs(act[v_at + d]);
+        kmax = max(kmax, max(max(k.x, k.y), max(k.z, k.w)));
+        vmax = max(vmax, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    red[lane] = kmax;
+    workgroupBarrier();
+    for (var stride: u32 = LANES / 2u; stride > 0u; stride = stride >> 1u) {
+        if (lane < stride) {
+            red[lane] = max(red[lane], red[lane + stride]);
+        }
+        workgroupBarrier();
+    }
+    let kamax = red[0];
+    red[lane] = vmax;
+    workgroupBarrier();
+    for (var stride: u32 = LANES / 2u; stride > 0u; stride = stride >> 1u) {
+        if (lane < stride) {
+            red[lane] = max(red[lane], red[lane + stride]);
+        }
+        workgroupBarrier();
+    }
+    let vamax = red[0];
+    var kscale: f32 = 0.0;
+    var kinv: f32 = 0.0;
+    if (kamax > 1.0e-30 && kamax < 3.0e38) {
+        kscale = kamax;
+        kinv = 1.0 / kamax;
+    }
+    var vscale: f32 = 0.0;
+    var vinv: f32 = 0.0;
+    if (vamax > 1.0e-30 && vamax < 3.0e38) {
+        vscale = vamax;
+        vinv = 1.0 / vamax;
+    }
+    if (lane == 0u) {
+        let scale_at = row + 2u * p.n;
+        kv_words[scale_at + head] = bitcast<u32>(kscale);
+        kv_words[scale_at + heads + head] = bitcast<u32>(vscale);
+    }
+    for (var d: u32 = lane; d < hd4; d = d + LANES) {
+        kv_words[row + head * hd4 + d] = pack4x8snorm(act[k_at + d] * kinv);
+        kv_words[row + p.n + head * hd4 + d] = pack4x8snorm(act[v_at + d] * vinv);
     }
 }
 

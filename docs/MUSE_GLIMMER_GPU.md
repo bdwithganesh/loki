@@ -51,8 +51,8 @@ The code is in `gpu_draft.rs` and `lookahead.rs`.
 | Q/K/V projections | Yes | Tail | Raw IQ4_XS/Q5_K/Q6_K/F32 dense GEMV (`muse_gemv.wgsl`); Q/K/V are fused into one buffer/dispatch when they share storage type/stride, otherwise three dispatches |
 | Per-head QK RMSNorm (3.87 / 1.0 gains) | Yes | Tail | `muse_qk_norm.wgsl`, one workgroup per head |
 | Interleaved RoPE (sliding layers) / NoPE (full layers) | Yes | Tail | `muse_rope.wgsl` only for sliding layers; full NoPE layers skip it |
-| KV store (f32 full tables + bounded sliding rings) | Yes | Tail | `muse_kv_store.wgsl`; one f32 KV buffer per GPU layer per slot; row slot is table index or ring `pos % ring_len` |
-| GQA attention (full causal / sliding window, no sinks) | Yes | Tail | `muse_attn.wgsl`, 256-lane workgroup per query head, f32 softmax/accumulation, score scratch in activation arena |
+| KV store (f16 full tables + bounded sliding rings; optional packed int8) | Yes | Tail | `muse_kv_store.wgsl`: `main` stores half-float rows; `--kv-type int8` selects `main_i8`, packing signed bytes with K/V absmax scales per (position, kv head). One KV buffer per GPU layer per slot; row slot is table index or ring `pos % ring_len` |
+| GQA attention (full causal / sliding window, no sinks) | Yes | Tail | `muse_attn.wgsl` (`main` f16, `main_i8` int8) for single tokens; `attention.wgsl` / `attention_i8.wgsl` for prompt passes (`attend`, `share`/`merge`, `part`/`join`); 256-lane workgroup per query head, f32 softmax/accumulation, score scratch in activation arena |
 | Sigmoid attention gate | Yes | Tail | `muse_elem.wgsl` mode 0 (`attn_out *= sigmoid(gate)`) |
 | Attention output projection | Yes | Tail | Dense GEMV |
 | Post-attention norm (eps 1e-8) + residual | Yes | Tail | RMSNorm + `muse_elem.wgsl` residual add |
@@ -81,11 +81,15 @@ accounts for:
 - **Aux f32 table**: per-GPU-layer norms (`attn_norm`, `attn_q_norm`,
   `attn_k_norm`, `post_attention_norm`, `ffn_norm`, `post_ffw_norm`) plus RoPE
   inverse frequencies (and `output_norm` in full-GPU mode).
-- **Per-slot KV (`kv_bytes_gpu`)**: exact f32 `K+V` bytes for GPU layers:
-  sliding layers `min(capacity, 2048 + 64) * kv_dim * 2 * 4`, full layers
-  `capacity * kv_dim * 2 * 4`; **multiplied by `max_slots`** in the VRAM plan.
-  Every slot owns its own per-layer KV buffers (multi-slot engine slots share
-  the weights/device only).
+- **Per-slot KV (`kv_bytes_gpu`)**: exact `K+V` bytes for GPU layers, where
+  `rows` is `min(capacity, 2048 + 64)` for sliding layers and `capacity` for
+  full layers. `--kv-type f16` (default): `rows * kv_dim * 4` (K and V half
+  floats). `--kv-type int8`: `rows * (kv_dim * 2 + 8 * n_head_kv)` (K and V packed
+  signed bytes plus `n_head_kv` f32 K and V absmax scales per position; on the
+  30B geometry a row is 528 bytes instead of 1,024). **Multiplied by
+  `max_slots`** in the VRAM plan. The planner (`plan_layers_with_kv_type`) and
+  `estimate_fixed_bytes` take the cache type into account. Every slot owns its
+  own per-layer KV buffers (multi-slot engine slots share the weights/device only).
 - **Per-slot scratch**: activation/score arena (including a `n_head *
   score_stride` attention score region and the `n_vocab` logits region in
   full-GPU mode), the uniform parameter arena (reserved at 2 MiB; actual
@@ -158,7 +162,7 @@ phase/layer/context, never an uncaptured-error panic.
   layers `0..N-1`, CPU tail runs `N..n_layer` plus final norm/head. `N =
   n_layer` is full GPU; `N > n_layer` (or `0`, handled as CPU) is rejected
   with a clear error. Labels are `gpu (muse-glimmer, <adapter>, 52/52 layers,
-  kv f32, embedding + weights ... GiB in VRAM, KV ... MiB/slot, vram budget ...
+  kv f16|int8, embedding + weights ... GiB in VRAM, KV ... MiB/slot, vram budget ...
   MiB)` or the same with `hybrid` and `N/52 layers`.
 - `--vram-budget-mib B`: total VRAM budget in MiB (default 15,360 for
   Muse-Glimmer; positive integer).
@@ -166,8 +170,14 @@ phase/layer/context, never an uncaptured-error panic.
   are rejected because the runner executes stored F32/IQ4_XS/Q5_K/Q6_K blocks
   directly. Matrices using other GGML types (e.g. Q8_0 on a synthetic file) are
   rejected with a clear `UnsupportedFeature`.
-- Still rejected on both CPU and GPU paths: `--kv-type int8` (the runner keeps
-  an f32 KV cache and reports `kv_type = "f32"`), paged KV
+- `--kv-type f16|int8`: GPU layers use f16 half-float rows by default; `int8` packs
+  K and V as signed bytes with K/V absmax scales per (position, kv head), and the
+  prompt/decode store and attention kernels plus the planner are format-aware.
+  `ModelInfo.kv_type` reports `f16`/`int8` on a full-GPU runner and
+  `"f16 on the GPU, f32 on the CPU"` / `"int8 on the GPU, f32 on the CPU"` on a
+  hybrid runner (the CPU tail keeps f32 KV). The pure CPU path and `--device auto`
+  CPU fallback reject `--kv-type int8` because the CPU runner keeps an f32 cache.
+- Still rejected on both CPU and GPU paths: paged KV
   (`--kv-page-dir*`), persistent prompt caches (`--prompt-cache-dir`),
   MoE expert-cache/format/
   fast-path flags, slot snapshots (`POST /slots/{id}?action=save|restore`),
@@ -188,7 +198,9 @@ phase/layer/context, never an uncaptured-error panic.
   of truth; no generic advisory TierPlan is synthesized) and
   `RunnerBackend::gpu_layers` reports the actual GPU prefix. Serve `/props`
   includes the `muse_glimmer` summary (including `gpu` layout when active);
-  `kv_type = "f32"`. `Engine::kv_cache_bytes_at(capacity, _)` returns the exact
+  `kv_type` is `f16`/`int8` for full GPU, `"f16 on the GPU, f32 on the CPU"` /
+  `"int8 on the GPU, f32 on the CPU"` for hybrid, and `f32` on CPU.
+  `Engine::kv_cache_bytes_at(capacity, _)` returns the exact
   per-slot KV bytes (GPU prefix KV + CPU tail KV for hybrid, matching the CPU
   formula and allocations; GPU total scales with `slots` in the planner and
   `kv_bytes_gpu_total`).
@@ -216,7 +228,9 @@ phase/layer/context, never an uncaptured-error panic.
   bytes; 128-byte binding size; one `write_buffer` per token). Invalid
   positions/tokens/overflow are rejected before mutating state; an error during
   a hybrid step resets both tiers so positions cannot skew.
-- **Numerics**: f32 activations/residual/KV/softmax/attention accumulation;
+- **Numerics**: f32 activations/residual/softmax/attention accumulation; KV rows are
+  half floats by default or packed signed bytes with per-head absmax scales under
+  `--kv-type int8` (the CPU tail of a hybrid keeps f32 KV).
   GGML block decoding mirrors `quant.rs` (IQ4_XS/Q5_K/Q6_K/F32). Raw GEMV
   kernels process 8 rows per workgroup (one 32-lane warp per row, 8 values per
   lane per 256-value block), decode IQ4_XS with a workgroup shared lookup table
@@ -269,6 +283,17 @@ no adapter is present (never failing):
 - `gpu_synthetic_all_alias_plans_hybrid_and_offload_none`: `--gpu-layers all`
   (`GpuLayers::All`) with a 3 MiB budget on the tiny quantized model plans a
   1/4-layer hybrid and reports `ModelInfo.offload = None`.
+- `gpu_synthetic_int8_kv_parity_ring_prompt_resize_and_hybrid`: quantized fixture
+  compares f16 and int8 runners over 140 sequential tokens (sliding-ring wrap and
+  split-attention decode past 64 positions), prompt batches of 8 (share/merge) and
+  140 tokens (attend), sliding-layer checkpoint restore/replay, context growth
+  80→160, and an int8 GPU prefix with f32 CPU tail; quantized logit error stays
+  within a bounded fraction of the logit scale, decode/prefill logits are finite,
+  and state/KV byte formulas are exact.
+- `gpu_synthetic_int8_kv_engine_and_planner`: planner accepts int8 and never plans
+  fewer layers than f16; full-GPU Engine load reports `kv_type = "int8"` with the
+  smaller exact `kv_cache_bytes`; hybrid reports `"int8 on the GPU, f32 on the CPU"`
+  with exact GPU int8 + CPU f32 accounting; CPU/fallback int8 loads are rejected.
 - `gpu_synthetic_budget_layer_and_type_validation`: zero/too-small budgets,
   layer/split bounds, and rejection of unsupported Q8_0 GPU matrices (clean
   `UnsupportedFeature`).
@@ -280,6 +305,13 @@ no adapter is present (never failing):
 - `props_reports_muse_glimmer_summary_and_gpu_layout` (`loki-serve`): `/props`
   exposes the `muse_glimmer` geometry summary on CPU and the `gpu` layout
   (`hybrid`, layer split, slots, `kv_type = f32`) on the GPU path.
+- `real_muse_glimmer_gpu_int8_greedy` (env-gated by `LOKI_MUSE_GLIMMER_MODEL`):
+  loads the real artifact with `--kv-type int8` on the GPU, checks the backend/label
+  contains `kv int8`, the int8 attention op and exact `kv_bytes_gpu_total = kv_bytes_gpu × slots`,
+  then generates the 15-token France prompt greedily and asserts decoded `Paris` with
+  EOT stop. On the IQ4_XS artifact at ctx 512 this selected 52/52 GPU layers, int8
+  KV 13.4 MiB/slot (vs 26.0 MiB f16), prompt 598 ms (25.1 tok/s), decode 227 ms
+  (30.8 tok/s), tokens `[200007, 200022, 140680, 328, 76976, 200023, 65811]`.
 - `real_muse_glimmer_gpu_greedy_and_speed` (env-gated by
   `LOKI_MUSE_GLIMMER_MODEL` only; no workstation path is committed; optional
   chat golden via `LOKI_MUSE_GLIMMER_CHAT_GREEDY=1`): compares the real CPU
@@ -353,7 +385,8 @@ Honest reading / roofline:
 - **Smaller budgets**: every layer that does not fit runs on the CPU and costs far more
   than on the GPU; a smaller `--ctx-size` frees KV memory for layers.
 - **Deferred features unchanged**: paged KV, slot snapshots/persistent prompt caches,
-  int8/F16 KV, HF SafeTensors/PyTorch mapping and raw CLI/engine ATEM output
+  HF SafeTensors/PyTorch mapping and raw CLI/engine ATEM output
   parsing (serve-side ATEM output parsing is implemented) remain
-  deferred/rejected. `loki info`/`tokenize` use the CPU validation probe
+  deferred/rejected. The CPU runner and the CPU tail of a hybrid keep f32 KV and
+  reject `--kv-type int8`. `loki info`/`tokenize` use the CPU validation probe
   and do not report the GPU layout; use `run`/`serve`/`Engine::load`.

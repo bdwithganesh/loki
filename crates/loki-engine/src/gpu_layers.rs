@@ -41,11 +41,36 @@ fn kv_offset() -> u32 { return 0u; }
 ",
     ring: true,
     splits: gpu_attention::SPLITS,
+    int8: false,
+};
+
+/// The same with packed int8 caches (`shaders/attention_i8.wgsl`): K/V rows hold
+/// four signed bytes per word followed by `n_kv_head` f32 K scales and
+/// `n_kv_head` f32 V scales; `AttendParams::kv_step` counts words per row, and
+/// `keys`/`values` count words from the row start.
+pub(crate) const ATTENTION_I8: gpu_attention::Bindings = gpu_attention::Bindings {
+    source: "
+@group(0) @binding(0) var<uniform> p: AttendParams;
+@group(0) @binding(1) var<storage, read_write> act: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> kv: array<u32>;
+
+fn first_position() -> u32 { return p.start; }
+fn token_count() -> u32 { return p.tokens; }
+fn kv_offset() -> u32 { return 0u; }
+",
+    ring: true,
+    splits: gpu_attention::SPLITS,
+    int8: true,
 };
 
 const SHARED_ATTENTION: gpu_attention::Bindings = gpu_attention::Bindings {
     splits: SPLITS,
     ..ATTENTION
+};
+
+const SHARED_ATTENTION_I8: gpu_attention::Bindings = gpu_attention::Bindings {
+    splits: SPLITS,
+    ..ATTENTION_I8
 };
 
 fn error(message: impl Into<String>) -> EngineError {
@@ -149,8 +174,24 @@ impl SharedAttention {
         head: usize,
         group: usize,
     ) -> Self {
+        Self::new_with_kv_type(device, layout, head, group, false)
+    }
+
+    /// Like [`Self::new`], with packed int8 caches if `int8` is set.
+    pub(crate) fn new_with_kv_type(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        head: usize,
+        group: usize,
+        int8: bool,
+    ) -> Self {
+        let bindings = if int8 {
+            SHARED_ATTENTION_I8
+        } else {
+            SHARED_ATTENTION
+        };
         let kernel = |batch: usize, entry: &str| {
-            let source = gpu_attention::source(head, group, batch, SHARED_ATTENTION);
+            let source = gpu_attention::source(head, group, batch, bindings);
             let module = shader(device, "loki-attention", &source);
             make_pipeline(device, layout, entry, &module, entry)
         };

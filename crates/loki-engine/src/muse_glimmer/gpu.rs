@@ -30,7 +30,7 @@ use crate::gpu_draft::{DraftCache, DraftFile, DraftModel};
 use crate::gpu_errors::{ErrorScope, GpuErrors};
 use crate::gpu_layers::{
     bind_group, bind_group_layout, make_pipeline, read_floats, ParamWriter, ATTENTION,
-    UNIFORM_BYTES,
+    ATTENTION_I8, UNIFORM_BYTES,
 };
 use crate::gpu_memory::WeightBuffer;
 use crate::keeps::{Both, InVram, Keeps, Marks, Memory, Rows, Vram};
@@ -199,30 +199,60 @@ pub(crate) fn muse_glimmer_gpu_kv_rows(
     }
 }
 
-/// Exact half-float K+V KV bytes for one layer of one slot at `capacity`.
+/// Bytes of one K/V row of a layer: K and V rows followed by their f32 scales.
+/// `F16` stores K and V as half floats (`kv_dim * 2 * 2` bytes); `Int8` packs
+/// four signed bytes per word and adds `n_head_kv` K and `n_head_kv` V f32
+/// absmax scales per position (`kv_dim * 2 + 8 * n_head_kv` bytes).
+pub(crate) fn muse_glimmer_gpu_kv_row_bytes(cfg: &MuseGlimmerConfig, kv_type: KvCacheType) -> u64 {
+    match kv_type {
+        KvCacheType::F16 => (cfg.kv_dim() as u64).saturating_mul(4),
+        KvCacheType::Int8 => (cfg.kv_dim() as u64)
+            .saturating_mul(2)
+            .saturating_add((cfg.n_head_kv as u64).saturating_mul(8)),
+        _ => 0,
+    }
+}
+
+/// Exact K+V (+ int8 scales) KV bytes for one layer of one slot at `capacity`.
 pub(crate) fn muse_glimmer_gpu_kv_layer_bytes(
     cfg: &MuseGlimmerConfig,
     layer: usize,
     capacity: usize,
+    kv_type: KvCacheType,
 ) -> u64 {
     let rows = muse_glimmer_gpu_kv_rows(cfg, layer, capacity) as u64;
-    rows.saturating_mul(cfg.kv_dim() as u64)
-        .saturating_mul(2)
-        .saturating_mul(2)
+    rows.saturating_mul(muse_glimmer_gpu_kv_row_bytes(cfg, kv_type))
 }
 
-/// Exact half-float K+V KV bytes for layers `start..end` of one slot at `capacity`.
+/// Exact KV bytes for layers `start..end` of one slot at `capacity`.
 pub(crate) fn muse_glimmer_gpu_kv_bytes(
     cfg: &MuseGlimmerConfig,
     capacity: usize,
     start: usize,
     end: usize,
+    kv_type: KvCacheType,
 ) -> u64 {
     let start = start.min(cfg.n_layer);
     let end = end.min(cfg.n_layer).max(start);
     (start..end).fold(0u64, |acc, layer| {
-        acc.saturating_add(muse_glimmer_gpu_kv_layer_bytes(cfg, layer, capacity))
+        acc.saturating_add(muse_glimmer_gpu_kv_layer_bytes(
+            cfg, layer, capacity, kv_type,
+        ))
     })
+}
+
+fn validate_gpu_kv_type(cfg: &MuseGlimmerConfig, kv_type: KvCacheType) -> Result<(), EngineError> {
+    match kv_type {
+        KvCacheType::F16 => Ok(()),
+        KvCacheType::Int8 if cfg.head_dim % 4 == 0 => Ok(()),
+        KvCacheType::Int8 => Err(EngineError::UnsupportedFeature(format!(
+            "muse-glimmer gpu: --kv-type int8 requires head_dim to be a multiple of 4 (got {})",
+            cfg.head_dim
+        ))),
+        other => Err(EngineError::UnsupportedFeature(format!(
+            "muse-glimmer gpu: unsupported KV cache type {other}; use f16 or int8"
+        ))),
+    }
 }
 
 /// True when a non-CPU wgpu adapter matches the optional `LOKI_GPU_ADAPTER`
@@ -604,10 +634,11 @@ pub(crate) fn estimate_fixed_bytes(
     capacity: usize,
     slots: usize,
     layers: usize,
+    kv_type: KvCacheType,
 ) -> Result<(u64, u64, u64, u64), EngineError> {
     let slots = slots.max(1) as u64;
     let (weights, aux) = weight_bytes_for(gguf, cfg, layers)?;
-    let kv_slot = muse_glimmer_gpu_kv_bytes(cfg, capacity, 0, layers);
+    let kv_slot = muse_glimmer_gpu_kv_bytes(cfg, capacity, 0, layers, kv_type);
     let kv_total = kv_slot.saturating_mul(slots);
     let full = layers == cfg.n_layer;
     let act = act_layout(cfg, capacity, full)?;
@@ -623,9 +654,14 @@ pub(crate) fn estimate_fixed_bytes(
     Ok((weights, aux, kv_total, scratch_total))
 }
 
-fn max_kv_layer_bytes(cfg: &MuseGlimmerConfig, capacity: usize, layers: usize) -> u64 {
+fn max_kv_layer_bytes(
+    cfg: &MuseGlimmerConfig,
+    capacity: usize,
+    layers: usize,
+    kv_type: KvCacheType,
+) -> u64 {
     (0..layers.min(cfg.n_layer))
-        .map(|l| muse_glimmer_gpu_kv_layer_bytes(cfg, l, capacity))
+        .map(|l| muse_glimmer_gpu_kv_layer_bytes(cfg, l, capacity, kv_type))
         .max()
         .unwrap_or(0)
 }
@@ -755,19 +791,42 @@ pub fn plan_layers(
     budget_mib: u64,
     buffer_limit: u64,
 ) -> Result<usize, EngineError> {
+    plan_layers_with_kv_type(
+        gguf,
+        cfg,
+        capacity,
+        slots,
+        budget_mib,
+        buffer_limit,
+        KvCacheType::F16,
+    )
+}
+
+/// [`plan_layers`] with the KV cache format that the GPU layers will allocate.
+pub fn plan_layers_with_kv_type(
+    gguf: &GgufFile,
+    cfg: &MuseGlimmerConfig,
+    capacity: usize,
+    slots: usize,
+    budget_mib: u64,
+    buffer_limit: u64,
+    kv_type: KvCacheType,
+) -> Result<usize, EngineError> {
+    validate_gpu_kv_type(cfg, kv_type)?;
     let budget_bytes = budget_bytes_from_mib(budget_mib)?;
     let allowed = budget_bytes
         .saturating_mul(100)
         .checked_div(100 + MUSE_VRAM_HEADROOM_PERCENT)
         .unwrap_or(0);
     for layers in (1..=cfg.n_layer).rev() {
-        if max_kv_layer_bytes(cfg, capacity, layers) > buffer_limit {
+        if max_kv_layer_bytes(cfg, capacity, layers, kv_type) > buffer_limit {
             continue;
         }
         if !matrix_buffers_fit(gguf, cfg, layers, buffer_limit)? {
             continue;
         }
-        let (weights, aux, kv, scratch) = estimate_fixed_bytes(gguf, cfg, capacity, slots, layers)?;
+        let (weights, aux, kv, scratch) =
+            estimate_fixed_bytes(gguf, cfg, capacity, slots, layers, kv_type)?;
         let total = weights
             .saturating_add(aux)
             .saturating_add(kv)
@@ -839,7 +898,7 @@ struct KvStoreParams {
     v_src: u32,
     k_dst: u32,
     v_dst: u32,
-    _p0: u32,
+    kv_heads: u32,
     _p1: u32,
     _p2: u32,
 }
@@ -888,8 +947,11 @@ struct Pipelines {
     qk_norm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
     kv_store: wgpu::ComputePipeline,
+    /// Packed int8 KV store and attention, built only when the cache is int8.
+    kv_store_i8: Option<wgpu::ComputePipeline>,
     attn: wgpu::ComputePipeline,
-    /// `part` and `join` of `attention.wgsl`, if they fit the model.
+    attn_i8: Option<wgpu::ComputePipeline>,
+    /// `part` and `join` of `attention.wgsl` (or `attention_i8.wgsl`), if they fit the model.
     split_attn: Option<[wgpu::ComputePipeline; 2]>,
     elem: wgpu::ComputePipeline,
 }
@@ -898,6 +960,7 @@ fn build_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     cfg: &MuseGlimmerConfig,
+    kv_type: KvCacheType,
 ) -> Pipelines {
     let mk = |label: &str, src: &str| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -915,6 +978,7 @@ fn build_pipelines(
     );
     let attn_mod = mk("muse-attn", include_str!("../shaders/muse_attn.wgsl"));
     let elem_mod = mk("muse-elem", include_str!("../shaders/muse_elem.wgsl"));
+    let int8 = kv_type == KvCacheType::Int8;
     Pipelines {
         gemv: [
             make_pipeline(device, layout, "muse-gemv-f32", &gemv_mod, "gemv_f32"),
@@ -926,10 +990,14 @@ fn build_pipelines(
         qk_norm: make_pipeline(device, layout, "muse-qk-norm", &qk_mod, "main"),
         rope: make_pipeline(device, layout, "muse-rope", &rope_mod, "main"),
         kv_store: make_pipeline(device, layout, "muse-kv-store", &kv_mod, "main"),
+        kv_store_i8: int8
+            .then(|| make_pipeline(device, layout, "muse-kv-store-i8", &kv_mod, "main_i8")),
         attn: make_pipeline(device, layout, "muse-attn", &attn_mod, "main"),
+        attn_i8: int8.then(|| make_pipeline(device, layout, "muse-attn-i8", &attn_mod, "main_i8")),
         split_attn: gpu_attention::fits(cfg.head_dim, cfg.n_head / cfg.n_head_kv).then(|| {
             let group = cfg.n_head / cfg.n_head_kv;
-            let source = gpu_attention::source(cfg.head_dim, group, 1, ATTENTION);
+            let bindings = if int8 { ATTENTION_I8 } else { ATTENTION };
+            let source = gpu_attention::source(cfg.head_dim, group, 1, bindings);
             let module = mk("muse-split-attn", &source);
             ["part", "join"].map(|entry| make_pipeline(device, layout, entry, &module, entry))
         }),
@@ -1167,6 +1235,7 @@ fn try_fuse_matrices(
 /// keep their own KV, scratch, uniform arena and bind groups.
 pub struct MuseGlimmerGpuShared {
     cfg: MuseGlimmerConfig,
+    kv_type: KvCacheType,
     capacity: usize,
     slots: usize,
     gpu_layers: usize,
@@ -1198,16 +1267,19 @@ pub struct MuseGlimmerGpuShared {
 }
 
 impl MuseGlimmerGpuShared {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_kv_type(
         gguf: Arc<GgufFile>,
         cfg: MuseGlimmerConfig,
         capacity: usize,
         slots: usize,
         layers: usize,
         budget_mib: u64,
+        kv_type: KvCacheType,
     ) -> Result<Arc<Self>, EngineError> {
         cfg.validate_geometry()?;
         cfg.validate_tensors(&gguf)?;
+        validate_gpu_kv_type(&cfg, kv_type)?;
         if capacity == 0 {
             return Err(gpu_err("context capacity must be positive"));
         }
@@ -1226,7 +1298,7 @@ impl MuseGlimmerGpuShared {
             .checked_div(100 + MUSE_VRAM_HEADROOM_PERCENT)
             .unwrap_or(0);
         let (weights_est, aux_est, kv_est, scratch_est) =
-            estimate_fixed_bytes(&gguf, &cfg, capacity, slots, layers)?;
+            estimate_fixed_bytes(&gguf, &cfg, capacity, slots, layers, kv_type)?;
         let fixed_est = weights_est
             .saturating_add(aux_est)
             .saturating_add(kv_est)
@@ -1305,7 +1377,7 @@ impl MuseGlimmerGpuShared {
                 bind_group_layouts: &[&layout],
                 push_constant_ranges: &[],
             });
-            let pipelines = build_pipelines(&device, &pl, &cfg);
+            let pipelines = build_pipelines(&device, &pl, &cfg, kv_type);
 
             let aux_layout = build_aux(&gguf, &cfg, layers)?;
             let aux_bytes = align_up_u64(aux_layout.values.len() as u64 * 4, 4);
@@ -1417,9 +1489,10 @@ impl MuseGlimmerGpuShared {
                 }
                 gpu_layers.push(layer);
             }
-            let kv_bytes_gpu_per_slot =
-                usize::try_from(muse_glimmer_gpu_kv_bytes(&cfg, capacity, 0, layers))
-                    .map_err(|_| gpu_err("GPU KV cache size overflow"))?;
+            let kv_bytes_gpu_per_slot = usize::try_from(muse_glimmer_gpu_kv_bytes(
+                &cfg, capacity, 0, layers, kv_type,
+            ))
+            .map_err(|_| gpu_err("GPU KV cache size overflow"))?;
             let scratch_vram_bytes = align_up_u64(act_layout.bytes.max(4), 4)
                 .saturating_add(arena_bytes)
                 .saturating_add(align_up_u64(readback_elems(&cfg, full_gpu) * 4, 4).max(4));
@@ -1429,6 +1502,7 @@ impl MuseGlimmerGpuShared {
             drop(uploads);
             Ok(Self {
                 cfg,
+                kv_type,
                 capacity,
                 slots,
                 gpu_layers: layers,
@@ -1483,7 +1557,10 @@ impl MuseGlimmerGpuShared {
             "rmsnorm_centered_and_weightless".to_string(),
             "per_head_qk_norm".to_string(),
             "interleaved_rope_sliding_layers_only".to_string(),
-            "gqa_attention_f16_full_and_sliding_ring".to_string(),
+            format!(
+                "gqa_attention_{}_full_and_sliding_ring",
+                self.kv_type.as_str()
+            ),
             "sigmoid_attention_gate".to_string(),
             "swiglu_mlp".to_string(),
             "post_norm_residuals".to_string(),
@@ -1537,10 +1614,11 @@ impl MuseGlimmerGpuShared {
     fn label(&self) -> String {
         let kind = if self.full_gpu { "gpu" } else { "hybrid" };
         format!(
-            "{kind} (muse-glimmer, {}, {}/{} layers, kv f16, weights {:.2} GiB in VRAM, KV {:.1} MiB/slot, vram budget {} MiB)",
+            "{kind} (muse-glimmer, {}, {}/{} layers, kv {}, weights {:.2} GiB in VRAM, KV {:.1} MiB/slot, vram budget {} MiB)",
             self.adapter_label,
             self.gpu_layers,
             self.cfg.n_layer,
+            self.kv_type.as_str(),
             self.weight_bytes as f64 / 1073741824.0,
             self.kv_bytes_gpu_per_slot as f64 / MIB as f64,
             self.budget_mib
@@ -1591,7 +1669,8 @@ impl MuseGlimmerGpuShared {
             let max_binding = limits.max_storage_buffer_binding_size as u64;
             let mut kv_layers = Vec::with_capacity(self.layers.len());
             for layer in 0..self.layers.len() {
-                let bytes = muse_glimmer_gpu_kv_layer_bytes(&self.cfg, layer, self.capacity);
+                let bytes =
+                    muse_glimmer_gpu_kv_layer_bytes(&self.cfg, layer, self.capacity, self.kv_type);
                 check_storage_size(
                     &format!("muse KV layer {layer}"),
                     bytes.max(4),
@@ -1814,7 +1893,7 @@ fn encode_kv_store<'a>(
         v_src,
         k_dst,
         v_dst,
-        _p0: 0,
+        kv_heads: 0,
         _p1: 0,
         _p2: 0,
     };
@@ -1822,6 +1901,43 @@ fn encode_kv_store<'a>(
     pass.set_pipeline(&shared.pipelines.kv_store);
     pass.set_bind_group(0, bg, &[off]);
     pass.dispatch_workgroups((kv_dim.div_ceil(256).max(1)) as u32, 1, 1);
+    Ok(())
+}
+
+/// Packed int8 KV store: one workgroup per kv head; `k_dst`/`v_dst` are word
+/// offsets in the layer cache row for the slot.
+#[allow(clippy::too_many_arguments)]
+fn encode_kv_store_i8<'a>(
+    pass: &mut wgpu::ComputePass<'a>,
+    shared: &'a MuseGlimmerGpuShared,
+    writer: &mut ParamWriter,
+    bg: &'a wgpu::BindGroup,
+    kv_dim: usize,
+    kv_heads: usize,
+    k_src: u32,
+    v_src: u32,
+    k_dst: u32,
+    v_dst: u32,
+) -> Result<(), EngineError> {
+    let params = KvStoreParams {
+        kv_dim: kv_dim as u32,
+        k_src,
+        v_src,
+        k_dst,
+        v_dst,
+        kv_heads: kv_heads as u32,
+        _p1: 0,
+        _p2: 0,
+    };
+    let off = writer.push(&params)?;
+    let pipeline = shared
+        .pipelines
+        .kv_store_i8
+        .as_ref()
+        .ok_or_else(|| gpu_err("missing int8 KV store pipeline"))?;
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bg, &[off]);
+    pass.dispatch_workgroups(kv_heads.max(1) as u32, 1, 1);
     Ok(())
 }
 
@@ -1901,7 +2017,7 @@ impl InVram for MuseGlimmerGpuRunner {
     }
 
     fn rows(&self) -> Vec<Rows<'_>> {
-        let bytes = self.shared.cfg.kv_dim() as u64 * 4;
+        let bytes = muse_glimmer_gpu_kv_row_bytes(&self.shared.cfg, self.shared.kv_type);
         let layers = self.kv_layers.iter().zip(&self.shared.layers);
         layers
             .filter(|(_, layer)| !layer.sliding)
@@ -1913,7 +2029,7 @@ impl InVram for MuseGlimmerGpuRunner {
     fn state(&self, _pos: usize, [high_water, ..]: Marks) -> Vec<(&wgpu::Buffer, u64)> {
         let cfg = &self.shared.cfg;
         let rows = cfg.ring_rows(self.capacity).min(high_water as usize);
-        let bytes = (rows * cfg.kv_dim()) as u64 * 4;
+        let bytes = rows as u64 * muse_glimmer_gpu_kv_row_bytes(cfg, self.shared.kv_type);
         let layers = self.sliding_layers();
         layers.into_iter().map(|kv| (kv, bytes)).collect()
     }
@@ -1952,10 +2068,30 @@ impl MuseGlimmerGpuRunner {
         gpu_layers: usize,
         vram_budget_mib: Option<u64>,
     ) -> Result<Self, EngineError> {
+        Self::new_with_kv_type(
+            gguf,
+            cfg,
+            capacity,
+            gpu_layers,
+            vram_budget_mib,
+            KvCacheType::F16,
+        )
+    }
+
+    pub fn new_with_kv_type(
+        gguf: Arc<GgufFile>,
+        cfg: MuseGlimmerConfig,
+        capacity: usize,
+        gpu_layers: usize,
+        vram_budget_mib: Option<u64>,
+        kv_type: KvCacheType,
+    ) -> Result<Self, EngineError> {
         let budget_mib = vram_budget_mib.unwrap_or_else(|| {
             crate::gpu_memory::default_vram_budget_mib(DEFAULT_MUSE_VRAM_BUDGET_MIB, false)
         });
-        let shared = MuseGlimmerGpuShared::new(gguf, cfg, capacity, 1, gpu_layers, budget_mib)?;
+        let shared = MuseGlimmerGpuShared::new_with_kv_type(
+            gguf, cfg, capacity, 1, gpu_layers, budget_mib, kv_type,
+        )?;
         shared.create_runner()
     }
 
@@ -2097,7 +2233,7 @@ impl MuseGlimmerGpuRunner {
         let act = resize.allocate("muse-act", act_layout.bytes, Placement::Vram)?;
         // While shrinking, some layers may already be small.
         self.capacity = old.min(capacity);
-        let row_bytes = (cfg.kv_dim() * 4) as u64;
+        let row_bytes = muse_glimmer_gpu_kv_row_bytes(cfg, shared.kv_type);
         self.prompt_caches = None;
         let mut result = Ok(());
         for (layer, kv) in self.kv_layers.iter_mut().enumerate() {
@@ -2138,11 +2274,11 @@ impl MuseGlimmerGpuRunner {
     }
 
     pub fn kv_type(&self) -> KvCacheType {
-        KvCacheType::F16
+        self.shared.kv_type
     }
 
     pub fn kv_type_label(&self) -> &'static str {
-        "f16"
+        self.shared.kv_type.as_str()
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -2156,6 +2292,7 @@ impl MuseGlimmerGpuRunner {
             capacity,
             0,
             self.shared.gpu_layers,
+            self.shared.kv_type,
         ))
         .unwrap_or(usize::MAX)
     }
@@ -2613,20 +2750,38 @@ impl MuseGlimmerGpuRunner {
                                 inv_off,
                             )?;
                         }
+                        let int8 = shared.kv_type == KvCacheType::Int8;
+                        let kv_row_words = kv_dim / 2 + 2 * n_head_kv;
                         let slot = if lw.sliding { pos % ring_len } else { pos };
-                        // A row holds the key and the value of a position.
-                        let row = 2 * kv_dim;
-                        encode_kv_store(
-                            &mut pass,
-                            &shared,
-                            &mut writer,
-                            kv_bg,
-                            kv_dim,
-                            act.k,
-                            act.v,
-                            (slot * row) as u32,
-                            (slot * row + kv_dim) as u32,
-                        )?;
+                        // A row holds the key and the value (and int8 scales) of a position.
+                        if int8 {
+                            let k_dst = slot * kv_row_words;
+                            encode_kv_store_i8(
+                                &mut pass,
+                                &shared,
+                                &mut writer,
+                                kv_bg,
+                                kv_dim,
+                                n_head_kv,
+                                act.k,
+                                act.v,
+                                k_dst as u32,
+                                (k_dst + kv_dim / 4) as u32,
+                            )?;
+                        } else {
+                            let row = 2 * kv_dim;
+                            encode_kv_store(
+                                &mut pass,
+                                &shared,
+                                &mut writer,
+                                kv_bg,
+                                kv_dim,
+                                act.k,
+                                act.v,
+                                (slot * row) as u32,
+                                (slot * row + kv_dim) as u32,
+                            )?;
+                        }
                         let start = if lw.sliding {
                             window_start(pos, cfg.sliding_window)
                         } else {
@@ -2642,7 +2797,11 @@ impl MuseGlimmerGpuRunner {
                                 keys: 0,
                                 values: (kv_dim / 4) as u32,
                                 kv_heads: n_head_kv as u32,
-                                kv_step: (kv_dim / 2) as u32,
+                                kv_step: if int8 {
+                                    kv_row_words as u32
+                                } else {
+                                    (kv_dim / 2) as u32
+                                },
                                 scale,
                                 parts: act.scores / 4,
                                 span: ring_len as u32,
@@ -2674,8 +2833,16 @@ impl MuseGlimmerGpuRunner {
                                 scores_off: act.scores,
                                 score_stride: act.score_stride as u32,
                                 k_cache_off: 0,
-                                v_cache_off: kv_dim as u32,
-                                row_stride: row as u32,
+                                v_cache_off: if int8 {
+                                    (kv_dim / 4) as u32
+                                } else {
+                                    kv_dim as u32
+                                },
+                                row_stride: if int8 {
+                                    kv_row_words as u32
+                                } else {
+                                    (2 * kv_dim) as u32
+                                },
                                 scale,
                                 is_ring: u32::from(lw.sliding),
                                 span: ring_len as u32,
@@ -2685,7 +2852,16 @@ impl MuseGlimmerGpuRunner {
                                 _p3: 0,
                             };
                             let off = writer.push(&attn_params)?;
-                            pass.set_pipeline(&shared.pipelines.attn);
+                            let attn_pipeline = if int8 {
+                                shared
+                                    .pipelines
+                                    .attn_i8
+                                    .as_ref()
+                                    .ok_or_else(|| gpu_err("missing int8 attention pipeline"))?
+                            } else {
+                                &shared.pipelines.attn
+                            };
+                            pass.set_pipeline(attn_pipeline);
                             pass.set_bind_group(0, kv_bg, &[off]);
                             pass.dispatch_workgroups(n_head as u32, 1, 1);
                         }
@@ -2997,6 +3173,24 @@ impl MuseGlimmerHybridRunner {
         gpu_layers: usize,
         vram_budget_mib: Option<u64>,
     ) -> Result<Self, EngineError> {
+        Self::new_with_kv_type(
+            gguf,
+            cfg,
+            capacity,
+            gpu_layers,
+            vram_budget_mib,
+            KvCacheType::F16,
+        )
+    }
+
+    pub fn new_with_kv_type(
+        gguf: Arc<GgufFile>,
+        cfg: MuseGlimmerConfig,
+        capacity: usize,
+        gpu_layers: usize,
+        vram_budget_mib: Option<u64>,
+        kv_type: KvCacheType,
+    ) -> Result<Self, EngineError> {
         if gpu_layers == 0 || gpu_layers >= cfg.n_layer {
             return Err(gpu_err(format!(
                 "hybrid GPU layer count {gpu_layers} must be in 1..{}",
@@ -3008,7 +3202,9 @@ impl MuseGlimmerHybridRunner {
         });
         let cpu =
             MuseGlimmerRunner::new_range(Arc::clone(&gguf), cfg.clone(), capacity, gpu_layers)?;
-        let shared = MuseGlimmerGpuShared::new(gguf, cfg, capacity, 1, gpu_layers, budget_mib)?;
+        let shared = MuseGlimmerGpuShared::new_with_kv_type(
+            gguf, cfg, capacity, 1, gpu_layers, budget_mib, kv_type,
+        )?;
         let gpu = shared.create_runner()?;
         Ok(Self { gpu, cpu, capacity })
     }
@@ -3083,7 +3279,11 @@ impl MuseGlimmerHybridRunner {
     }
 
     pub fn kv_type_label(&self) -> &'static str {
-        "f16 on the GPU, f32 on the CPU"
+        if self.gpu.kv_type() == KvCacheType::Int8 {
+            "int8 on the GPU, f32 on the CPU"
+        } else {
+            "f16 on the GPU, f32 on the CPU"
+        }
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -3268,6 +3468,7 @@ impl MuseGlimmerHybridRunner {
 // Engine integration helpers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_shared(
     gguf: Arc<GgufFile>,
     cfg: MuseGlimmerConfig,
@@ -3275,8 +3476,9 @@ pub(crate) fn create_shared(
     slots: usize,
     layers: usize,
     budget_mib: u64,
+    kv_type: KvCacheType,
 ) -> Result<Arc<MuseGlimmerGpuShared>, EngineError> {
-    MuseGlimmerGpuShared::new(gguf, cfg, capacity, slots, layers, budget_mib)
+    MuseGlimmerGpuShared::new_with_kv_type(gguf, cfg, capacity, slots, layers, budget_mib, kv_type)
 }
 
 pub(crate) fn shared_create_runner(

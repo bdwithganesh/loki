@@ -310,6 +310,19 @@ fn dedicated_option_validators_accept_defaults_and_reject_deferred_features() {
     let mut o2 = o.clone();
     o2.vram_budget_mib = Some(0);
     assert!(validate_qwen4exp_options(&o2).is_err());
+
+    // muse-glimmer: hybrid accepts budget and int8 KV; F32 KV rejects.
+    let mut o = base_cpu();
+    o.device = Device::Gpu;
+    o.gpu_layers = GpuLayers::All;
+    o.vram_budget_mib = Some(4096);
+    assert!(validate_muse_options(&o).is_ok());
+    let mut o2 = o.clone();
+    o2.kv_type = KvCacheType::Int8;
+    assert!(validate_muse_options(&o2).is_ok());
+    let mut o2 = o.clone();
+    o2.kv_type = KvCacheType::F32;
+    assert!(validate_muse_options(&o2).is_err());
 }
 
 #[test]

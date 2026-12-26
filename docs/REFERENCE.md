@@ -802,8 +802,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   (`crates/loki-engine/src/muse_glimmer/gpu.rs` + `shaders/muse_*.wgsl`, `--device gpu|auto`,
   `--gpu-layers N|auto|all`, `--vram-budget-mib`) executes token embedding, raw
   IQ4_XS/Q5_K/Q6_K/F32 dense GEMVs (Q/K/V and gate/up fused when storage types match), norms,
-  per-head QK norm, interleaved RoPE on sliding layers only, f32 full/sliding-ring GQA
-  attention, sigmoid gate, SwiGLU, post-norm residuals and (full GPU) final norm + untied Q6_K
+  per-head QK norm, interleaved RoPE on sliding layers only, f16 or packed int8 full/sliding-ring GQA
+  attention (`--kv-type int8`, per-head f32 absmax scales), sigmoid gate, SwiGLU, post-norm residuals and (full GPU) final norm + untied Q6_K
   head + softcap; a hybrid prefix hands the residual stream to `MuseGlimmerRunner` owning only
   tail-layer KV and the unchanged CPU tail/final head. The automatic planner accounts padded
   weights + aux + KV for all slots + per-slot scratch with 10% headroom (on a 16 GB card all
@@ -833,7 +833,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   passes of up to 256 tokens on the GPU and 128 on the processor. `loki serve` parses ATEM
   output into reasoning/content/tool calls, and `loki run` and `loki chat` into thoughts (stderr)
   and answer (stdout) unless `--raw` is given. With `--draft-model` the GPU guesses ahead with a DFlash-2
-  model ([docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). int8 KV and HF SafeTensors/PyTorch mapping are deferred.
+  model ([docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). `--kv-type int8` is supported on the GPU runner (the CPU runner and a hybrid run's CPU tail keep f32 KV; `--device auto` CPU fallback rejects int8); HF SafeTensors/PyTorch mapping remains deferred.
   Verification details, tiny-model HF parity, measured real-artifact timings and gated tests are
   in [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md) and
   [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md).
@@ -1921,9 +1921,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   SafeTensors/PyTorch `.bin`/HF directories for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/
   `muse-glimmer`, and canonical Qwen4 legacy v3 `.ninfer` containers, which `loki convert` supports
   too. Other legacy v3 containers, legacy GGML and ONNX files and split GGUF checkpoints without an
-  adapter are inspect-only with clear hints. For `qwen4exp`, paged KV, snapshots and video are
-  rejected at load (`--kv-type int8` is supported on the GPU runner only); for `muse-glimmer`,
-  paged KV, snapshots, int8 KV and video are rejected at load.
+  adapter are inspect-only with clear hints. For `qwen4exp` and `muse-glimmer`, paged KV,
+  snapshots and video are rejected at load (`--kv-type int8` is supported on the GPU runner
+  only; their CPU runners keep f32 KV).
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);

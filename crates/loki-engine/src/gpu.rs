@@ -701,6 +701,7 @@ fn kv_offset() -> u32 { return state.kv_off / 2u; }
 ",
     ring: false,
     splits: gpu_attention::SPLITS,
+    int8: false,
 };
 
 #[derive(Clone, Copy)]

@@ -15,6 +15,7 @@ use crate::gpu_layers::{
     gated, norm, shader, steps_module, Matrix, Products, Region, Regions, SharedAttention,
     StepParams, Steps, FEW_TO,
 };
+use crate::gpu_layers::{ATTENTION, ATTENTION_I8};
 
 /// Tokens per pass.
 pub(super) const TOKENS: usize = 256;
@@ -131,6 +132,7 @@ impl GpuMatrix {
 impl PromptPass {
     pub(super) fn new(shared: &MuseGlimmerGpuShared, tokens: usize) -> Result<Self, EngineError> {
         let (cfg, device) = (&shared.cfg, &shared.device);
+        let int8 = shared.kv_type == KvCacheType::Int8;
         let group = cfg.n_head / cfg.n_head_kv;
         let limits = device.limits();
         let matrices = || {
@@ -179,15 +181,22 @@ impl PromptPass {
         let steps = steps_module(device);
         let step = |entry: &str| make_pipeline(device, &layout, entry, &steps, entry);
         let batch = gpu_attention::QUERIES / group;
-        let attend = gpu_attention::source(cfg.head_dim, group, batch, ATTENTION);
+        let attend_bindings = if int8 { ATTENTION_I8 } else { ATTENTION };
+        let attend = gpu_attention::source(cfg.head_dim, group, batch, attend_bindings);
         let attend = shader(device, "muse-attention", &attend);
         let kernels = Kernels {
             norm: step("norm"),
             add_norm: step("add_norm"),
             rope: step("rope"),
-            store: step("store"),
+            store: step(if int8 { "store_i8" } else { "store" }),
             attend: make_pipeline(device, &layout, "muse-attention", &attend, "attend"),
-            attend_few: SharedAttention::new(device, &layout, cfg.head_dim, group),
+            attend_few: SharedAttention::new_with_kv_type(
+                device,
+                &layout,
+                cfg.head_dim,
+                group,
+                int8,
+            ),
             sigmoid_gate: step("sigmoid_gate"),
             silu_gate: step("silu_gate"),
             bend: step("bend"),
@@ -438,12 +447,27 @@ impl PromptPass {
             }
         }
         let kv_dim = cfg.kv_dim();
-        let store = StepParams {
-            start: start as u32,
-            span: rows as u32,
-            ..gated(k, v, k, kv_dim)
-        };
-        steps.run(&kernels.store, cache, &store, kv_dim.div_ceil(256))?;
+        if shared.kv_type == KvCacheType::Int8 {
+            let store = StepParams {
+                start: start as u32,
+                span: rows as u32,
+                vectors: (cfg.head_dim / 4) as u32,
+                ..gated(k, v, k, kv_dim)
+            };
+            steps.dispatch(
+                &kernels.store,
+                cache,
+                &store,
+                (cfg.n_head_kv as u32, steps.tokens as u32, 1),
+            )?;
+        } else {
+            let store = StepParams {
+                start: start as u32,
+                span: rows as u32,
+                ..gated(k, v, k, kv_dim)
+            };
+            steps.run(&kernels.store, cache, &store, kv_dim.div_ceil(256))?;
+        }
         self.encode_attention(
             steps,
             shared,
@@ -504,13 +528,18 @@ impl PromptPass {
         } else {
             u32::MAX as usize
         };
+        let int8 = shared.kv_type == KvCacheType::Int8;
         let attention = AttendParams {
             q: q.at,
             out: out.at,
             keys: 0,
             values: (cfg.kv_dim() / 4) as u32,
             kv_heads: cfg.n_head_kv as u32,
-            kv_step: (cfg.kv_dim() / 2) as u32,
+            kv_step: if int8 {
+                (cfg.kv_dim() / 2 + 2 * cfg.n_head_kv) as u32
+            } else {
+                (cfg.kv_dim() / 2) as u32
+            },
             scale: 1.0 / (cfg.head_dim as f32).sqrt(),
             parts: self.places.parts.at,
             span: rows as u32,
