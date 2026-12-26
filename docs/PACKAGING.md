@@ -307,8 +307,8 @@ about a program from the internet that they do not know.
 | Artifact | Files | PATH | Uninstall |
 |---|---|---|---|
 | Portable ZIP | Extract to any folder: `loki.exe`, `loki.ico`, `README.md`, `LICENSE`, `docs\PACKAGING.md` | Not modified; add the folder to `PATH` yourself if you want `loki` on `PATH` | Delete the extracted folder |
-| MSI (`loki.wxs`) | `C:\Program Files\Loki\{loki.exe, README.md, LICENSE, docs\PACKAGING.md}`, with `loki.ico` embedded as the package/ARP icon and beside `loki.exe`, Start menu shortcut `Loki` with the Loki icon | `Environment` element appends `[INSTALLFOLDER]` (`Part="last"`, `Action="set"`, `System="yes"`, `Permanent="no"`) to the **machine** `PATH`; Windows Installer removes the entry on uninstall | Settings → Apps → Loki, or `msiexec /x dist\loki-0.1.0-x64.msi` (or `/x {ProductCode}`) |
-| NSIS (`loki.nsi`) | Same layout plus `uninstall.exe`; installer/uninstaller icons from `loki.ico`; Start menu shortcut `Loki` | Machine `PATH` (HKLM): `EnVar::AddValue` when the EnVar plugin was present at compile time, otherwise PowerShell `[Environment]::SetEnvironmentVariable('Path', ..., 'Machine')` via `nsExec`; change broadcast with `WM_SETTINGCHANGE`. Removed on uninstall (both paths) | Settings → Apps → Loki, or run `"C:\Program Files\Loki\uninstall.exe"` (silent: `/S`) |
+| MSI (`loki.wxs`) | `C:\Program Files\Loki\{loki.exe, loki.ico, docs\{README.md, LICENSE, PACKAGING.md}}`; `loki.ico` is the package/ARP icon; Start menu shortcut `Loki` with the Loki icon | `Environment` element appends `[INSTALLFOLDER]` (`Part="last"`, `Action="set"`, `System="yes"`, `Permanent="no"`) to the **machine** `PATH`; Windows Installer removes the entry on uninstall | Settings → Apps → Loki, or `msiexec /x dist\loki-0.1.0-x64.msi` (or `/x {ProductCode}`) |
+| NSIS (`loki.nsi`) | `C:\Program Files\Loki\{loki.exe, loki.ico, README.md, LICENSE, docs\PACKAGING.md, uninstall.exe}`; installer/uninstaller icons from `loki.ico`; Start menu shortcut `Loki` with the Loki icon | Machine `PATH` (HKLM): `EnVar::AddValue` when the EnVar plugin was present at compile time, otherwise PowerShell `[Environment]::SetEnvironmentVariable('Path', ..., 'Machine')` via `nsExec`; change broadcast with `WM_SETTINGCHANGE`. Removed on uninstall (both paths) | Settings → Apps → Loki, or run `"C:\Program Files\Loki\uninstall.exe"` (silent: `/S`) |
 
 Windows notes:
 
@@ -483,83 +483,82 @@ Produced today: `<artifact>.sha256` files (integrity, not authenticity). For sig
 
 ## Honest verification status
 
-Last updated: 2026-12-20, Windows 11 x86_64, Rust 1.100.1 `x86_64-pc-windows-gnu`, branch
-`feat/installers` from master `4f34a51`.
+Last updated: 2026-12-26, Windows 11 x86_64, Rust 1.100.1 `x86_64-pc-windows-gnu` (local) and
+GitHub Actions run [`51924822735`](https://github.com/bdwithganesh/loki/actions/runs/51924822735)
+(`workflow_dispatch` on `master` `906a79b`, branch run so `publish` was skipped).
 
-**What was actually built and verified here**
+**What was actually built and verified**
 
-- **Windows portable ZIP — built and smoke-tested.** `packaging/windows/build-windows.ps1` was run
-  under Windows PowerShell 5.1 (`powershell.exe -NoProfile -ExecutionPolicy Bypass -File ...`)
-  using the existing master-built release binary `E:\loki\target\release\loki.exe` (master `4f34a51`;
-  this branch changes no Rust code, and the worktree has no separately built release binary).
-  The script auto-detected the host triple `x86_64-pc-windows-gnu` from `rustc -vV` and produced
-  `dist/loki-0.1.0-x86_64-pc-windows-gnu.zip` (~6.6 MB) with four entries under
-  `loki-0.1.0-x86_64-pc-windows-gnu/`: `loki.exe`, `README.md`, `LICENSE`, `docs/PACKAGING.md`.
-  Its `.sha256` file was compared against `Get-FileHash`/`sha256sum -c`; the archive was
-  independently listed (`tar -tf`), extracted to a temp directory, and the extracted `loki.exe`
-  was run with `--version` (`loki 0.1.0`) and `--help` (exit 0, `Usage:` present). Because this
-  document is bundled in the ZIP, the ZIP's hash changes whenever this file is edited — the
-  authoritative checksum is always the generated `dist/...zip.sha256`.
-- **Missing-packager paths.** With WiX and NSIS absent, a plain run printed clear
-  `[skip] MSI skipped: ...` / `[skip] NSIS installer skipped: ...` lines; passing `-Msi -Nsis`
-  printed `WARNING: MSI skipped ...` / `WARNING: NSIS installer skipped ...` and still exited 0
-  with the ZIP built; `-Msi -Strict` exited with code 1 and a clear `ERROR:` line, as designed.
-- **`build-windows.ps1` syntax.** Parsed with
-  `[System.Management.Automation.Language.Parser]::ParseFile(...)`: 0 errors.
-- **`loki.wxs`.** Well-formed XML (parsed with .NET `XmlDocument`), reviewed against the WiX
-  v4/v5/v6 `wix.xsd` element/attribute definitions (`Package`, `MajorUpgrade`, `MediaTemplate`,
-  `StandardDirectory`, `Environment`, `Shortcut`, `RemoveFolder`, `RegistryValue`, `File`,
-  `Feature`, `Property`, `SummaryInformation`). **Not compiled**, because WiX is not installed
-  here.
-- **`loki.nsi`.** Statically reviewed only. **Not compiled**, because `makensis` is not installed
-  here; neither the EnVar branch nor the PowerShell fallback has been executed.
-- **Linux `build-linux.sh`.** `bash -n` passes. As a partial mechanics check the script was also
-  dry-run under Git Bash (Windows/MSYS) against the Windows binary with a temp output directory:
-  it produced `loki-0.1.0-linux-amd64.tar.gz` + `.sha256` (tar listing correct), skipped the
-  smoke test (non-Linux host), and printed the expected `dpkg-deb not found` / `rpmbuild not
-  found` skip lines. That dry run is **not** a Linux build: the tarball contained the Windows
-  binary and was discarded. `deb-control` and `loki.spec` have **not** been validated by
-  `dpkg-deb`/`rpmbuild`; **no `.deb` or `.rpm` has been built or installed**.
-- **macOS `build-macos.sh`.** `bash -n` passes; running it on Windows/Git Bash exits 1 with the
-  intended "must run on macOS (Darwin)" message. **Not executed on macOS**; `pkgbuild`, `hdiutil`,
-  `codesign`, `notarytool`/`stapler` flows are untested, and **no `.pkg` or `.dmg` has been built**.
-- **CI workflow.** `.github/workflows/release.yml` parses with PyYAML (`yaml.safe_load`); it has
-  **not been run on GitHub Actions**, so runner labels (`macos-15-intel`), best-effort tool
-  installs (`dotnet tool install --global wix`, `choco install nsis`, `apt-get install rpm`) and
-  artifact uploads are unverified in CI.
-- **Rust workspace.** No Rust source, Cargo manifest or test files were changed.
-  `cargo check --workspace` exited 0 and `cargo fmt --all -- --check` exited 0 on this branch
-  (run with the local Rust GNU toolchain plus the WinLibs MinGW `bin` directory on `PATH` so
-  `-sys` build scripts can find `gcc.exe`). The existing test suite is unaffected by packaging
-  files (full `cargo test` was not re-run because no Rust code changed).
+- **Rust workspace and icon embedding.** `scripts/check.sh` passed every step (format, page JS
+  syntax, release workspace test build, crates, engine lib and every engine integration suite,
+  including the new Muse-Glimmer int8 tests and the favicon change). `cargo build --release
+  --locked -p loki-cli` built the release binary with `crates/loki-cli/build.rs`: `windres`
+  embedded `assets/loki.ico` and `[System.Drawing.Icon]::ExtractAssociatedIcon(loki.exe)` returned
+  a 32x32 icon; the CI MSVC artifact also reports a 32x32 icon.
+- **Windows installers (local).** `packaging/windows/build-windows.ps1 -Msi -Nsis -Strict
+  -TargetTriple x86_64-pc-windows-gnu` ran under Windows PowerShell 5.1 with WiX Toolset **5.0.2**
+  and NSIS **3.13** and produced the portable ZIP (`loki.exe`, `loki.ico`, `README.md`,
+  `LICENSE`, `docs/PACKAGING.md`), `loki-0.1.0-x64.msi` and `loki-0.1.0-x64-setup.exe`, each with
+  its `.sha256`. The ZIP passed its listing/extraction/`--version`/`--help` smoke test. An MSI
+  administrative extract (`msiexec /a`) exited 0 and showed `PFiles64\Loki\{loki.exe, loki.ico,
+  docs\{LICENSE, PACKAGING.md, README.md}}`; `7z l` on the NSIS installer showed the same files
+  plus `uninstall.exe`.
+- **Windows installers (CI, ephemeral `windows-latest` runner).** WiX 5 (`dotnet tool install
+  --global wix --version "5.*"`) and NSIS (`choco install nsis`) built the same three artifacts
+  with the MSVC static-CRT binary. The workflow then installed the MSI silently, ran
+  `C:\Program Files\Loki\loki.exe --version`, uninstalled it, installed the NSIS setup
+  silently, ran `loki.exe --version`, ran `uninstall.exe /S` ? all succeeded. The downloaded MSVC
+  ZIP was re-checked locally (`loki 0.1.0`, embedded icon present).
+- **Linux packages (CI, `ubuntu-22.04` and `ubuntu-22.04-arm`).** `build-linux.sh --strict` built
+  the portable `.tar.gz`, `.deb`, `.rpm` (with `rpmbuild` from the `rpm` package) and `.AppImage`
+  (with the `appimagetool` continuous release, `APPIMAGE_EXTRACT_AND_RUN=1`) for both `amd64` and
+  `arm64`. The workflow installed the `.deb` with `dpkg -i`, ran `loki --version`,
+  `desktop-file-validate /usr/share/applications/loki.desktop`, checked the 256 px PNG and
+  scalable SVG icons, checked the RPM file list for the desktop entry and 256 px icon, ran the
+  AppImage with `--version`, and ran the packaged binary smoke tests (doctor + SmolLM2 France
+  answer on cpu/auto + bench). The downloaded artifacts were also inspected locally (deb and
+  AppImage are valid archives; all six files per architecture are present).
+- **macOS packages (CI, `macos-latest` arm64 and `macos-15-intel`).** `build-macos.sh` produced
+  the portable `.tar.gz` (with `Loki.icns`), component `.pkg` and `.dmg` on both architectures,
+  and the extracted packaged binary passed the same doctor/SmolLM2/bench smoke tests. The `.pkg`
+  and `.dmg` install flows themselves were not executed on a macOS runner (only built and checked
+  by the script's `pkgutil`/`hdiutil verify` steps), and signing/notarization hooks were not
+  exercised.
+- **Icon assets.** `assets/icon.svg`, rendered PNGs 16?1024 px, `assets/loki.ico` (7 sizes, 32-bit
+  DIB entries), `assets/loki.icns` (11 PNG chunks) and `assets/loki.rc` are checked in;
+  `scripts/make_icons.py` rebuilds the 128 px PNG from the 512 render, the ICO and the ICNS. PNG
+  dimensions/alpha and ICO/ICNS directories were verified with Python.
+- **Script syntax and stubbed flow.** `bash -n` passes for `packaging/linux/build-linux.sh` and
+  `packaging/macos/build-macos.sh`; `loki.wxs` parses as XML; the release workflow parses as YAML.
+  Before the CI run, the Linux script flow was exercised under Git Bash with stub `dpkg-deb`,
+  `rpmbuild` and `appimagetool` helpers (staging, checksum and tar checks only; those stub outputs
+  were discarded and are superseded by the real CI artifacts above).
 
-**What is NOT built or tested here (summary)**
+**Not verified / still open**
 
 | Item | Status |
 |---|---|
-| Windows MSI (`loki.wxs`) | Not compiled, not installed/tested (no WiX) |
-| Windows NSIS installer (`loki.nsi`) | Not compiled, not installed/tested (no `makensis`) |
-| Linux `.deb` | Built, installed and run by the release workflow |
-| Linux `.rpm` | Not built, not installed/tested (no `rpmbuild`, no Linux host) |
-| macOS `.pkg` / `.dmg` | Not built, not installed/tested (no macOS host) |
-| Code signing / notarization (all OSes) | Hooks/docs only; never executed |
-| winget, Homebrew, AppImage, Inno Setup | Not implemented |
+| Windows MSI / NSIS install, PATH update, upgrade and uninstall | Built and install/uninstall exercised in CI; upgrade and the EnVar-plugin PATH branch were not separately exercised (stock runner uses the PowerShell fallback) |
+| Linux `.deb` install + contents + desktop validation | Built and verified in CI on x64 and arm64 |
+| Linux `.rpm` | Built in CI; file list validated with `rpm -qpl`; not installed into an RPM-based distro |
+| Linux AppImage | Built and `--version`-smoke-tested in CI on x64 and arm64 |
+| macOS `.tar.gz` / `.pkg` / `.dmg` | Built in CI on arm64 and x64; extracted tar binary smoke-tested; `.pkg` install and `.dmg` mount/install not exercised |
+| Code signing / notarization (all OSes) | Hooks/docs only; never executed (no certificates/secrets configured) |
+| winget manifest, Homebrew formula, Inno Setup, MSI UI, universal macOS binary | Not implemented |
 
 ## Limitations and follow-ups
 
-- Build MSI/NSIS on a Windows machine with WiX v4+ / NSIS 3.x (or run the CI workflow) and test
-  install, PATH update, upgrade and uninstall — including the NSIS EnVar and PowerShell PATH paths.
-- Run the Linux and macOS jobs on real runners (or locally on those OSes) and test install/
-  uninstall of `.deb`, `.rpm`, `.pkg`, `.dmg`; validate `deb-control` with `lintian` and
-  `loki.spec` with `rpmlint`; consider building Linux binaries on the oldest supported distro for
-  broader glibc compatibility.
+- Exercise the macOS `.pkg`/`.dmg` install/uninstall path (`sudo installer -pkg ... -target /`,
+  `hdiutil attach`, `pkgutil --forget`) and an RPM install on Fedora/RHEL/AlmaLinux in CI; validate
+  `deb-control` with `lintian` and `loki.spec` with `rpmlint`; test a real upgrade (older MSI or
+  NSIS version to newer) and the NSIS EnVar plugin path.
 - Add real signing infrastructure: Authenticode/signtool in the Windows job, Apple Developer ID
   certificate import + notarytool credentials (secrets) in the macOS job, GPG keys for Linux
   packages/repos. Wire those only through CI secrets; never commit keys.
-- Deferred optional formats: winget manifest, Homebrew formula, AppImage (an AppDir with
-  `AppRun`/`loki.desktop` built via `appimagetool` could reuse the staged binary), Inno Setup
-  (`loki.iss`), universal macOS binaries, MSI UI.
-- Pin GitHub Actions to commit SHAs.
+- Deferred optional formats: winget manifest, Homebrew formula, Inno Setup (`loki.iss`), MSI UI,
+  universal macOS binaries.
+- Pin GitHub Actions to commit SHAs (WiX is already pinned to v5 because v7 requires an
+  interactive OSMF EULA).
 - `Maintainer:` in `deb-control` and the RPM changelog use the placeholder
   `Loki Contributors <loki-infer@users.noreply.github.com>`; replace with real maintainer contact
   details before public distribution.
