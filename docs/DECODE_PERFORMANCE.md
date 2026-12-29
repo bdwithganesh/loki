@@ -75,7 +75,10 @@ ten times as slow; they have a program of their own, [loki-big-moe](https://gith
 
 Speculative decoding gets around the bound. Qwen4 reads two tokens in one pass, which share all
 weights except the routed experts. Muse-Glimmer has no experts, so a pass over a whole block of
-guesses costs little more than one over a single token.
+guesses costs little more than one over a single token: 26 ms for one, 28 ms for 16 and 41 ms for 32,
+with a file of 12.6 GB and the matrix units of the GPU. The block may hold the guesses of several
+conversations, which is why four agents get 317 tokens per second together. A single story, which is
+hard to guess, stays at about 60.
 
 ## What the engine does
 

@@ -42,11 +42,10 @@ No Python, no CUDA toolkit, no cloud: one program in Rust.
 
 ## Start
 
-Download a prebuilt binary or native installer from
-[Releases](https://github.com/bdwithganesh/loki/releases) (Windows x64 ZIP, MSI and NSIS setup;
-Linux x64/ARM64 `.tar.gz`, `.deb`, `.rpm` and AppImage; macOS Apple Silicon and Intel `.tar.gz`,
-`.pkg` and `.dmg`; with `SHA256SUMS`), or install from source with [Rust](https://rustup.rs) 1.89
-or newer:
+Download a prebuilt binary from
+[Releases](https://github.com/bdwithganesh/loki/releases) (Windows x64 ZIP; Linux x64 and ARM64
+`.tar.gz` and `.deb`; macOS Apple Silicon and Intel `.tar.gz`; with `SHA256SUMS`), or install from
+source with [Rust](https://rustup.rs) 1.89 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/bdwithganesh/loki loki-cli
@@ -70,7 +69,7 @@ rule of thumb:
 |---|---|---:|
 | Any, to try it out | `qwen3-0.6b` | 0.4 GB |
 | 8 GB of memory, or a card with 4 GB and more | `Qwen/Qwen3-8B-GGUF:Q4_K_M` | 5 GB |
-| A card with 16 GB | a GGUF of Muse-Glimmer 1.5 30B | 15 GB |
+| A card with 16 GB | a GGUF of Muse-Glimmer 1.5 30B | 13–15 GB |
 | A card with 16 GB and 64 GB of memory | a GGUF of Qwen4-35B-A3B in Q4_K_M | 39 GB |
 
 A model is a file, a folder, a Hugging Face repository like `owner/name:Q4_K_M`, or a name from
@@ -188,7 +187,7 @@ tested; [`docs/CODING_TOOLS.md`](docs/CODING_TOOLS.md) lists them.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
-  <img src="assets/speed-light.svg" alt="Answer speed in tokens per second: Qwen3-0.6B 534, Qwen4-35B-A3B 162, Qwen3-8B 104, Muse-Glimmer 1.5 30B 42" width="860">
+  <img src="assets/speed-light.svg" alt="Answer speed in tokens per second: Qwen3-0.6B 534, Qwen4-35B-A3B 162, Qwen3-8B 104, Muse-Glimmer 1.5 30B 67" width="860">
 </picture>
 
 Measured with `loki bench --prompt-tokens 1500 --max-tokens 200` (median of several runs) and default
@@ -204,11 +203,12 @@ what it has read, so the next message starts within a fraction of a second.
 | Qwen2.5-0.5B Q4_K_M | 0.5 GB | GPU | 14,600 | 622 |
 | Qwen3-0.6B Q4_K_M | 0.4 GB | GPU | 12,300 | 534 |
 | Qwen3-8B Q4_K_M | 5 GB | GPU | 1,157 | 104 |
-| Muse-Glimmer 1.5 30B, with its draft model | 16 GB | GPU | 331 | 42 |
+| Muse-Glimmer 1.5 30B IQ3_XXS, with its draft model | 14 GB | GPU | 917 | 67 |
 | Qwen4-35B-A3B Q4_K_M | 39 GB | GPU + RAM | 1,157 | 162 |
 
 This text is a story, which is hard to guess ahead. Over seven kinds of text, code and JSON among them,
-Qwen4 writes 180 tokens per second on average and Muse-Glimmer 65.
+Qwen4 writes 180 tokens per second on average and Muse-Glimmer 131. Four agents that think hard get 317
+together from Muse-Glimmer. Its numbers are those of the current source; version 0.1.0 is slower with it.
 
 </details>
 
@@ -248,7 +248,7 @@ Linux (x64 and ARM64, on the processor) and on macOS (Apple silicon, on its GPU)
 | Llama, Mistral, Qwen2, Qwen2.5, Qwen3 | dense, every size | | multi-request GPU batching |
 | Mixtral, Qwen3-MoE | MoE, every size | | quantized weights on GPU or hybrid |
 | Qwen4-35B-A3B | MoE (35B) | yes | GPU image encoder (~2 s first token on 1280×720), built-in next-token prediction |
-| Muse-Glimmer 1.5 30B | dense (30B) | yes | GPU image encoder, automatic DFlash-2 draft model (`65 tok/s` server mean vs `37` without) |
+| Muse-Glimmer 1.5 30B | dense (30B) | yes | GPU image encoder, automatic DFlash-2 draft model (131 tokens/s on average, 39 without), several agents share its steps |
 
 **Models of 150 GB and more** have a program of their own,
 [loki-big-moe](https://github.com/bdwithganesh/loki-big-moe): GLM-5.3-Flash, MiMo-V2.6-Flash, MiniMax-M3.1-Flash and DeepSeek-V4.1-Flash,
@@ -355,7 +355,8 @@ an RTX 4080. [`docs/LOW_MEMORY.md`](docs/LOW_MEMORY.md) has settings for compute
 <summary><b>Can several agents work at the same time?</b></summary>
 
 Yes. With `--slots 20` an 8B model on a 16 GB card wrote 437 tokens per second for twenty agents
-together, and 107 for one alone. Large models take turns.
+together, and 107 for one alone. Muse-Glimmer 30B wrote 317 for four agents with the effort `xhigh`, and
+124 for one. Models with experts take turns.
 </details>
 
 <details>

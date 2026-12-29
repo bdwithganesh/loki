@@ -110,7 +110,8 @@ knowledge.
 
 On the page, *Agents* turns every line of a list into an agent of its own. Standard models on a
 GPU (Llama, Mistral, Qwen2 and Qwen3 without experts) share every step, so twenty agents
-together get several times the speed of one. Other models answer in turn.
+together get several times the speed of one. Muse-Glimmer shares its steps between up to eight.
+Models with experts answer in turn.
 
 ```sh
 loki serve Qwen/Qwen3-8B-GGUF:Q4_K_M --slots 20 --open

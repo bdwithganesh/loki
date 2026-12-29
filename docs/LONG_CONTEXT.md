@@ -42,7 +42,7 @@ question for this number at the end. Measured on a Ryzen 9 7950X with an RTX 408
 |---|---|---|---|
 | Qwen4-35B-A3B Q4_K_M | 128,372 | 242 tokens/s, before long passes | yes |
 | Qwen4-35B-A3B Q4_K_M | 103,694 | 1,156 tokens/s | yes, two facts and one entry |
-| Muse-Glimmer 1.5 30B | 28,470 | 255 tokens/s | yes |
+| Muse-Glimmer 1.5 30B | 28,470 | 255 tokens/s, in version 0.1.0 | yes |
 
 Longer prompts than these have not been tried with these models.
 

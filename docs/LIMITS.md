@@ -28,6 +28,8 @@ multiple of 256.
 - Loki uses one GPU. Several cards are not combined.
 - One request with a model that does not fit onto the GPU uses the whole computer. Further
   requests take turns with it.
+- The matrix units of the GPU (`VK_KHR_cooperative_matrix`) are used by Muse-Glimmer only, and have been
+  tested on an NVIDIA RTX 4080 only. Other GPUs, and `LOKI_GPU_CORES=0`, take the usual kernels.
 - When Muse-Glimmer is divided, GPU and processor take turns, also while they read a prompt.
   With all of it on the GPU (15 GB of video memory) it is several times as fast.
 
@@ -39,10 +41,13 @@ Their CPU runners keep an f32 KV cache and reject `--kv-type int8`; both accept 
 GPU runner (for an explicit Muse-Glimmer hybrid prefix, the GPU layers are int8 and the CPU
 tail stays f32).
 
+On the GPU, up to eight conversations with Muse-Glimmer share each pass. Qwen4 answers one after the
+other.
+
 | Model | Notes |
 |---|---|
 | Qwen4-35B-A3B | next-token prediction and repetition of the prompt speed up the GPU engine. `--gpu-layers` takes all layers or none; `--kv-type int8` halves the sparse KV cache on the GPU |
-| Muse-Glimmer 1.5 30B | on the GPU, matrices in F32, IQ4_XS, Q5_K and Q6_K; other types run on the processor. `--kv-type int8` shrinks each GPU KV row from 1,024 to 528 bytes (K/V plus scales). A DFlash-2 draft model needs the whole model on the GPU, and leaves room for one conversation at a time on 16 GB |
+| Muse-Glimmer 1.5 30B | on the GPU, matrices in F32 and in the quantized types that standard models may have there, also mixed; other types run on the processor. `--kv-type int8` shrinks each GPU KV row from 1,024 to 528 bytes (K/V plus scales). A DFlash-2 draft model needs the whole model on the GPU |
 
 A draft model in GGUF of the same kind works for them on the processor only.
 
@@ -84,8 +89,8 @@ way this program works. They have their own:
   computers.
 - The cache needs the same model file, the same settings and the same beginning of the text. A tool
   that puts the time or a random number near the beginning gets little from it.
-- Agents answer in batches with Llama, Mistral, Qwen2 and Qwen3 on a GPU. The larger models work for
-  several agents in turn.
+- Agents answer in batches with Llama, Mistral, Qwen2, Qwen3 and Muse-Glimmer if the whole model is on
+  the GPU. Models with experts work for several agents in turn.
 
 ## Same input, same output?
 

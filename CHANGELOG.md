@@ -1,5 +1,29 @@
 # Changelog
 
+## Not released yet
+
+### Muse-Glimmer 1.5 30B
+
+- Several conversations share one pass of the GPU, and one pass of the draft model. On an RTX 4080 four
+  agents that think with the effort `xhigh` write 317 tokens per second together, and one alone 124.
+  They took turns before.
+- The matrix units of the GPU (`VK_KHR_cooperative_matrix`) do the products of the model and of its draft
+  model where the Vulkan driver offers them. Tested on an NVIDIA card only. `LOKI_GPU_CORES=0` goes
+  without them.
+- The GPU makes a short list of the likely tokens, so that the processor does not go through all
+  202,048 of them for every token.
+- More types of matrices on the GPU, also mixed in one file.
+- Prompts are read in parts beside the answers that are being written, one after the other, much shorter
+  ones first. A context that grows stays in the video memory while there is room.
+
+### All models
+
+- Tokens are chosen at random in another way, with the same probabilities. A draft model that uses the
+  same random numbers is right more often. **The same `seed` gives another text than in 0.1.0.**
+- `--kv-type int8` for the caches of Qwen4 and Muse-Glimmer on the GPU.
+- A file that claims more blocks than it has tensors is an error instead of a very large allocation.
+- Icons, and scripts for native installers.
+
 ## 0.1.0
 
 The first release.

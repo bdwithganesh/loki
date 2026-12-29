@@ -16,8 +16,8 @@ bit-identical to the previous release.
 
 ## Guessing ahead with a draft model
 
-Every token needs all 14.5 GB of the weights, so the card cannot write more than about 49 tokens per
-second one by one. A DFlash-2 model guesses a block of tokens in one pass over its few layers, and the
+Every token needs nearly all weights, 14.5 GB in IQ4_XS, so the card cannot write more than about 49
+tokens per second one by one. A DFlash-2 model guesses a block of tokens in one pass over its few layers, and the
 large model checks the whole block in one pass, for little more than the price of one token. It reads
 the hidden states of the large one, uses its output matrix, and never changes an answer: guesses that
 differ from what the large model would have chosen are thrown away, for sampled requests as well.
@@ -26,21 +26,64 @@ Loki takes a DFlash-2 GGUF that lies beside the model file, or the one named wit
 `--speculative off` goes without it. Tested with `DFlash2-Muse-Glimmer-1.5-30B-LowVRAM-L3.gguf`
 (0.9 GB) from [ARRANCORE/DFlash2-Muse-Glimmer-1.5-30B-LowVRAM](https://huggingface.co/ARRANCORE/DFlash2-Muse-Glimmer-1.5-30B-LowVRAM).
 
-Tokens per second on an RTX 4080 16 GB, for 300 tokens over the server:
+Tokens per second on an RTX 4080 16 GB, for 300 tokens over the server, one request at a time, with a
+file in IQ3_XXS (12.6 GB, 30 December 2026):
 
 | | Code | Story | Explanation | Mathematics | JSON | Hindi | Rewriting | Mean |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| With the draft model | 66 | 38 | 46 | 72 | 85 | 52 | 96 | 65 |
-| Without | | | | | | | | 37 |
+| With the draft model | 151 | 61 | 83 | 158 | 184 | 71 | 207 | 131 |
+| The same without matrix units | 82 | 47 | 57 | 91 | 98 | 52 | 98 | 75 |
+| Without the draft model | 38 | 40 | 40 | 40 | 39 | 39 | 40 | 39 |
+
+Version 0.1.0 reached 65 on average with a file in IQ4_XS (15.2 GB). It could not put this one on the
+GPU.
 
 - It needs the whole large model on the GPU. If layers run on the processor, Loki says so and
   goes on without guesses.
-- It takes the memory of about two conversations: with it there is one at a time on 16 GB, without it
-  three.
+- How many tokens it guesses follows from how likely they are to be right and from what a pass costs.
+- If answers are chosen at random, the guesses are chosen with the same random numbers. That does not
+  change the probabilities, and the two models agree more often.
 - Without a draft model, text that repeats an earlier passage is copied ahead and checked in the same
   way.
 
 The code is in `gpu_draft.rs` and `lookahead.rs`.
+
+## Several conversations in one pass
+
+A pass over 16 tokens takes 28 ms and one over a single token 26, so conversations at the same time
+share their passes, up to eight of them. Each one hands over its tokens, and one thread runs a pass for
+all; the draft model does the same with its guesses. What a conversation gets does not depend on the
+others: with `temperature` 0 four agents give the same answers together as alone.
+
+Tokens per second on the RTX 4080, 600 tokens each, for tasks about programs and one calculation:
+
+| Agents | Effort `xhigh`, `temperature` 0.7 | Effort `xhigh`, `temperature` 0 |
+|---:|---:|---:|
+| 1 | 124 | 101 |
+| 4, together | 317 | 290 |
+| 4, each | 79–91 | 73–94 |
+
+- `loki serve` takes six conversations on 16 GB with this file; others wait. Eight that were started
+  at the same time, with the effort `low`, wrote 358 tokens per second together.
+- Prompts are read one after the other, 256 tokens in a pass. A later one goes first if it is much
+  shorter, such as the result of a tool in a conversation that is already known. Beside answers that are
+  being written the parts are 128 long, so those go on, at about 15 tokens per second each.
+- Four agents that came at the same time with prompts of 1,900 to 2,500 tokens got their first token after
+  4, 7, 10 and 14 seconds. Their second turn began within a second, also while other prompts were read.
+  With 6,000 to 7,400 tokens it was 9, 19, 30 and 42 seconds, and up to 2.3 for the second turn.
+
+The code is in `muse_glimmer/gpu/rounds.rs` and `meeting.rs`.
+
+## Matrix units
+
+Newer GPUs have units that multiply small matrices. Loki uses them through the Vulkan extension
+[`VK_KHR_cooperative_matrix`](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_cooperative_matrix.html)
+if the driver offers them for half floats, and if they fit all matrices of the model. The shading language
+of WebGPU does not have them, so these kernels are written in GLSL and lie in `shaders/cores` as SPIR-V.
+They read the weights as they are in the file.
+
+They have been tested on an NVIDIA RTX 4080 only. `LOKI_GPU_CORES=0` goes without them. The inputs are
+rounded to half floats, so the logits differ a little from those of the other kernels.
 
 ## Coverage (what runs where)
 
@@ -48,7 +91,7 @@ The code is in `gpu_draft.rs` and `lookahead.rs`.
 |---|---|---|---|
 | Token embedding lookup + weightless RMSNorm | - | Yes | One row per token is dequantized and normalized on the CPU and uploaded, which saves ~0.7 GiB of VRAM |
 | Centered pre-attention / post-attention / FFN / post-FFN RMSNorm | Yes | Tail | Stored `1+w` gains uploaded as f32 aux; eps 1e-5 / post eps 1e-8 |
-| Q/K/V projections | Yes | Tail | Raw IQ4_XS/Q5_K/Q6_K/F32 dense GEMV (`muse_gemv.wgsl`); Q/K/V are fused into one buffer/dispatch when they share storage type/stride, otherwise three dispatches |
+| Q/K/V projections | Yes | Tail | Raw dense GEMV (`muse_gemv.wgsl`), or products on matrix units (`shaders/cores`); Q/K/V are fused into one buffer/dispatch when they share storage type/stride, otherwise three dispatches |
 | Per-head QK RMSNorm (3.87 / 1.0 gains) | Yes | Tail | `muse_qk_norm.wgsl`, one workgroup per head |
 | Interleaved RoPE (sliding layers) / NoPE (full layers) | Yes | Tail | `muse_rope.wgsl` only for sliding layers; full NoPE layers skip it |
 | KV store (f16 full tables + bounded sliding rings; optional packed int8) | Yes | Tail | `muse_kv_store.wgsl`: `main` stores half-float rows; `--kv-type int8` selects `main_i8`, packing signed bytes with K/V absmax scales per (position, kv head). One KV buffer per GPU layer per slot; row slot is table index or ring `pos % ring_len` |
@@ -167,8 +210,9 @@ phase/layer/context, never an uncaptured-error panic.
 - `--vram-budget-mib B`: total VRAM budget in MiB (default 15,360 for
   Muse-Glimmer; positive integer).
 - `--gpu-weights` must remain the default (`auto`); `f32`/`q8_0`
-  are rejected because the runner executes stored F32/IQ4_XS/Q5_K/Q6_K blocks
-  directly. Matrices using other GGML types (e.g. Q8_0 on a synthetic file) are
+  are rejected because the runner executes the stored blocks directly: F32 and the quantized
+  GGML types that the engine for standard models reads, also mixed in one file. Matrices using
+  other types (e.g. F16) are
   rejected with a clear `UnsupportedFeature`.
 - `--kv-type f16|int8`: GPU layers use f16 half-float rows by default; `int8` packs
   K and V as signed bytes with K/V absmax scales per (position, kv head), and the
@@ -211,10 +255,10 @@ phase/layer/context, never an uncaptured-error panic.
   wgpu device/queue, compiled pipelines, bind-group layout, GPU weights, aux
   table and dimensions; engine slots share it and own only their per-slot KV
   buffers, activation arena, uniform arena, readback buffer and bind groups.
-  Each slot's runner mutex is held for the whole forward/submit/readback; the
-  uniform arena and KV/scratch buffers are per-slot, so concurrent slots do not
-  share mutable GPU state. Bind groups are dropped with their slot runner so
-  private buffers are released.
+  Each slot's runner mutex is held for the whole forward/submit/readback. The
+  buffers for passes over several tokens are shared: one thread at a time runs a
+  pass, for all slots that wait (see [above](#several-conversations-in-one-pass)).
+  Bind groups are dropped with their slot runner so private buffers are released.
 - **Bounded weight upload**: `queue.write_buffer` staging in wgpu 0.20 is held
   until the next `queue.submit`; the loader flushes an empty
   `queue.submit(None)` every 256 MiB and at build end/error-drop, and writes
@@ -295,7 +339,7 @@ no adapter is present (never failing):
   smaller exact `kv_cache_bytes`; hybrid reports `"int8 on the GPU, f32 on the CPU"`
   with exact GPU int8 + CPU f32 accounting; CPU/fallback int8 loads are rejected.
 - `gpu_synthetic_budget_layer_and_type_validation`: zero/too-small budgets,
-  layer/split bounds, and rejection of unsupported Q8_0 GPU matrices (clean
+  layer/split bounds, and rejection of unsupported F16 GPU matrices (clean
   `UnsupportedFeature`).
 - Library unit tests `muse_glimmer::gpu::tests::{
   error_scopes_capture_validation_errors_and_clean_ops,
@@ -325,10 +369,10 @@ no adapter is present (never failing):
 
 ## Measured performance (RTX 4080 16 GB, Vulkan, Windows 11, release)
 
-**Current (2026-12-23): 34.8 tok/s decode** (134 tokens, default settings, 52/52
+The current numbers are in the tables above. **On 2026-12-23: 34.8 tok/s decode** (134 tokens, default settings, 52/52
 layers on the GPU), against 13.3 tok/s for commit `e4030b1` on the same prompt. The
 bandwidth bound is about 49 tok/s; see [`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md).
-The rest of this section records older versions with a CPU tail.
+The rest of this section records older versions with a CPU tail, and what was thought possible then.
 
 Machine/run note: single-session release test runs on the shared workstation
 with variable background load; numbers are **single runs**, not controlled

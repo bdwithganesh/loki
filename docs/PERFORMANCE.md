@@ -3,7 +3,8 @@
 What Loki reaches on the development machine, how it is measured, and what made it faster.
 
 Machine: Ryzen 9 7950X (16 cores, AVX-512), 96 GB DDR5-6000, RTX 4080 16 GB (717 GB/s) on
-PCIe 4.0 x16, Gen5 NVMe, Windows 11, Vulkan, driver 621.47. Measured on 2026-12-24.
+PCIe 4.0 x16, Gen5 NVMe, Windows 11, Vulkan, driver 621.47. Measured on 2026-12-24, Muse-Glimmer on
+2026-12-30 with a file in IQ3_XXS (12.6 GB).
 
 Two measurements are quoted here. `loki bench` continues one English story, which is hard to guess.
 The rates on the server are means over seven kinds of text of 300 tokens each:
@@ -11,9 +12,14 @@ The rates on the server are means over seven kinds of text of 300 tokens each:
 | Tokens per second on the server | Code | Story | Explanation | Mathematics | JSON | Hindi | Rewriting | Mean |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Qwen4-35B-A3B | 184 | 148 | 184 | 189 | 193 | 185 | 175 | 180 |
-| Muse-Glimmer, with its draft model | 66 | 38 | 46 | 72 | 85 | 52 | 96 | 65 |
+| Muse-Glimmer, with its draft model | 151 | 61 | 83 | 158 | 184 | 71 | 207 | 131 |
 
-Without the draft model Muse-Glimmer reaches 37 on average.
+Without the draft model Muse-Glimmer reaches 39 on average, and with it but without the matrix units
+of the GPU 75.
+
+Several agents share the passes of Muse-Glimmer. Four that think with the effort `xhigh` wrote 317
+tokens per second together (`temperature` 0.7), and one alone 124. See
+[`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md).
 
 ## Measure it yourself
 
@@ -32,8 +38,7 @@ card would have to hold.
 
 ## Results
 
-Default settings, one request, median of seven runs, of five for
-Muse-Glimmer and four for Qwen4.
+Default settings, one request, median of seven runs, of four for Qwen4.
 
 | Model | Prompt tokens/s | Answer tokens/s |
 |---|---:|---:|
@@ -41,7 +46,7 @@ Muse-Glimmer and four for Qwen4.
 | Qwen2.5-0.5B Q4_K_M | 14,634 | 622 |
 | Qwen3-0.6B Q4_K_M | 12,268 | 534 |
 | Qwen3-8B Q4_K_M | 1,157 | 104 |
-| Muse-Glimmer 1.5 30B, with its draft model | 331 | 42 |
+| Muse-Glimmer 1.5 30B, with its draft model | 917 | 67 |
 | Qwen4-35B-A3B Q4_K_M | 1,157 | 162 |
 
 Without the graphics card (`--device cpu`):
@@ -63,7 +68,7 @@ slowly than an RTX 4080.
 | 5500 | 31 of 36 | 528 | 41 |
 | 4000 | 22 of 36 | 264 | 23 |
 
-Muse-Glimmer 1.5 30B in the same way, before its prompt kernels got faster (281 is 331 now):
+Muse-Glimmer 1.5 30B in the same way, in version 0.1.0 with a file in IQ4_XS (15.2 GB):
 
 | `--vram-budget-mib` | Layers on the GPU | Prompt tokens/s | Answer tokens/s |
 |---|---:|---:|---:|
@@ -90,7 +95,7 @@ first one of a few hundred tokens (two runs for the new version):
 
 ## What changed in version 0.1.0
 
-"Before" is commit `59de61a` of 2026-12-23.
+"Before" is commit `59de61a` of 2026-12-23, "now" is version 0.1.0.
 
 | Reading a prompt | Before | Now |
 |---|---:|---:|
@@ -140,11 +145,11 @@ of which the GPU waits for each. [`DECODE_PERFORMANCE.md`](DECODE_PERFORMANCE.md
 
 Ideas that could still help, none of them built yet:
 
-- integer dot products and cooperative matrices, which WebGPU's shader language does not offer yet
+- the matrix units of the GPU for the other models, as Muse-Glimmer uses them
+- integer dot products, which WebGPU's shader language does not offer yet
 - the GPU reading the next part of a prompt while the processor works on the last one, when a
   dense model is divided between them
 - one shared prefix for several conversations
-- a cache in 8 bits for the models with an engine of their own
 - products of bytes for `Q8_0` and the other formats with small blocks on ARM, and the matrix
   instructions of newer ARM processors
 

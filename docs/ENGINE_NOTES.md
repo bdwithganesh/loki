@@ -7,7 +7,7 @@ What each part of Loki does, in detail. The [README](../README.md) has the short
 | Architecture ID | Model | Backends | Formats & notes |
 |---|---|---|---|
 | `qwen4exp` | Qwen4-35B-A3B | CPU + wgpu hybrid GPU | GGUF and canonical legacy v3 `.ninfer`; 35B total / ~3.3B active; 40 layers, PLE n-gram table, 256-expert top-8 + shared MoE; GPU path reads prompts in passes of up to 512 tokens and keeps a VRAM expert LRU |
-| `muse-glimmer` | Muse-Glimmer 1.5 30B | CPU + wgpu GPU/hybrid | Dense 52-layer IQ4_XS/Q5_K/Q6_K/F32 GGUF, plus Hugging Face SafeTensors/PyTorch text or multimodal-wrapper checkpoints (direct load + `loki convert`); 39 sliding + 13 full NoPE layers; untied head + logit softcap; all 52 layers on a 16 GB GPU, prefix-hybrid split for smaller budgets |
+| `muse-glimmer` | Muse-Glimmer 1.5 30B | CPU + wgpu GPU/hybrid | Dense 52-layer GGUF, plus Hugging Face SafeTensors/PyTorch text or multimodal-wrapper checkpoints (direct load + `loki convert`); 39 sliding + 13 full NoPE layers; untied head + logit softcap; all 52 layers on a 16 GB GPU, prefix-hybrid split for smaller budgets |
 | `llama`, `mistral`, `qwen2`, `qwen3` | Dense transformer families | CPU + wgpu GPU/hybrid | GGUF; SafeTensors / PyTorch `.bin` / HF directories load directly via virtual GGUF; 34 quant types; paged KV; speculative decoding; offload tiers |
 | `qwen3moe`, `mixtral` | MoE families | CPU + wgpu GPU/hybrid | GGUF and SafeTensors/PyTorch/HF direct load; raw GPU expert cache (28 GGML types), pinned partial fast path, multi-row batch kernels, offload tiers |
 
@@ -182,7 +182,7 @@ backend × format × command capability registry and deferred-option matrix is i
   parity tests assert `< 1e-4` (measured ~5.9e-7 F32 / ~2.2e-6 quantized, including odd-row and
   multi-block embed/head fixtures), plus hybrid split/ring-rewind/multi-slot/budget/planner
   tests, serve `/props` `muse_glimmer.gpu` layout and an env-gated real-checkpoint GPU/CPU
-  greedy + speed test. Current decode is **33.7 tok/s**, and with a DFlash-2 draft model 38 to 96, 65 on average
+  greedy + speed test. Current decode is **39 tok/s**, and with a DFlash-2 draft model 61 to 207, 131 on average
   over seven kinds of text ([`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md)).
   Earlier RTX 4080 release runs (single runs, shared machine, ctx 512):
   hybrid 50/52 layers load 8.8-18.1 s (latest 12.85 s); raw France greedy first run prompt

@@ -378,7 +378,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `--slots` alias). Without a number `loki serve` takes as many as leave every layer on the GPU, up
   to 6, and 2 for models with experts. If you name the slots and not the context, the context is as
   long as the memory allows, and at least 2048. Standard models without experts compute up to 32
-  answers in one step on the GPU; other models take turns. A conversation that has to leave its slot
+  answers in one step on the GPU, Muse-Glimmer up to 8; models with experts take turns. A conversation that has to leave its slot
   is kept in the main memory (`--parking-mib`), and prompts that begin alike are read once.
   GPU slots share one uploaded copy of the model
   weights; each slot has its own KV cache and scratch buffers. CPU slots share one mmap of the GGUF
