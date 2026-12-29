@@ -75,28 +75,261 @@ impl SamplingParams {
 }
 
 /// Small deterministic PRNG (SplitMix64) so generations are reproducible by seed.
+#[derive(Debug, Clone)]
 pub struct Rng {
     state: u64,
+}
+
+/// Step of the counter of [`Rng`].
+const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The finalizer of SplitMix64.
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
         Self {
-            state: seed ^ 0x9E37_79B9_7F4A_7C15,
+            state: seed ^ GOLDEN,
         }
     }
 
     pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        self.state = self.state.wrapping_add(GOLDEN);
+        mix(self.state)
+    }
+
+    /// The luck for the next choice of a token.
+    fn luck(&mut self) -> Luck {
+        Luck(self.next_u64())
     }
 
     /// Uniform float in `[0, 1)` with 24 bits of precision.
     pub fn next_f32(&mut self) -> f32 {
         ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
+    }
+}
+
+/// The random part of the choice of one token: a time for every token. If tokens turn up at
+/// random, each as often as it is likely, then the first one to turn up is a sample of
+/// their distribution. Two models that choose with the same luck mostly agree, even where
+/// neither of them is sure.
+#[derive(Clone, Copy)]
+struct Luck(u64);
+
+/// Stands for all tokens that are not looked at one by one, and for the choice among them.
+const OTHERS: u64 = u64::MAX;
+const AMONG_OTHERS: u64 = u64::MAX - 1;
+
+impl Luck {
+    /// Between 0 and 1, both excluded.
+    fn uniform(self, what: u64) -> f64 {
+        let bits = mix(self.0 ^ mix(what.wrapping_add(1).wrapping_mul(GOLDEN)));
+        ((bits >> 12) as f64 + 0.5) / (1u64 << 52) as f64
+    }
+
+    /// How long a token takes to turn up that does so once in a unit of time on average.
+    fn wait(self, what: u64) -> f64 {
+        -self.uniform(what).ln()
+    }
+}
+
+/// How the next tokens of a sequence are going to be chosen, for guesses that are chosen in
+/// the same way.
+#[derive(Debug, Clone)]
+pub struct Taste {
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    rng: Rng,
+}
+
+/// The likely tokens after some text, out of all logits.
+#[derive(Debug, Clone, Default)]
+pub struct Shortlist {
+    /// All tokens with a logit from `bound` on, the largest first, then by id.
+    pub(crate) tokens: Vec<(u32, f32)>,
+    pub(crate) bound: f32,
+    /// Softmax weights of all tokens relative to the most likely one, at the temperature of
+    /// the [`Taste`].
+    pub(crate) sum: f64,
+}
+
+/// Tokens that a shortlist is asked for at most.
+#[cfg(feature = "gpu")]
+pub(crate) const MOST_LISTED: usize = 256;
+
+impl Taste {
+    /// For the choices with `rng` from here on. `None` if they are not random.
+    pub(crate) fn new(params: &SamplingParams, rng: &Rng) -> Option<Self> {
+        (!is_deterministic_greedy(params)).then(|| Self {
+            temperature: params.temperature,
+            top_k: params.top_k,
+            top_p: params.top_p,
+            min_p: params.min_p,
+            rng: rng.clone(),
+        })
+    }
+
+    /// What a shortlist needs for [`Self::pick`], as a rule: at least so many tokens, all with
+    /// logits up to so far below the largest one, and the weights at this inverse
+    /// temperature.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn list(&self) -> (usize, f32, f32) {
+        let least = if self.top_k > MOST_LISTED {
+            0
+        } else {
+            self.top_k
+        };
+        // A little more than the first band of weights.
+        let reach = -1.01 * WEIGHT_BANDS[0].ln() * self.temperature;
+        (least, reach, 1.0 / self.temperature)
+    }
+
+    /// The random numbers for a later choice, 0 for the next one.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn rng(&self, choice: usize) -> Rng {
+        let mut rng = self.rng.clone();
+        (0..choice).for_each(|_| _ = rng.next_u64());
+        rng
+    }
+
+    /// The token that [`sample_from_prepared_logits`] chooses from all logits with the same
+    /// random numbers. `None` if that takes more than the list.
+    pub(crate) fn pick(&self, list: &Shortlist, rng: &mut Rng) -> Option<u32> {
+        let inv_temp = 1.0 / self.temperature;
+        let max_logit = list.tokens.first()?.1 * inv_temp;
+        let weight = |logit: f32| exp_nonpositive(logit * inv_temp - max_logit);
+        if !max_logit.is_finite() || !list.sum.is_finite() || list.sum <= 0.0 {
+            return None;
+        }
+        // Others may have the weight of the last ones.
+        let known = weight(list.bound).max(f32::MIN_POSITIVE);
+        let limited = self.top_k > 0 || self.top_p < 1.0 || self.min_p > 0.0;
+        if !limited && known >= WEIGHT_BANDS[0] {
+            return None;
+        }
+        let weights = list.tokens.iter().map(|&(id, logit)| (weight(logit), id));
+        let mut candidates: Vec<Candidate> = weights
+            .filter(|&(weight, _)| weight > known && (limited || weight >= WEIGHT_BANDS[0]))
+            .map(|(weight, id)| Candidate::new(weight, id))
+            .collect();
+        candidates.sort_unstable();
+        let mut walk = Walk::new(self.top_k, self.top_p, self.min_p, list.sum, rng.luck());
+        let mut done = walk.done(&candidates) || known * walk.inv_sum < walk.min_prob;
+        let (time, token) = walk.first?;
+        if !limited {
+            done = walk.others().0 >= time;
+        }
+        done.then_some(token)
+    }
+
+    /// Choose the next token among candidates with their logits, all of the likely ones.
+    /// Returns its index and how sure the choice is, from 0 to 1.
+    pub(crate) fn choose(&mut self, candidates: &[(u32, f32)]) -> Option<(usize, f32)> {
+        let luck = self.rng.luck();
+        let logit = |i: usize| candidates[i].1 as f64;
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| logit(b).total_cmp(&logit(a)));
+        let most = logit(*order.first()?);
+        let temperature = self.temperature as f64;
+        let weight = |i: usize| ((logit(i) - most) / temperature).exp();
+        let all: f64 = order.iter().map(|&i| weight(i)).sum();
+        if !all.is_finite() {
+            return None;
+        }
+        let mut mass = 0.0;
+        let mut best = (order[0], f64::INFINITY);
+        let waits = |i: usize| luck.wait(candidates[i].0 as u64);
+        for (rank, &i) in order.iter().enumerate() {
+            let beyond = self.top_k > 0 && rank >= self.top_k
+                || self.top_p < 1.0 && mass >= self.top_p as f64 * all
+                || weight(i) < self.min_p as f64;
+            if rank > 0 && beyond {
+                break;
+            }
+            mass += weight(i);
+            let time = waits(i) / weight(i);
+            if time < best.1 {
+                best = (i, time);
+            }
+        }
+        // Luck is worth as much as a change of the logits.
+        let lucky = |i: usize| logit(i) - temperature * waits(i).ln();
+        let lead = lucky(best.0);
+        let near: f64 = order
+            .iter()
+            .map(|&i| (lucky(i) - lead).min(0.0).exp())
+            .sum();
+        Some((best.0, (1.0 / near) as f32))
+    }
+}
+
+/// Goes through the candidates in order of falling probability until a filter says stop. The
+/// one that turns up first is chosen.
+struct Walk {
+    top_k: usize,
+    top_p: f32,
+    min_prob: f32,
+    inv_sum: f32,
+    luck: Luck,
+    kept: usize,
+    mass: f64,
+    /// When a token turned up, and which one.
+    first: Option<(f64, u32)>,
+}
+
+impl Walk {
+    /// `sum` has the weights of all tokens relative to the most likely one.
+    fn new(top_k: usize, top_p: f32, min_p: f32, sum: f64, luck: Luck) -> Self {
+        let inv_sum = (1.0 / sum) as f32;
+        Self {
+            top_k: if top_k == 0 { usize::MAX } else { top_k },
+            top_p,
+            // min-p compares with the most likely token.
+            min_prob: if min_p > 0.0 {
+                min_p * inv_sum.min(1.0)
+            } else {
+                0.0
+            },
+            inv_sum,
+            luck,
+            kept: 0,
+            mass: 0.0,
+            first: None,
+        }
+    }
+
+    /// Look at the next candidates. Whether those after them do not count.
+    fn done(&mut self, candidates: &[Candidate]) -> bool {
+        for candidate in candidates {
+            let prob = candidate.weight() * self.inv_sum;
+            if prob < self.min_prob || self.kept == self.top_k {
+                return true;
+            }
+            self.kept += 1;
+            self.mass += prob as f64;
+            let time = self.luck.wait(candidate.id() as u64) / prob as f64;
+            if self.first.is_none_or(|(least, _)| time < least) {
+                self.first = Some((time, candidate.id()));
+            }
+            // top-p keeps the smallest prefix with at least this mass.
+            if self.top_p < 1.0 && self.mass >= self.top_p as f64 {
+                return true;
+            }
+        }
+        self.kept == self.top_k
+    }
+
+    /// When the first of the tokens that have not been looked at turns up, and how much
+    /// probability they have together.
+    fn others(&self) -> (f64, f64) {
+        let rest = (1.0 - self.mass).max(0.0);
+        (self.luck.wait(OTHERS) / rest, rest)
     }
 }
 
@@ -198,12 +431,11 @@ pub fn is_deterministic_greedy(params: &SamplingParams) -> bool {
     params.temperature <= 0.0 || params.top_k == 1
 }
 
-/// Whether the largest unmodified logit alone decides every token.
-pub(crate) fn is_plain_greedy(params: &SamplingParams) -> bool {
-    is_deterministic_greedy(params)
-        && params.repetition_penalty == 1.0
-        && params.frequency_penalty == 0.0
-        && params.presence_penalty == 0.0
+/// Whether earlier tokens change the logits.
+pub(crate) fn has_penalties(params: &SamplingParams) -> bool {
+    params.repetition_penalty != 1.0
+        || params.frequency_penalty != 0.0
+        || params.presence_penalty != 0.0
 }
 
 /// Replace NaNs with `-inf` and apply repetition/frequency/presence penalties.
@@ -292,63 +524,45 @@ pub fn sample_from_prepared_logits(
             "softmax produced no valid candidates".into(),
         ));
     }
-    let inv_sum = (1.0 / sum) as f32;
-    let min_prob = if params.min_p > 0.0 {
-        params.min_p * inv_sum.min(1.0)
-    } else {
-        0.0
-    };
-    let top_k = match params.top_k {
-        0 => usize::MAX,
-        k => k,
-    };
-    let limited = min_prob > 0.0 || top_k < logits.len() || params.top_p < 1.0;
-    let random = rng.next_f32() as f64;
-
-    // Go through the candidates in order of falling probability, one band after
-    // the other, until a filter says stop. Without filters all candidates count,
-    // and the walk can stop at the chosen one.
-    let mut kept: Vec<(f32, u32)> = Vec::new();
-    let mut mass = 0.0f64;
-    'bands: for (index, &lower) in WEIGHT_BANDS.iter().enumerate() {
-        if index > 0 {
-            let upper = WEIGHT_BANDS[index - 1];
-            if upper * inv_sum < min_prob {
+    let limited =
+        params.min_p > 0.0 || params.top_p < 1.0 || (1..logits.len()).contains(&params.top_k);
+    let (top_k, top_p, min_p) = (params.top_k, params.top_p, params.min_p);
+    let mut walk = Walk::new(top_k, top_p, min_p, sum, rng.luck());
+    band.sort_unstable();
+    if limited {
+        let mut bounds = WEIGHT_BANDS.windows(2);
+        while !walk.done(&band) {
+            let Some(bounds) = bounds.next() else {
+                break;
+            };
+            if bounds[0] * walk.inv_sum < walk.min_prob {
                 break;
             }
             band.clear();
-            weights.gather(lower, upper, &mut band);
+            weights.gather(bounds[1], bounds[0], &mut band);
+            band.sort_unstable();
         }
-        band.sort_unstable();
-        for candidate in &band {
-            let id = candidate.id();
-            let prob = candidate.weight() * inv_sum;
-            // min-p compares with the most likely token.
-            if prob < min_prob || kept.len() == top_k {
-                break 'bands;
+    } else {
+        // All tokens count. The unlikely ones wait together.
+        walk.done(&band);
+        let (time, rest) = walk.others();
+        if walk.first.is_none_or(|(least, _)| time < least) {
+            let mut left = walk.luck.uniform(AMONG_OTHERS) * rest * sum;
+            'found: for bounds in WEIGHT_BANDS.windows(2) {
+                band.clear();
+                weights.gather(bounds[1], bounds[0], &mut band);
+                for candidate in &band {
+                    walk.first = Some((time, candidate.id()));
+                    left -= candidate.weight() as f64;
+                    if left < 0.0 {
+                        break 'found;
+                    }
+                }
             }
-            kept.push((prob, id));
-            mass += prob as f64;
-            // top-p keeps the smallest prefix with at least this mass.
-            if params.top_p < 1.0 && mass >= params.top_p as f64 {
-                break 'bands;
-            }
-            if !limited && random < mass {
-                return Ok(id);
-            }
-        }
-    }
-    let threshold = random * mass;
-    let mut reached = 0.0f64;
-    for &(prob, id) in &kept {
-        reached += prob as f64;
-        if threshold < reached {
-            return Ok(id);
         }
     }
-    let last = kept.last().map(|&(_, id)| id);
-    last.or(band.first().map(|c| c.id()))
-        .ok_or_else(|| EngineError::Inference("no candidate passed the filters".into()))
+    let chosen = walk.first.map(|(_, id)| id);
+    chosen.ok_or_else(|| EngineError::Inference("no candidate passed the filters".into()))
 }
 
 /// Lower ends of the weight bands that the candidates are gathered in. Weights are
@@ -583,7 +797,7 @@ pub fn log_softmax_top(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -627,7 +841,7 @@ mod tests {
     }
 
     /// The filters one after the other on the sorted softmax of all tokens.
-    fn sample_by_sorting(logits: &[f32], params: &SamplingParams, random: f64) -> u32 {
+    fn sample_by_sorting(logits: &[f32], params: &SamplingParams, luck: Luck) -> u32 {
         let scaled = |l: f32| (l / params.temperature) as f64;
         let max = logits.iter().map(|&l| scaled(l)).fold(f64::MIN, f64::max);
         let sum: f64 = logits.iter().map(|&l| (scaled(l) - max).exp()).sum();
@@ -647,12 +861,9 @@ mod tests {
             params.top_p < 1.0 && mass >= params.top_p as f64
         });
         all.truncate(nucleus.map_or(all.len(), |last| last + 1));
-        let mut left = random * all.iter().map(|c| c.0).sum::<f64>();
-        let hit = all.iter().find(|c| {
-            left -= c.0;
-            left < 0.0
-        });
-        hit.unwrap_or(&all[all.len() - 1]).1
+        let time = |c: &(f64, u32)| luck.wait(c.1 as u64) / c.0;
+        let first = all.iter().min_by(|a, b| time(a).total_cmp(&time(b)));
+        first.unwrap().1
     }
 
     #[test]
@@ -668,7 +879,6 @@ mod tests {
             }
         }
         let filters = [
-            (0, 1.0, 0.0),
             (40, 0.95, 0.0),
             (0, 0.9, 0.0),
             (0, 1.0, 0.05),
@@ -687,15 +897,169 @@ mod tests {
                 };
                 let (mut rng, mut same_rng) = (Rng::new(9), Rng::new(9));
                 for _ in 0..50 {
-                    let random = same_rng.next_f32() as f64;
                     assert_eq!(
                         sample_token(&mut logits, &[], &params, &mut rng).unwrap(),
-                        sample_by_sorting(&logits, &params, random),
-                        "{params:?} at {random}"
+                        sample_by_sorting(&logits, &params, same_rng.luck()),
+                        "{params:?}"
                     );
                 }
             }
         }
+    }
+
+    /// The list of all tokens from a bound on, as a GPU makes it.
+    pub(crate) fn listed(logits: &[f32], least: usize, reach: f32, inv_temp: f32) -> Shortlist {
+        let mut tokens: Vec<(u32, f32)> = (0..).zip(logits.iter().copied()).collect();
+        tokens.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let best = tokens[0].1;
+        let last = tokens[least.clamp(1, tokens.len()) - 1].1;
+        let bound = last.min(best - reach);
+        tokens.retain(|&(_, logit)| logit >= bound);
+        let weight = |&l: &f32| ((l - best) as f64 * inv_temp as f64).exp();
+        Shortlist {
+            tokens,
+            bound,
+            sum: logits.iter().map(weight).sum(),
+        }
+    }
+
+    /// A shortlist gives the choice among all tokens, or says that it is too short.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn shortlists_give_the_same_choice() {
+        let mut noise = Rng::new(8);
+        let (mut picked, mut asked) = (0, 0);
+        for round in 0..300 {
+            let spread = [3.0, 9.0, 30.0][round % 3];
+            let mut logits: Vec<f32> = (0..3000).map(|_| spread * noise.next_f32()).collect();
+            // Some of them alike.
+            for i in 0..100 {
+                logits[7 * i] = logits[7 * i + 1];
+            }
+            for (top_k, top_p, min_p) in [
+                (0, 1.0, 0.0),
+                (40, 0.95, 0.0),
+                (0, 0.8, 0.0),
+                (0, 1.0, 0.1),
+                (5, 1.0, 0.0),
+            ] {
+                let params = SamplingParams {
+                    temperature: [0.3, 0.7, 1.0][round / 3 % 3],
+                    top_k,
+                    top_p,
+                    min_p,
+                    ..SamplingParams::default()
+                };
+                let mut rng = Rng::new(round as u64);
+                let taste = Taste::new(&params, &rng).unwrap();
+                let (least, reach, inv_temp) = taste.list();
+                let list = listed(&logits, least, reach, inv_temp);
+                asked += 1;
+                if let Some(token) = taste.pick(&list, &mut rng.clone()) {
+                    let all = sample_token(&mut logits, &[], &params, &mut rng).unwrap();
+                    assert_eq!(token, all, "{params:?}");
+                    picked += 1;
+                }
+            }
+        }
+        assert!(picked > asked / 2, "{picked} of {asked}");
+    }
+
+    /// Tokens come up as often as they should, those of the lower bands too.
+    #[test]
+    fn samples_have_the_distribution_of_the_softmax() {
+        // A likely token, some less likely ones, and many that are rare one by one.
+        let mut logits = vec![0.0f32, -1.0, -2.0, -2.0, f32::NEG_INFINITY];
+        logits.extend([-9.0; 3000]);
+        logits.extend([-17.0; 60]);
+        let weights: Vec<f64> = logits.iter().map(|&l| (l as f64).exp()).collect();
+        let all: f64 = weights.iter().sum();
+        const DRAWS: usize = 200_000;
+        for (top_p, expected) in [
+            (1.0, weights.iter().map(|w| w / all).collect::<Vec<f64>>()),
+            // Two tokens make up 68 %, and the first one half.
+            (0.65, {
+                let two = weights[0] + weights[1];
+                vec![weights[0] / two, weights[1] / two]
+            }),
+        ] {
+            let params = SamplingParams {
+                temperature: 1.0,
+                top_k: 0,
+                top_p,
+                ..SamplingParams::default()
+            };
+            let mut rng = Rng::new(5);
+            let mut seen = vec![0usize; logits.len()];
+            let mut same_as_before = 0;
+            let mut before = u32::MAX;
+            for _ in 0..DRAWS {
+                let token = sample_from_prepared_logits(&mut logits, &params, &mut rng).unwrap();
+                seen[token as usize] += 1;
+                same_as_before += (token == before) as usize;
+                before = token;
+            }
+            let close = |count: usize, chance: f64, what: &str| {
+                let mean = chance * DRAWS as f64;
+                let deviation = (mean * (1.0 - chance)).sqrt();
+                assert!(
+                    (count as f64 - mean).abs() < 4.5 * deviation + 1.0,
+                    "{what} {count} times instead of {mean:.0}, top-p {top_p}"
+                );
+            };
+            for token in 0..5 {
+                let chance = expected.get(token).copied().unwrap_or(0.0);
+                close(seen[token], chance, &format!("token {token}"));
+            }
+            let rare = |from: usize, to: usize| -> f64 {
+                expected.get(from..to).map_or(0.0, |part| part.iter().sum())
+            };
+            close(seen[5..3005].iter().sum(), rare(5, 3005), "rare ones");
+            close(seen[5..1505].iter().sum(), rare(5, 1505), "half of them");
+            close(seen[3005..].iter().sum(), rare(3005, 3065), "rarest ones");
+            // One choice does not depend on the one before.
+            let again = expected.iter().map(|p| p * p).sum();
+            close(same_as_before, again, "the same twice");
+        }
+    }
+
+    /// Guesses with the same luck agree with the choice more often than the likeliest
+    /// token does.
+    #[test]
+    fn the_same_luck_makes_the_same_choice() {
+        let mut noise = Rng::new(11);
+        let params = SamplingParams {
+            temperature: 0.8,
+            ..SamplingParams::default()
+        };
+        let mut rng = Rng::new(4);
+        let (mut exact, mut close, mut likeliest) = (0, 0, 0);
+        let mut sureness = [(0.0f32, 0usize); 2];
+        for _ in 0..2000 {
+            let mut logits: Vec<f32> = (0..60).map(|_| 6.0 * noise.next_f32()).collect();
+            let candidates = |change: f32, noise: &mut Rng| -> Vec<(u32, f32)> {
+                let near = |&l: &f32| l + change * (noise.next_f32() - 0.5);
+                (0..).zip(logits.iter().map(near)).collect()
+            };
+            let same = candidates(0.0, &mut noise);
+            let changed = candidates(0.6, &mut noise);
+            let taste = Taste::new(&params, &rng).unwrap();
+            let guess = taste.clone().choose(&same).unwrap().0 as u32;
+            let (near, sure) = taste.clone().choose(&changed).unwrap();
+            let best = argmax(&logits);
+            let token = sample_token(&mut logits, &[], &params, &mut rng).unwrap();
+            exact += (token == guess) as usize;
+            close += (token == near as u32) as usize;
+            likeliest += (token == best) as usize;
+            let group = &mut sureness[(token == near as u32) as usize];
+            *group = (group.0 + sure, group.1 + 1);
+        }
+        assert_eq!(exact, 2000);
+        assert!(close > 1500 && likeliest < 800, "{close} {likeliest}");
+        let [wrong, right] = sureness.map(|(sum, count)| sum / count as f32);
+        assert!(right > wrong + 0.1, "{right} {wrong}");
+        // The most likely token needs no luck.
+        assert!(Taste::new(&SamplingParams::greedy(8), &rng).is_none());
     }
 
     #[test]

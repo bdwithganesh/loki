@@ -8,7 +8,9 @@ use super::*;
 use crate::gpu_attention::QUERIES;
 use crate::gpu_draft::{DraftPart, SEQUENCES};
 use crate::gpu_layers::FEW_TO;
+use crate::gpu_shortlist::{self, Listed};
 use crate::meeting::Meeting;
+use crate::sampler::Shortlist;
 
 /// Tokens of a pass that takes a part of a prompt along. Other sequences wait for it. Two of
 /// them are for [`TOKENS`] of the prompt.
@@ -27,6 +29,53 @@ pub(super) struct Room {
     pub(super) mixed: bool,
 }
 
+/// What a sequence wants to know after its tokens.
+#[derive(Clone, Debug)]
+pub(super) enum Wanted {
+    Logits,
+    /// The most likely token.
+    Greedy,
+    /// Enough for these choices.
+    Choice(Taste),
+}
+
+impl Wanted {
+    /// The list that has it, if there is one.
+    fn listed(&self) -> Option<Listed> {
+        match self {
+            Self::Logits => None,
+            Self::Greedy => Some(Listed::first()),
+            Self::Choice(taste) => Some(Listed::choice(taste)),
+        }
+    }
+
+    /// Whether the list has all that is wanted after a token.
+    fn is_in(&self, list: &Shortlist, token: usize) -> bool {
+        match self {
+            Self::Logits => false,
+            Self::Greedy => true,
+            Self::Choice(taste) => taste.pick(list, &mut taste.rng(token)).is_some(),
+        }
+    }
+}
+
+/// What a pass gave for the tokens.
+pub(super) enum Found {
+    /// The logits, or hidden states for the processor.
+    Floats(Vec<f32>),
+    /// What was [`Wanted`], for each token.
+    Lists(Vec<Shortlist>),
+}
+
+impl Found {
+    pub(super) fn floats(self) -> Result<Vec<f32>, EngineError> {
+        match self {
+            Self::Floats(floats) => Ok(floats),
+            Self::Lists(_) => Err(gpu_err("lists instead of logits")),
+        }
+    }
+}
+
 pub(super) enum Work {
     Pass {
         /// Normalised embeddings of the tokens.
@@ -34,6 +83,7 @@ pub(super) enum Work {
         tokens: usize,
         /// How many of the last tokens are to get logits, if all of them run.
         logits: usize,
+        wanted: Wanted,
         caches: Arc<Vec<wgpu::BindGroup>>,
         capacity: usize,
         /// How likely the tokens after the first are of use, if they are guesses.
@@ -54,10 +104,13 @@ pub(super) struct Job {
 }
 
 pub(super) enum Answer {
-    /// How many tokens ran, and their logits or hidden states.
-    Pass(usize, Vec<f32>),
+    /// How many tokens ran, and what became of them.
+    Pass(usize, Found),
     /// What [`DraftModel::choose`] needs. Nothing if the draft model does not know the text.
-    Guess { logits: Vec<f32>, gates: Vec<f32> },
+    Guess {
+        candidates: Vec<Vec<(u32, f32)>>,
+        gates: Vec<f32>,
+    },
 }
 
 pub(super) struct Done {
@@ -306,11 +359,13 @@ impl MuseGlimmerGpuShared {
         let mut inputs = Vec::new();
         let mut parts = Vec::new();
         let mut floats = Vec::new();
+        let mut wants = Vec::new();
         for (job, count) in jobs {
             let Work::Pass {
                 x,
                 tokens,
                 logits,
+                wanted,
                 caches,
                 capacity,
                 ..
@@ -327,10 +382,12 @@ impl MuseGlimmerGpuShared {
             };
             let logits = if self.full_gpu { logits } else { 0 };
             inputs.push(&x[..*count * n_embd]);
-            floats.push(if self.full_gpu {
-                logits * self.cfg.n_vocab
-            } else {
-                *count * n_embd
+            let listed = wanted.listed().filter(|_| logits > 0);
+            wants.push((wanted, logits));
+            floats.push(match listed {
+                Some(_) => logits * gpu_shortlist::FLOATS,
+                None if self.full_gpu => logits * self.cfg.n_vocab,
+                None => *count * n_embd,
             });
             parts.push(Part {
                 caches,
@@ -338,6 +395,7 @@ impl MuseGlimmerGpuShared {
                 start: job.start,
                 tokens: *count,
                 logits,
+                listed,
                 draft: job.draft.as_mut(),
             });
         }
@@ -346,9 +404,27 @@ impl MuseGlimmerGpuShared {
         pass.run(self, &mut parts, &inputs, model.as_deref_mut())?;
         drop(model);
         let results = pass.results(self, &floats)?;
-        let tokens = parts.iter().map(|part| part.tokens);
-        let answer = |(tokens, results)| Answer::Pass(tokens, results);
-        Ok(tokens.zip(results).map(answer).collect())
+        let mut answers = Vec::new();
+        let mut row = 0;
+        for ((part, floats), (wanted, logits)) in parts.iter().zip(results).zip(wants) {
+            let rows = row..row + logits;
+            row = rows.end;
+            let found = if part.listed.is_some() {
+                let lists = floats.chunks_exact(gpu_shortlist::FLOATS).enumerate();
+                let list = |(token, floats)| {
+                    gpu_shortlist::read(floats).filter(|list| wanted.is_in(list, token))
+                };
+                match lists.map(list).collect() {
+                    Some(lists) => Found::Lists(lists),
+                    // Something needs a longer look.
+                    None => Found::Floats(pass.logits(self, rows)?),
+                }
+            } else {
+                Found::Floats(floats)
+            };
+            answers.push(Answer::Pass(part.tokens, found));
+        }
+        Ok(answers)
     }
 
     fn run_guesses(&self, jobs: &mut [(Job, usize)]) -> Result<Vec<Answer>, EngineError> {
@@ -386,21 +462,49 @@ impl MuseGlimmerGpuShared {
                 });
             }
         }
-        if !parts.is_empty() {
-            pass.guess(self, &mut model, &mut parts, &x)?;
+        let mut answers = Vec::new();
+        if parts.is_empty() {
+            let nothing = |_| Answer::Guess {
+                candidates: Vec::new(),
+                gates: Vec::new(),
+            };
+            return Ok(guesses.into_iter().map(nothing).collect());
         }
+        let listed = pass.guess(self, &mut model, &mut parts, &x)?;
         let sizes = |each: usize| guesses.iter().map(|n| n * each).collect::<Vec<_>>();
-        let (logits, gates) = if parts.is_empty() {
-            (
-                vec![Vec::new(); guesses.len()],
-                vec![Vec::new(); guesses.len()],
-            )
+        let n_vocab = self.cfg.n_vocab;
+        let floats = if listed {
+            gpu_shortlist::FLOATS
         } else {
-            let logits = pass.results(self, &sizes(self.cfg.n_vocab))?;
-            (logits, model.read_gates(&sizes(model.cfg.rank))?)
+            n_vocab
         };
-        let answer = |(logits, gates)| Answer::Guess { logits, gates };
-        Ok(logits.into_iter().zip(gates).map(answer).collect())
+        let results = pass.results(self, &sizes(floats))?;
+        let gates = model.read_gates(&sizes(model.cfg.rank))?;
+        let top_k = model.cfg.top_k;
+        let mut row = 0;
+        for ((results, gates), &count) in results.into_iter().zip(gates).zip(&guesses) {
+            let rows = row..row + count;
+            row = rows.end;
+            let from_logits = |logits: &[f32]| {
+                let rows = logits.chunks_exact(n_vocab);
+                rows.map(|logits| model.candidates(logits)).collect()
+            };
+            let candidates = if listed {
+                let lists = results.chunks_exact(floats).map(|floats| {
+                    let mut tokens = gpu_shortlist::read(floats)?.tokens;
+                    tokens.truncate(top_k);
+                    Some(tokens)
+                });
+                match lists.collect() {
+                    Some(lists) => lists,
+                    None => from_logits(&pass.logits(self, rows)?),
+                }
+            } else {
+                from_logits(&results)
+            };
+            answers.push(Answer::Guess { candidates, gates });
+        }
+        Ok(answers)
     }
 }
 

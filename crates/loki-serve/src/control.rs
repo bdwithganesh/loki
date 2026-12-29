@@ -315,9 +315,10 @@ struct Head {
     architecture: Option<String>,
     context: Option<usize>,
     layers: Option<usize>,
-    /// Several answers share the steps of the GPU, so that many agents are worth a cache
-    /// each.
+    /// Its cache has a fixed size, to divide between a few long chats or many agents.
     together: bool,
+    /// The GPU makes its answers one after the other.
+    turns: bool,
     /// The file has an image encoder of its own.
     #[serde(skip)]
     sees: bool,
@@ -344,6 +345,7 @@ fn head_of(path: &Path) -> Head {
             context: number("max_position_embeddings"),
             layers: number("num_hidden_layers"),
             together: false,
+            turns: true,
             sees: container
                 .as_ref()
                 .is_some_and(loki_formats::legacy_v3_vision::has_deepseek_v41_vision),
@@ -359,13 +361,15 @@ fn head_of(path: &Path) -> Head {
         })?;
         usize::try_from(file.get_u64(key)?).ok()
     };
+    let experts = number("expert_count").unwrap_or(0);
     let own = architecture
         .as_deref()
         .is_none_or(loki_engine::is_own_architecture);
     Head {
         context: number("context_length"),
         layers: number("block_count"),
-        together: !own && number("expert_count").unwrap_or(0) == 0,
+        together: !own && experts == 0,
+        turns: loki_engine::answers_in_turn(architecture.as_deref().unwrap_or_default(), experts),
         architecture,
         sees: false,
     }
@@ -1176,6 +1180,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    #[test]
+    fn heads_tell_which_models_answer_in_turn() {
+        let folder = folder("heads");
+        let head = |arch: &str, experts: u32| {
+            let mut file = loki_gguf::GgufBuilder::new();
+            let text = loki_gguf::Value::String(arch.into());
+            file.add_metadata("general.architecture", text);
+            let experts = loki_gguf::Value::U32(experts);
+            file.add_metadata(&format!("{arch}.expert_count"), experts);
+            let path = folder.join(format!("{arch}.gguf"));
+            std::fs::write(&path, file.build().unwrap()).unwrap();
+            let head = head_of(&path);
+            assert_eq!(head.architecture.as_deref(), Some(arch));
+            (head.together, head.turns)
+        };
+        assert_eq!(head("qwen3", 0), (true, false));
+        assert_eq!(head("qwen3moe", 128), (false, true));
+        assert_eq!(head("muse-glimmer", 0), (false, false));
+        assert_eq!(head("qwen4exp", 0), (false, true));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

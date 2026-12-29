@@ -18,6 +18,7 @@
 //! the most recent tokens, which continue it for free and pay off when the output
 //! repeats or quotes something.
 
+use crate::sampler::{Rng, Shortlist, Taste};
 use crate::EngineError;
 
 /// A predicted token and its probability in the draft block.
@@ -25,6 +26,17 @@ use crate::EngineError;
 pub struct Draft {
     pub token: u32,
     pub probability: f32,
+}
+
+/// What has to be known after each token of a pass.
+#[derive(Debug, Clone, Copy)]
+pub enum Need<'a> {
+    /// The most likely token.
+    Greedy,
+    /// Enough for a choice like this, in [`Speculation::lists`], or else the logits.
+    Choice(&'a Taste),
+    /// The logits of all tokens.
+    Logits,
 }
 
 /// Predictions of a speculative pass after each token it forwarded.
@@ -38,6 +50,9 @@ pub struct Speculation {
     pub drafts: Vec<Draft>,
     /// Continuation of the last draft.
     pub chain: Vec<Draft>,
+    /// The likely tokens after each token, if [`Need::Choice`] asked for them and they are
+    /// enough. The logits are not there then.
+    pub lists: Vec<Shortlist>,
 }
 
 /// What a [`Lookahead`] needs from a runner.
@@ -64,14 +79,20 @@ pub trait SpeculativeRunner {
         1.0 + 0.2 * tokens.saturating_sub(1) as f32
     }
     /// Predict up to `count` tokens after `anchor`, the next token of the
-    /// sequence, which has not been forwarded yet.
-    fn draft(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError>;
+    /// sequence, which has not been forwarded yet. With `taste` the tokens after it are
+    /// going to be chosen, if not always the most likely one.
+    fn draft(
+        &mut self,
+        anchor: u32,
+        count: usize,
+        taste: Option<&Taste>,
+    ) -> Result<Vec<Draft>, EngineError>;
     /// How likely each guess among the tokens of the next `speculate` is reached and right.
     fn expect(&mut self, _chances: &[f32]) {}
     /// Forward `tokens` from `position()` on, or as many as one pass can hold, and
     /// predict what follows each of them. `rewind` can then drop all but the first
     /// at no cost.
-    fn speculate(&mut self, tokens: &[u32], need_logits: bool) -> Result<Speculation, EngineError>;
+    fn speculate(&mut self, tokens: &[u32], need: Need<'_>) -> Result<Speculation, EngineError>;
     /// Logits after each token of the last `speculate` that asked for them.
     fn logit_rows(&self) -> &[f32];
 }
@@ -101,6 +122,9 @@ const LOOKUP_RECOVERY: f32 = 0.01;
 const LOOKUP_ALONE: f32 = 0.8;
 /// Weight of the latest pass in what is known about a draft model.
 const DRAFT_STEP: f32 = 0.06;
+/// Drafts are too sure of themselves. This power of their probability was closest to the
+/// truth in 8,000 guesses for thinking models, with and without random choices.
+const DRAFT_POWER: f32 = 1.4;
 /// Tokens to go without a draft model that does not pay off, at first and at most.
 const DRAFT_PAUSES: (usize, usize) = (16, 256);
 
@@ -112,9 +136,8 @@ struct DraftHabits {
     /// Tokens and time of recent passes with a draft.
     tokens: f32,
     time: f32,
-    /// How often a guess is right, relative to the square of the probability that the
-    /// draft gives it. Drafts are too sure of themselves, and the square was close to the
-    /// truth for stories as well as for programs.
+    /// How often a guess is right, relative to a power of the probability that the draft
+    /// gives it, see [`DRAFT_POWER`].
     trust: f32,
     /// Tokens until the next draft, and how many there will be if that one fails.
     pause: usize,
@@ -129,7 +152,7 @@ impl Default for DraftHabits {
             count: 4,
             tokens: 2.0,
             time: 1.5,
-            trust: 1.0,
+            trust: 0.97,
             pause: 0,
             next_pause: DRAFT_PAUSES.0,
             last: None,
@@ -140,7 +163,7 @@ impl Default for DraftHabits {
 impl DraftHabits {
     /// How likely a guess is right that the draft gives this probability.
     fn chance(&self, probability: f32) -> f32 {
-        (probability * probability * self.trust).min(1.0)
+        (probability.powf(DRAFT_POWER) * self.trust).min(1.0)
     }
 
     /// How many guesses to ask for, up to `room`: all if they cost next to nothing.
@@ -293,6 +316,10 @@ impl NgramIndex {
 pub struct Lookahead {
     max_drafts: usize,
     need_logits: bool,
+    /// How the sampler is going to choose, if not the most likely token.
+    taste: Option<Taste>,
+    /// Nothing else decides about the tokens.
+    only_taste: bool,
     /// Tokens of the last pass from position `start` on. Those up to index `row`
     /// were chosen by the sampler.
     tokens: Vec<u32>,
@@ -317,6 +344,8 @@ impl Lookahead {
         Self {
             max_drafts: max_drafts.min(MAX_PASS_TOKENS - 1),
             need_logits,
+            taste: None,
+            only_taste: false,
             tokens: Vec::new(),
             start: 0,
             row: 0,
@@ -329,6 +358,14 @@ impl Lookahead {
             offered: 0,
             accepted: 0,
         }
+    }
+
+    /// Tell how the sampler is going to choose the tokens after the next [`Self::advance`],
+    /// so that guesses can be chosen in the same way. If `only` that decides,
+    /// [`Self::choose`] may do it without the logits.
+    pub fn expect(&mut self, taste: Option<Taste>, only: bool) {
+        self.taste = taste;
+        self.only_taste = only;
     }
 
     /// Make the prediction after the last token of `history` available, the token
@@ -380,7 +417,10 @@ impl Lookahead {
         } else if room > 0 {
             let draft = match known {
                 Some(draft) => Some(draft),
-                None if runner.can_draft() => runner.draft(token, 1)?.first().copied(),
+                None if runner.can_draft() => runner
+                    .draft(token, 1, self.taste.as_ref())?
+                    .first()
+                    .copied(),
                 None => None,
             };
             if let Some(draft) = draft {
@@ -402,7 +442,12 @@ impl Lookahead {
         }
         runner.expect(&chances);
 
-        self.ahead = runner.speculate(&tokens, self.need_logits)?;
+        let need = match &self.taste {
+            _ if !self.need_logits => Need::Greedy,
+            Some(taste) if self.only_taste => Need::Choice(taste),
+            _ => Need::Logits,
+        };
+        self.ahead = runner.speculate(&tokens, need)?;
         tokens.truncate(self.ahead.greedy.len());
         self.habits.ran(tokens.len() - 1);
         self.start = pos;
@@ -432,7 +477,7 @@ impl Lookahead {
         if sure || count == 0 || !runner.can_draft() {
             return Ok(Vec::new());
         }
-        let mut drafts = runner.draft(token, count)?;
+        let mut drafts = runner.draft(token, count, self.taste.as_ref())?;
         if drafts.is_empty() {
             return Ok(Vec::new());
         }
@@ -445,8 +490,15 @@ impl Lookahead {
     }
 
     /// Whether [`Self::logits`] is available.
-    pub fn needs_logits(&self) -> bool {
-        self.need_logits
+    pub fn has_logits(&self) -> bool {
+        self.need_logits && self.ahead.lists.is_empty()
+    }
+
+    /// The token after the last one given to `advance`, chosen with `rng` as
+    /// [`Self::expect`] said. `None` if that takes the logits.
+    pub fn choose(&self, rng: &mut Rng) -> Option<u32> {
+        let list = self.ahead.lists.get(self.row)?;
+        self.taste.as_ref()?.pick(list, rng)
     }
 
     /// The model's greedy choice after the last token given to `advance`.
@@ -625,7 +677,12 @@ mod tests {
         fn pass_time(&self, tokens: usize) -> f32 {
             0.9 + 0.1 * tokens as f32
         }
-        fn draft(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError> {
+        fn draft(
+            &mut self,
+            anchor: u32,
+            count: usize,
+            _taste: Option<&Taste>,
+        ) -> Result<Vec<Draft>, EngineError> {
             self.draft_calls += 1;
             let mut seen = self.seen.clone();
             seen.push(anchor);
@@ -639,7 +696,7 @@ mod tests {
         fn speculate(
             &mut self,
             tokens: &[u32],
-            need_logits: bool,
+            need: Need<'_>,
         ) -> Result<Speculation, EngineError> {
             assert!(self.seen.len() + tokens.len() <= self.capacity);
             let mut out = Speculation::default();
@@ -653,7 +710,7 @@ mod tests {
                     seen.push(greedy);
                     out.drafts.push(self.drafted(&seen));
                 }
-                if need_logits {
+                if !matches!(need, Need::Greedy) {
                     let row = (0..VOCAB).map(|t| (t == greedy as usize) as u32 as f32);
                     self.rows.extend(row);
                 }

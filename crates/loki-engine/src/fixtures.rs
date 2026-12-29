@@ -640,7 +640,13 @@ pub fn muse_glimmer_tiny_gguf_bytes() -> Vec<u8> {
 
 /// Like [`muse_glimmer_tiny_gguf_bytes`] with heads for which there are all GPU kernels.
 pub fn muse_glimmer_small_gguf_bytes() -> Vec<u8> {
+    muse_glimmer_small_gguf_with(muse_main_spec().n_vocab)
+}
+
+/// [`muse_glimmer_small_gguf_bytes`] with so many tokens.
+pub fn muse_glimmer_small_gguf_with(n_vocab: usize) -> Vec<u8> {
     muse_gguf_bytes(MuseTinySpec {
+        n_vocab,
         n_embd: 64,
         n_ff: 96,
         head_dim: 32,

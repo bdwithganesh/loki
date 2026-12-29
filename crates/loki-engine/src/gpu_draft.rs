@@ -28,6 +28,7 @@ use crate::gpu_layers::{
 };
 use crate::gpu_memory::WeightBuffer;
 use crate::lookahead::Draft;
+use crate::sampler::Taste;
 use crate::EngineError;
 
 /// Most tokens whose hidden states of the large model are taken in one go.
@@ -68,9 +69,9 @@ pub(crate) struct DraftConfig {
     conv_taps: usize,
     conv_group: usize,
     pub(crate) rank: usize,
-    top_k: usize,
+    pub(crate) top_k: usize,
     /// Tokens in the tables of pairs.
-    n_vocab: usize,
+    pub(crate) n_vocab: usize,
     logit_scale: f32,
     logit_cap: f32,
 }
@@ -1054,40 +1055,44 @@ impl DraftModel {
         read_parts(&self.device, &self.gates, floats)
     }
 
-    /// The guesses after `anchor`, from the `logits` that the output matrix of the large
-    /// model gave for the hidden states of [`Self::encode_guesses`], `n_vocab` for each, and
-    /// from their part of [`Self::read_gates`].
+    /// The candidates for a guess, from the logits of all tokens.
+    pub(crate) fn candidates(&self, logits: &[f32]) -> Vec<(u32, f32)> {
+        let known = &logits[..logits.len().min(self.cfg.n_vocab)];
+        let candidates = largest(known, self.cfg.top_k).into_iter();
+        candidates.map(|id| (id, known[id as usize])).collect()
+    }
+
+    /// The guesses after `anchor`, from the [`Self::candidates`] for each of them by the
+    /// logits that the output matrix of the large model gave for the hidden states of
+    /// [`Self::encode_guesses`], and from their part of [`Self::read_gates`]. They are
+    /// chosen with `taste`, or as the most likely ones.
     pub(crate) fn choose(
         &self,
         anchor: u32,
-        logits: &[f32],
+        candidates: &[Vec<(u32, f32)>],
         gates: &[f32],
-        n_vocab: usize,
+        taste: Option<&Taste>,
     ) -> Result<Vec<Draft>, EngineError> {
         let cfg = &self.cfg;
-        let guesses = logits.len() / n_vocab;
+        let mut taste = taste.cloned();
         let code = |table: &str, token: u32| {
             let row = self.file.tensor_row_f32(table, token as usize);
             row.map_err(|err| error(err.to_string()))
         };
         let mut before = anchor;
-        let mut drafts = Vec::with_capacity(guesses);
-        for (logits, gates) in logits
-            .chunks_exact(n_vocab)
-            .zip(gates.chunks_exact(cfg.rank))
-        {
+        let mut drafts = Vec::with_capacity(candidates.len());
+        for (candidates, gates) in candidates.iter().zip(gates.chunks_exact(cfg.rank)) {
             if before as usize >= cfg.n_vocab {
                 break;
             }
-            let known = &logits[..n_vocab.min(cfg.n_vocab)];
             let mut follows = code("selector_predecessor.weight", before)?;
             for (value, gate) in follows.iter_mut().zip(gates) {
                 *value *= gate;
             }
             let mut best = (before, f32::NEG_INFINITY);
-            let mut scores = Vec::with_capacity(cfg.top_k);
-            for token in largest(known, cfg.top_k) {
-                let mut score = known[token as usize] * cfg.logit_scale;
+            let mut scores: Vec<(u32, f32)> = Vec::with_capacity(cfg.top_k);
+            for &(token, logit) in candidates {
+                let mut score = logit * cfg.logit_scale;
                 if cfg.logit_cap > 0.0 {
                     score = cfg.logit_cap * (score / cfg.logit_cap).tanh();
                 }
@@ -1100,17 +1105,27 @@ impl DraftModel {
                 if score > best.1 {
                     best = (token, score);
                 }
-                scores.push(score);
+                scores.push((token, score));
             }
-            let total: f32 = scores.iter().map(|score| (score - best.1).exp()).sum();
+            let total: f32 = scores.iter().map(|(_, score)| (score - best.1).exp()).sum();
             if !total.is_finite() || total <= 0.0 {
                 break;
             }
-            before = best.0;
-            drafts.push(Draft {
+            let mut draft = Draft {
                 token: best.0,
                 probability: 1.0 / total,
-            });
+            };
+            if let Some(taste) = &mut taste {
+                let Some((chosen, probability)) = taste.choose(&scores) else {
+                    break;
+                };
+                draft = Draft {
+                    token: scores[chosen].0,
+                    probability,
+                };
+            }
+            before = draft.token;
+            drafts.push(draft);
         }
         Ok(drafts)
     }
@@ -1620,7 +1635,9 @@ pub(crate) mod tests {
                             }
                         }
                         let logits: Vec<Vec<f32>> = vectors(guesses, VOCAB);
-                        let drafts = model.choose(7, &logits.concat(), &gates[at], VOCAB);
+                        let candidates = logits.iter().map(|logits| model.candidates(logits));
+                        let candidates: Vec<_> = candidates.collect();
+                        let drafts = model.choose(7, &candidates, &gates[at], None);
                         let drafts = drafts.unwrap();
                         let tokens: Vec<u32> = drafts.iter().map(|draft| draft.token).collect();
                         assert_eq!(tokens, reference.walk(7, &want[1..], &logits));

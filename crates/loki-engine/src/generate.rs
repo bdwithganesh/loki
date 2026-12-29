@@ -61,9 +61,9 @@ use crate::qwen4exp::config::{Qwen4ExpConfig, ARCH as QWEN4EXP_ARCH, MAX_QWEN4_E
 use crate::qwen4exp::gpu::Qwen4ExpGpuRunner;
 use crate::qwen4exp::runner::Qwen4ExpRunner;
 use crate::sampler::{
-    apply_logit_bias, greedy_token, is_deterministic_greedy, is_plain_greedy, log_softmax_top,
+    apply_logit_bias, greedy_token, has_penalties, is_deterministic_greedy, log_softmax_top,
     prepare_logits, sample_from_prepared_logits, sample_token, validate_logit_bias, Rng,
-    SamplingParams, TokenLogprobData,
+    SamplingParams, Taste, TokenLogprobData,
 };
 use crate::slot_cache::{self, SlotSnapshotInfo, SnapshotBackend, SnapshotFile, SnapshotHeader};
 use crate::speculative::{
@@ -1220,7 +1220,7 @@ impl RunnerBackend {
             logits: &mut Vec<f32>,
         ) -> Result<(), EngineError> {
             look.advance(runner, history)?;
-            if look.needs_logits() {
+            if look.has_logits() {
                 logits.clear();
                 logits.extend_from_slice(look.logits(runner));
             }
@@ -4576,10 +4576,15 @@ fn has_own_runner(gguf: &GgufFile) -> bool {
     is_own_architecture(gguf.architecture().unwrap_or_default())
 }
 
-/// Whether the models of this architecture have a runner of their own. The GPU makes their
-/// answers one after the other, while standard models without experts share every step.
+/// Whether the models of this architecture have a runner of their own. See
+/// [`answers_in_turn`] for what several requests at a time mean to it.
 pub fn is_own_architecture(arch: &str) -> bool {
     [QWEN4EXP_ARCH, MUSE_GLIMMER_ARCH].contains(&arch)
+}
+
+/// Whether the GPU makes the answers of a model one after the other. Others share its steps.
+pub fn answers_in_turn(arch: &str, experts: usize) -> bool {
+    experts > 0 || is_own_architecture(arch) && arch != MUSE_GLIMMER_ARCH
 }
 
 /// Default budget in MiB for the video memory of a standard model.
@@ -6729,10 +6734,12 @@ impl Engine {
 
         // The model's own drafts serve every request. The logits themselves are
         // only needed when anything but their maximum decides the next token.
-        let greedy_only = req.json_constraint.is_none()
+        let plain = req.json_constraint.is_none()
             && req.logit_bias.is_empty()
             && req.logprobs.is_none()
-            && is_plain_greedy(&req.params);
+            && !has_penalties(&req.params);
+        let greedy_only = plain && is_deterministic_greedy(&req.params);
+        let taste_only = plain && !greedy_only;
 
         // The prompt as the caches know it.
         let images = vision.zip(vision_positions.as_ref());
@@ -7005,12 +7012,22 @@ impl Engine {
                 }
                 slot.make_room(pos + DECODE_ROOM)?;
                 if let Some(look) = look.as_mut() {
+                    look.expect(Taste::new(&req.params, &rng), taste_only);
                     slot.kv_tokens.push(next);
                     let history = std::mem::take(&mut slot.kv_tokens);
                     let result = slot.runner_mut().advance(look, &history, &mut logits);
                     slot.kv_tokens = history;
                     result?;
-                    chosen = greedy_only.then(|| look.greedy());
+                    chosen = if greedy_only {
+                        Some(look.greedy())
+                    } else {
+                        look.choose(&mut rng)
+                    };
+                    if chosen.is_none() && !look.has_logits() {
+                        // The runner checked that its lists are enough.
+                        let message = "a list of likely tokens was too short";
+                        return Err(EngineError::Inference(message.into()));
+                    }
                 } else {
                     let l = slot.runner_mut().forward_token(next, pos)?;
                     logits.clear();

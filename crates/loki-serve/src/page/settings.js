@@ -228,8 +228,8 @@ function loadForm(model, loaded) {
     model.together ? line("Made for", "Sets the next two. The memory is divided so that the model stays on the graphics processor.", made) : null,
     line("Memory for a chat, in tokens", `The more, the longer a chat can be.${model.context ? ` The model was made for up to ${model.context.toLocaleString()}.` : ""}`,
       number("context", { least: 256, most: 1048576, hint: automatic(draft.slots === kept.slots ? now?.context?.toLocaleString() : "") })),
-    line("Answers at the same moment", model.together ? "Further agents and chats take turns. Every one of these needs memory of its own."
-      : "Further agents and chats take turns. This kind of model makes its answers one after the other, so more than 2 rarely help.",
+    line("Answers at the same moment", model.turns ? "Further agents and chats take turns. This kind of model makes its answers one after the other, so more than 2 rarely help."
+      : "Further agents and chats take turns. Every one of these needs memory of its own.",
       number("slots", { least: 1, most: 64, hint: automatic(kept.slots === undefined ? now?.slots : "") })),
     line("Processor", about.gpus.length ? `This computer has ${about.gpus.join(" and ")}.` : "This computer has no graphics processor that Loki can use.",
       choice("device", { "": "Automatic", gpu: "Graphics processor", cpu: "Main processor" })),

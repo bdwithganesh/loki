@@ -43,6 +43,8 @@ mod gpu_layers;
 pub mod gpu_lru;
 #[cfg(feature = "gpu")]
 pub mod gpu_memory;
+#[cfg(feature = "gpu")]
+mod gpu_shortlist;
 pub mod grammar;
 pub mod host_cache;
 mod keeps;
@@ -111,9 +113,10 @@ pub use expert_tier::{
 };
 pub use forward::{KvCache, Runner};
 pub use generate::{
-    is_own_architecture, validate_muse_options, validate_qwen4exp_options, DiskCache, Engine,
-    EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
-    LogprobsConfig, ModelInfo, SlotStatus, StreamEvent, TokenLogprobEntry, TokenLogprobTop,
+    answers_in_turn, is_own_architecture, validate_muse_options, validate_qwen4exp_options,
+    DiskCache, Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput,
+    GenerationStats, LogprobsConfig, ModelInfo, SlotStatus, StreamEvent, TokenLogprobEntry,
+    TokenLogprobTop,
 };
 #[cfg(feature = "gpu")]
 pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, LruView};

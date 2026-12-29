@@ -17,6 +17,7 @@ use crate::gpu_layers::{
     SharedAttention, StepParams, Steps, FEW_TO,
 };
 use crate::gpu_layers::{ATTENTION, ATTENTION_I8};
+use crate::gpu_shortlist::{self, Listed};
 
 /// Tokens per pass.
 pub(super) const TOKENS: usize = 256;
@@ -29,7 +30,7 @@ pub(super) use crate::gpu_layers::{FEW, ROWS};
 /// those of each sequence.
 const OPS_PER_LAYER: usize = 24;
 const OPS_PER_PART: usize = 5;
-const LAST_OPS: usize = 4 + SEQUENCES;
+const LAST_OPS: usize = 4 + 2 * SEQUENCES;
 /// Layers per command buffer in passes with few tokens.
 const FEW_LAYERS: usize = 4;
 
@@ -47,6 +48,8 @@ struct Places {
     ffn_in: Region,
     /// Of up to [`ROWS`] tokens, if the output matrix is on the GPU.
     logits: Region,
+    /// The likely ones among them.
+    lists: Region,
     /// For the attention of so many, with up to [`FEW_TO`] of each sequence.
     parts: Region,
     /// The vectors that the matrix units of a GPU take, and their scales.
@@ -72,6 +75,7 @@ fn places(cfg: &MuseGlimmerConfig, tokens: usize, full_gpu: bool) -> (Places, u6
         proj: regions.add(cfg.n_embd, tokens),
         ffn_in: regions.add(2 * cfg.n_ff, tokens),
         logits: regions.add(cfg.n_vocab, if full_gpu { ROWS } else { 0 }),
+        lists: regions.add(gpu_shortlist::FLOATS, if full_gpu { ROWS } else { 0 }),
         parts: regions.add(part_floats, ROWS),
         halves: regions.add(Halves::floats(longest), Halves::blocks(tokens)),
         scales: regions.add(tokens, 1),
@@ -95,6 +99,7 @@ struct Kernels {
     sigmoid_gate: wgpu::ComputePipeline,
     silu_gate: wgpu::ComputePipeline,
     bend: wgpu::ComputePipeline,
+    shortlist: wgpu::ComputePipeline,
     save: wgpu::ComputePipeline,
 }
 
@@ -109,7 +114,7 @@ pub(super) struct PromptPass {
     /// Matrices of each layer in [`GpuLayer::matrices`] order.
     weights: Vec<Vec<wgpu::BindGroup>>,
     head: Option<wgpu::BindGroup>,
-    /// The logits, or the hidden states for the layers on the processor.
+    /// The logits or lists, or the hidden states for the layers on the processor.
     results: wgpu::Buffer,
     /// For copies of hidden states to the draft model.
     to_draft: Option<wgpu::BindGroup>,
@@ -138,6 +143,8 @@ pub(super) struct Part<'a> {
     pub(super) tokens: usize,
     /// How many of the last tokens are to get logits.
     pub(super) logits: usize,
+    /// If a list of the likely tokens is wanted instead of all logits.
+    pub(super) listed: Option<Listed>,
     /// What a draft model knows of the sequence. It gets to know the tokens.
     pub(super) draft: Option<&'a mut DraftCache>,
 }
@@ -149,6 +156,7 @@ struct Sequence<'a> {
     start: usize,
     tokens: usize,
     logits: usize,
+    listed: Option<Listed>,
     /// First token among those of the pass.
     first: usize,
     /// The same among the tokens of the sequences with up to [`FEW_TO`] of them.
@@ -181,7 +189,7 @@ impl PromptPass {
         let scratch = resize.allocate("muse-prompt", bytes, Placement::Vram)?;
         drop(resize);
         let results = if shared.full_gpu {
-            ROWS * cfg.n_vocab
+            ROWS * cfg.n_vocab.max(gpu_shortlist::FLOATS)
         } else {
             tokens * cfg.n_embd
         };
@@ -236,6 +244,7 @@ impl PromptPass {
             sigmoid_gate: step("sigmoid_gate"),
             silu_gate: step("silu_gate"),
             bend: step("bend"),
+            shortlist: gpu_shortlist::pipeline(device, &layout),
             save: step("save"),
             products: Products::new(layout, cores),
         };
@@ -300,7 +309,7 @@ impl PromptPass {
     }
 
     /// Run the tokens of all `parts`, with the normalised embeddings `x` of each, through
-    /// all layers. [`Self::results`] then gives the logits for those tokens
+    /// all layers. [`Self::results`] then gives the logits or lists for those tokens
     /// that are to get some, or all hidden states if there are layers on the processor.
     pub(super) fn run(
         &mut self,
@@ -351,6 +360,7 @@ impl PromptPass {
                     start: part.start,
                     tokens: part.tokens,
                     logits: part.logits,
+                    listed: part.listed,
                     first,
                     few,
                 };
@@ -401,14 +411,18 @@ impl PromptPass {
                     .collect();
                 model.encode_context(&mut encoder, &mut parts)?;
             }
-            let (from, floats) = if shared.full_gpu {
-                (self.places.logits, logits * cfg.n_vocab)
-            } else {
-                (self.places.x, tokens * cfg.n_embd)
-            };
-            if last && floats > 0 {
-                let bytes = (floats * 4) as u64;
-                encoder.copy_buffer_to_buffer(&self.scratch, from.byte(), &self.results, 0, bytes);
+            if last && shared.full_gpu {
+                let (mut row, mut to) = (0, 0);
+                for sequence in &sequences {
+                    let from = match sequence.listed {
+                        Some(_) => self.places.lists,
+                        None => self.places.logits,
+                    };
+                    to += self.copy_rows(&mut encoder, from, row..row + sequence.logits, to);
+                    row += sequence.logits;
+                }
+            } else if last {
+                self.copy_rows(&mut encoder, self.places.x, 0..tokens, 0);
             }
             queue.write_buffer(&self.params, sent as u64, &params.data[sent..]);
             sent = params.data.len();
@@ -416,6 +430,39 @@ impl PromptPass {
                 .push(device, queue.submit(Some(encoder.finish())));
         }
         Ok(())
+    }
+
+    /// Copy some rows of a region to the `results` from byte `to` on. Returns their size.
+    fn copy_rows(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        from: Region,
+        rows: std::ops::Range<usize>,
+        to: u64,
+    ) -> u64 {
+        let bytes = from.from_token(rows.end).byte() - from.from_token(rows.start).byte();
+        if bytes > 0 {
+            let from = from.from_token(rows.start).byte();
+            encoder.copy_buffer_to_buffer(&self.scratch, from, &self.results, to, bytes);
+        }
+        bytes
+    }
+
+    /// Some rows of the logits of the last pass, of which [`Self::results`] gave lists.
+    pub(super) fn logits(
+        &mut self,
+        shared: &MuseGlimmerGpuShared,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Vec<f32>, EngineError> {
+        let label = Some("muse-logits");
+        let descriptor = wgpu::CommandEncoderDescriptor { label };
+        let mut encoder = shared.device.create_command_encoder(&descriptor);
+        let floats = rows.len() * shared.cfg.n_vocab;
+        self.copy_rows(&mut encoder, self.places.logits, rows, 0);
+        let submission = shared.queue.submit(Some(encoder.finish()));
+        self.in_flight.push(&shared.device, submission);
+        let mut parts = read_parts(&shared.device, &self.results, &[floats])?;
+        Ok(parts.pop().unwrap_or_default())
     }
 
     /// Give the hidden states before a layer to the draft model, if it wants them.
@@ -440,14 +487,15 @@ impl PromptPass {
 
     /// Let a draft model guess what follows the last token of each sequence, see
     /// [`DraftModel::encode_guesses`]. [`Self::results`] then gives the output matrix times
-    /// the hidden states of all guesses.
+    /// the hidden states of all guesses, or lists of the largest of these logits. Returns
+    /// whether it is lists.
     pub(super) fn guess(
         &mut self,
         shared: &MuseGlimmerGpuShared,
         model: &mut DraftModel,
         parts: &mut [DraftPart<'_>],
         x: &[f32],
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         let (cfg, device, queue) = (&shared.cfg, &shared.device, &shared.queue);
         let matrix = shared.head.as_ref().map(GpuMatrix::matrix);
         let matrix = matrix.ok_or_else(|| gpu_err("the output matrix is not on the GPU"))?;
@@ -458,19 +506,27 @@ impl PromptPass {
         let (hidden, from) = model.encode_guesses(&mut encoder, parts, x)?;
         let (h, bytes) = (self.places.h, (guesses * cfg.n_embd * 4) as u64);
         encoder.copy_buffer_to_buffer(hidden, from.byte(), &self.scratch, h.byte(), bytes);
-        let mut params = ParamWriter::new(Vec::new(), shared.uniform_stride, 2);
+        let mut params = ParamWriter::new(Vec::new(), shared.uniform_stride, 3);
         let mut steps = Steps::new(&mut encoder, &mut params, guesses);
         let bindings = self.head.as_ref().ok_or_else(|| gpu_err("no bindings"))?;
         let products = &self.kernels.products;
         steps.vectors(products, &self.plain, h, cfg.n_embd)?;
-        steps.multiply(products, (&matrix, bindings), h, self.places.logits)?;
+        let (logits, lists) = (self.places.logits, self.places.lists);
+        steps.multiply(products, (&matrix, bindings), h, logits)?;
+        let known = cfg.n_vocab.min(model.cfg.n_vocab);
+        let listed = Listed::most(model.cfg.top_k).filter(|_| known % 4 == 0);
+        if let Some(listed) = listed {
+            let params = listed.params(logits, lists, known);
+            let grid = (guesses as u32, 1, 1);
+            steps.dispatch(&self.kernels.shortlist, &self.plain, &params, grid)?;
+        }
         drop(steps);
-        let (from, bytes) = (self.places.logits, (guesses * cfg.n_vocab * 4) as u64);
-        encoder.copy_buffer_to_buffer(&self.scratch, from.byte(), &self.results, 0, bytes);
+        let from = if listed.is_some() { lists } else { logits };
+        self.copy_rows(&mut encoder, from, 0..guesses, 0);
         queue.write_buffer(&self.params, 0, &params.data);
         self.in_flight
             .push(device, queue.submit(Some(encoder.finish())));
-        Ok(())
+        Ok(listed.is_some())
     }
 
     /// What the last pass has left for the processor, so many `floats` for each sequence.
@@ -676,7 +732,20 @@ impl PromptPass {
             cap: cfg.final_logit_softcap.unwrap_or(0.0),
             ..gated(at.logits, at.logits, at.logits, cfg.n_vocab)
         };
-        steps.run(&kernels.bend, &self.plain, &bend, cfg.n_vocab.div_ceil(256))
+        steps.run(&kernels.bend, &self.plain, &bend, cfg.n_vocab.div_ceil(256))?;
+        let mut row = 0;
+        steps.together(|steps| {
+            for part in parts {
+                if let Some(listed) = part.listed.filter(|_| part.logits > 0) {
+                    let [logits, lists] = [at.logits, at.lists].map(|a| a.from_token(row));
+                    let params = listed.params(logits, lists, cfg.n_vocab);
+                    let grid = (part.logits as u32, 1, 1);
+                    steps.dispatch(&kernels.shortlist, &self.plain, &params, grid)?;
+                }
+                row += part.logits;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -702,7 +771,7 @@ mod tests {
     use super::*;
     use crate::gpu_draft::{self, DraftFile};
     use crate::lookahead::Lookahead;
-    use crate::sampler::argmax;
+    use crate::sampler::{argmax, sample_token, Rng, SamplingParams};
     use std::time::Instant;
 
     /// Guesses change how fast the tokens come, not which.
@@ -735,7 +804,7 @@ mod tests {
                 let mut rows = Vec::new();
                 while history.len() < 100 {
                     look.advance(runner, &history).unwrap();
-                    if look.needs_logits() {
+                    if look.has_logits() {
                         rows.extend(look.logits(runner).iter().map(|v| v.to_bits()));
                     }
                     history.push(look.greedy());
@@ -749,6 +818,105 @@ mod tests {
             assert_eq!(alone, helped);
             assert!(logits == same, "the logits differ");
             assert!(*guesses > 0, "nothing was guessed");
+        }
+    }
+
+    /// A random answer is the same whether it is chosen from lists or from all logits, one
+    /// token at a time or among guesses.
+    #[test]
+    fn random_answers_do_not_depend_on_guesses() {
+        check_random_answers(64);
+    }
+
+    /// The kernels for several tokens are not for every size of the vocabulary. Then there is
+    /// one token at a time, with all logits.
+    #[test]
+    fn random_answers_for_an_odd_number_of_tokens() {
+        check_random_answers(66);
+    }
+
+    fn check_random_answers(n_vocab: usize) {
+        let bytes = crate::fixtures::muse_glimmer_small_gguf_with(n_vocab);
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+        let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+        let layers = cfg.n_layer;
+        let new = || MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), 128, layers, None);
+        let Ok(mut alone) = new() else {
+            eprintln!("skipped: no GPU");
+            return;
+        };
+        let mut helped = new().unwrap();
+        let shape = [cfg.n_embd, 16, cfg.n_vocab, 96];
+        let draft = gpu_draft::tests::random_model(shape, [2, 5], false, GgmlType::F32);
+        let draft = DraftFile::new(draft).unwrap();
+        let loaded = MuseGlimmerGpuRunner::load_draft(vec![&mut helped], draft);
+        assert_eq!(loaded.is_ok(), n_vocab % 4 == 0);
+        let prompt: Vec<u32> = (0..20).map(|i| 6 + i * 13 % 50).collect();
+        // Lists are too short for the last one.
+        let tastes = [
+            (0.7, 0.95, 40),
+            (1.5, 0.9, 0),
+            (1.0, 1.0, 3),
+            (0.1, 1.0, 0),
+            (0.1, 0.9999, 0),
+        ];
+        for (temperature, top_p, top_k) in tastes {
+            let params = SamplingParams {
+                temperature,
+                top_p,
+                top_k,
+                ..SamplingParams::default()
+            };
+            let mut rng = Rng::new(17);
+            let mut logits = alone.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+            let mut want = prompt.clone();
+            while want.len() < 100 {
+                let token = sample_token(&mut logits, &[], &params, &mut rng).unwrap();
+                want.push(token);
+                logits = alone.forward_token(token, want.len() - 1).unwrap().to_vec();
+            }
+            for only in [true, false] {
+                let mut rng = Rng::new(17);
+                let mut logits = helped.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+                let mut look = Lookahead::new(6, true);
+                let mut got = prompt.clone();
+                got.push(sample_token(&mut logits, &[], &params, &mut rng).unwrap());
+                let mut lists = 0;
+                while got.len() < 100 {
+                    look.expect(Taste::new(&params, &rng), only);
+                    look.advance(&mut helped, &got).unwrap();
+                    lists += usize::from(!look.has_logits());
+                    let listed = look.choose(&mut rng);
+                    got.push(listed.unwrap_or_else(|| {
+                        let mut logits = look.logits(&helped).to_vec();
+                        sample_token(&mut logits, &[], &params, &mut rng).unwrap()
+                    }));
+                }
+                assert_eq!(got, want, "{params:?}, only {only}");
+                if !only || n_vocab % 4 != 0 {
+                    assert_eq!(lists, 0);
+                } else if top_p == 0.9999 {
+                    assert!(lists < 79);
+                } else {
+                    assert_eq!(lists, 79);
+                }
+                assert!(loaded.is_err() || look.stats().1 > 0, "nothing was guessed");
+                helped.reset();
+            }
+            alone.reset();
+        }
+        // The same for the most likely tokens.
+        let mut history = prompt.clone();
+        let logits = alone.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+        history.push(argmax(&logits));
+        helped.prefill_batch(&prompt, 0, true).unwrap();
+        let mut look = Lookahead::new(6, false);
+        while history.len() < 100 {
+            look.advance(&mut helped, &history).unwrap();
+            let pos = history.len() - 1;
+            let logits = alone.forward_token(history[pos], pos).unwrap();
+            assert_eq!(look.greedy(), argmax(logits), "at {pos}");
+            history.push(look.greedy());
         }
     }
 
@@ -866,7 +1034,7 @@ mod tests {
             let mut times: Vec<f64> = (0..15)
                 .map(|_| {
                     let begin = Instant::now();
-                    assert_eq!(runner.guess(1000, count).unwrap().len(), count);
+                    assert_eq!(runner.guess(1000, count, None).unwrap().len(), count);
                     begin.elapsed().as_secs_f64() * 1e3
                 })
                 .collect();
@@ -878,7 +1046,8 @@ mod tests {
                 .map(|_| {
                     runner.rewind(600).unwrap();
                     let begin = Instant::now();
-                    runner.pass(&tokens[..count], 600, count).unwrap();
+                    let greedy = rounds::Wanted::Greedy;
+                    runner.pass(&tokens[..count], 600, count, greedy).unwrap();
                     begin.elapsed().as_secs_f64() * 1e3
                 })
                 .collect();
@@ -905,8 +1074,10 @@ mod tests {
             runner.prefill_batch(&tokens[..start], 0, true).unwrap();
             let mut pass = |tokens: &[u32], after: usize| {
                 runner.rewind(start + after).unwrap();
-                let pass = runner.pass(tokens, start + after, tokens.len());
-                pass.unwrap().expect("the kernels fit the model").1
+                let wanted = rounds::Wanted::Logits;
+                let pass = runner.pass(tokens, start + after, tokens.len(), wanted);
+                let (_, found) = pass.unwrap().expect("the kernels fit the model");
+                found.floats().unwrap()
             };
             let few = &tokens[start..start + FEW];
             let alone: Vec<Vec<f32>> = (0..FEW).map(|i| pass(&few[i..=i], i)).collect();

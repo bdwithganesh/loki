@@ -38,7 +38,7 @@ use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_errors::ErrorScope;
 use crate::keeps::{InVram, Marks, Rows};
-use crate::lookahead::{Draft, Speculation, SpeculativeRunner};
+use crate::lookahead::{Draft, Need, Speculation, SpeculativeRunner};
 use crate::prompt_images::PromptImages;
 use crate::qwen4exp::config::{Qwen4ExpConfig, Qwen4ExpGpuLayout, HC_STREAMS, PLE_LAYER};
 use crate::qwen4exp::ngram::{lookup_rows, NgramError};
@@ -4270,6 +4270,7 @@ impl Qwen4ExpGpuRunner {
                 .map(|i| rings.candidate(after(tokens.len()) + 1 + i))
                 .collect(),
             greedy,
+            lists: Vec::new(),
         })
     }
 
@@ -6014,10 +6015,16 @@ impl SpeculativeRunner for Qwen4ExpGpuRunner {
     fn can_draft(&self) -> bool {
         Qwen4ExpGpuRunner::can_draft(self)
     }
-    fn draft(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError> {
+    fn draft(
+        &mut self,
+        anchor: u32,
+        count: usize,
+        _taste: Option<&crate::sampler::Taste>,
+    ) -> Result<Vec<Draft>, EngineError> {
         Qwen4ExpGpuRunner::draft(self, anchor, count)
     }
-    fn speculate(&mut self, tokens: &[u32], need_logits: bool) -> Result<Speculation, EngineError> {
+    fn speculate(&mut self, tokens: &[u32], need: Need<'_>) -> Result<Speculation, EngineError> {
+        let need_logits = !matches!(need, Need::Greedy);
         Qwen4ExpGpuRunner::speculate(self, tokens, self.pos, 0, need_logits)
     }
     fn logit_rows(&self) -> &[f32] {

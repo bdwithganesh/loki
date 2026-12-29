@@ -36,7 +36,7 @@ use crate::gpu_layers::{
 };
 use crate::gpu_memory::WeightBuffer;
 use crate::keeps::{Both, InVram, Keeps, Marks, Memory, Rows, Vram};
-use crate::lookahead::{Draft, Speculation, SpeculativeRunner};
+use crate::lookahead::{Draft, Need, Speculation, SpeculativeRunner};
 use crate::muse_glimmer::config::{
     source_rotary_split_half, MuseGlimmerConfig, MuseGlimmerGpuSummary,
 };
@@ -46,11 +46,12 @@ use crate::muse_glimmer::state::SlotState;
 use crate::on_demand::OnDemand;
 use crate::planner::{budget_bytes_from_mib, MIB};
 use crate::prompt_images::PromptImages;
-use crate::sampler::argmax;
+use crate::sampler::{argmax, Taste};
 use crate::EngineError;
 
 mod prompt;
 mod rounds;
+use rounds::{Found, Wanted};
 
 fn gpu_err(msg: impl Into<String>) -> EngineError {
     EngineError::Inference(format!("muse-glimmer gpu: {}", msg.into()))
@@ -1364,8 +1365,14 @@ impl MuseGlimmerGpuShared {
                 max_buffer,
                 max_binding,
             )?;
-            let dummy_weight =
-                make_storage(&device, "muse-dummy-weight", 4, wgpu::BufferUsages::empty())?;
+            // wgpu checks the size of a binding for all kernels of a pass as the first one
+            // needs it, also for those that do not use it.
+            let dummy_weight = make_storage(
+                &device,
+                "muse-dummy-weight",
+                16,
+                wgpu::BufferUsages::empty(),
+            )?;
             let dummy_kv = make_storage(&device, "muse-dummy-kv", 16, wgpu::BufferUsages::empty())?;
 
             let hidden = cfg.n_embd;
@@ -2315,8 +2322,8 @@ impl MuseGlimmerGpuRunner {
                 capacity: self.capacity,
             });
         }
-        match self.pass(&[token], pos, 1)? {
-            Some((_, logits)) => self.logits = logits,
+        match self.pass(&[token], pos, 1, Wanted::Logits)? {
+            Some((_, logits)) => self.logits = logits.floats()?,
             None => {
                 self.run_forward(token, pos, true)?;
             }
@@ -2372,7 +2379,9 @@ impl MuseGlimmerGpuRunner {
         let mut done = 0;
         while done < tokens.len() {
             let (rest, pos) = (&tokens[done..], start_pos + done);
-            if let Some((count, logits)) = self.pass(rest, pos, usize::from(need_last_logits))? {
+            let wanted = usize::from(need_last_logits);
+            if let Some((count, logits)) = self.pass(rest, pos, wanted, Wanted::Logits)? {
+                let logits = logits.floats()?;
                 if !logits.is_empty() {
                     self.logits = logits;
                 }
@@ -2403,21 +2412,23 @@ impl MuseGlimmerGpuRunner {
     /// all hidden states if there are layers on the processor. If `logits` is the number
     /// of tokens, all that ran get some. `None` if the kernels for that cannot be used.
     ///
-    /// Other sequences may take part in the pass.
+    /// Other sequences may take part in the pass. What is `wanted` may come instead of the
+    /// logits.
     fn pass(
         &mut self,
         tokens: &[u32],
         pos: usize,
         logits: usize,
-    ) -> Result<Option<(usize, Vec<f32>)>, EngineError> {
+        wanted: Wanted,
+    ) -> Result<Option<(usize, Found)>, EngineError> {
         let shared = Arc::clone(&self.shared);
         let Some(room) = shared.room() else {
             return Ok(None);
         };
         let n_embd = shared.cfg.n_embd;
-        let wanted = tokens.len();
+        let asked = tokens.len();
         // A few more show that a rest would follow.
-        let tokens = &tokens[..wanted.min(room.tokens + FEW_TO + 1)];
+        let tokens = &tokens[..asked.min(room.tokens + FEW_TO + 1)];
         let mut x = vec![0.0f32; tokens.len() * n_embd];
         for (i, row) in x.chunks_exact_mut(n_embd).enumerate() {
             self.input_row(tokens[i], pos + i, row)?;
@@ -2439,7 +2450,8 @@ impl MuseGlimmerGpuRunner {
         let work = rounds::Work::Pass {
             x,
             tokens: tokens.len(),
-            logits: if tokens.len() == wanted { logits } else { 0 },
+            logits: if tokens.len() == asked { logits } else { 0 },
+            wanted,
             caches,
             capacity: self.capacity,
             chances: std::mem::take(&mut self.chances),
@@ -2490,7 +2502,12 @@ impl MuseGlimmerGpuRunner {
 
     /// Guesses of the draft model for up to `count` tokens after `anchor`, the token that
     /// comes next. None if there is no such model, or it does not know the text.
-    fn guess(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError> {
+    fn guess(
+        &mut self,
+        anchor: u32,
+        count: usize,
+        taste: Option<&Taste>,
+    ) -> Result<Vec<Draft>, EngineError> {
         let shared = Arc::clone(&self.shared);
         let (Some(Some(room)), Some(model), true) =
             (shared.room.get(), shared.draft.get(), self.draft.is_some())
@@ -2502,14 +2519,12 @@ impl MuseGlimmerGpuRunner {
             return Ok(Vec::new());
         }
         let work = rounds::Work::Guess { anchor, count };
-        let rounds::Answer::Guess { logits, gates } = self.join(self.pos, *room, work)? else {
+        let answer = self.join(self.pos, *room, work)?;
+        let rounds::Answer::Guess { candidates, gates } = answer else {
             return Err(gpu_err("a pass instead of guesses"));
         };
-        if logits.is_empty() {
-            return Ok(Vec::new());
-        }
         let model = model.read().unwrap_or_else(PoisonError::into_inner);
-        model.choose(anchor, &logits, &gates, shared.cfg.n_vocab)
+        model.choose(anchor, &candidates, &gates, taste)
     }
 
     /// Normalised embedding of the token at `pos`, or the row of its image.
@@ -2604,8 +2619,8 @@ impl MuseGlimmerGpuRunner {
                 self.pos
             )));
         }
-        if let Some((_, hidden)) = self.pass(&[token], pos, 0)? {
-            return Ok(hidden);
+        if let Some((_, hidden)) = self.pass(&[token], pos, 0, Wanted::Logits)? {
+            return hidden.floats();
         }
         let hidden = self.run_forward(token, pos, false)?;
         hidden.ok_or_else(|| gpu_err("partial GPU runner did not return a hidden state"))
@@ -3150,15 +3165,20 @@ impl SpeculativeRunner for MuseGlimmerGpuRunner {
         }
     }
 
-    fn draft(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError> {
-        self.guess(anchor, count)
+    fn draft(
+        &mut self,
+        anchor: u32,
+        count: usize,
+        taste: Option<&Taste>,
+    ) -> Result<Vec<Draft>, EngineError> {
+        self.guess(anchor, count, taste)
     }
 
     fn expect(&mut self, chances: &[f32]) {
         self.chances = chances.to_vec();
     }
 
-    fn speculate(&mut self, tokens: &[u32], need_logits: bool) -> Result<Speculation, EngineError> {
+    fn speculate(&mut self, tokens: &[u32], need: Need<'_>) -> Result<Speculation, EngineError> {
         self.ensure_full()?;
         let n_vocab = self.shared.cfg.n_vocab;
         let room = self.capacity.saturating_sub(self.pos);
@@ -3172,17 +3192,32 @@ impl SpeculativeRunner for MuseGlimmerGpuRunner {
                 capacity: self.capacity,
             });
         };
-        self.rows = match self.pass(tokens, self.pos, tokens.len())? {
-            Some((_, rows)) => rows,
-            None => self.forward_token(first, self.pos)?.to_vec(),
+        let wanted = match need {
+            Need::Greedy => Wanted::Greedy,
+            Need::Choice(taste) => Wanted::Choice(taste.clone()),
+            Need::Logits => Wanted::Logits,
         };
-        let greedy = self.rows.chunks_exact(n_vocab).map(argmax).collect();
-        if !need_logits {
-            self.rows.clear();
-        }
-        Ok(Speculation {
-            greedy,
-            ..Speculation::default()
+        self.rows.clear();
+        let found = match self.pass(tokens, self.pos, tokens.len(), wanted)? {
+            Some((_, found)) => found,
+            None => Found::Floats(self.forward_token(first, self.pos)?.to_vec()),
+        };
+        Ok(match found {
+            Found::Lists(lists) => Speculation {
+                greedy: lists.iter().map(|list| list.tokens[0].0).collect(),
+                lists,
+                ..Speculation::default()
+            },
+            Found::Floats(rows) => {
+                let greedy = rows.chunks_exact(n_vocab).map(argmax).collect();
+                if !matches!(need, Need::Greedy) {
+                    self.rows = rows;
+                }
+                Speculation {
+                    greedy,
+                    ..Speculation::default()
+                }
+            }
         })
     }
 
@@ -3487,11 +3522,11 @@ impl MuseGlimmerHybridRunner {
                 self.cpu.position()
             )));
         }
-        let Some((count, hidden)) = self.gpu.pass(tokens, pos, 0)? else {
+        let Some((count, hidden)) = self.gpu.pass(tokens, pos, 0, Wanted::Logits)? else {
             return Ok(None);
         };
         let want = need_last_logits && count == tokens.len();
-        if self.cpu.forward_from_hidden(&hidden, pos, want)? {
+        if self.cpu.forward_from_hidden(&hidden.floats()?, pos, want)? {
             return Ok(Some(count));
         }
         // The layers on the processor may have stopped anywhere.
