@@ -76,6 +76,14 @@ impl Found {
     }
 }
 
+/// The place of a prompt among those that wait, the least one first: `number` counts them,
+/// and `rest` tokens are left. A later one goes first only if it is so much shorter that
+/// waiting would be worse. No prompt waits for ever, as later ones get larger numbers.
+pub(super) fn turn(number: u64, rest: usize) -> u64 {
+    const LATER: u64 = 256;
+    number * LATER + rest as u64
+}
+
 pub(super) enum Work {
     Pass {
         /// Normalised embeddings of the tokens.
@@ -88,7 +96,7 @@ pub(super) enum Work {
         capacity: usize,
         /// How likely the tokens after the first are of use, if they are guesses.
         chances: Vec<f32>,
-        /// Prompts with a smaller number came earlier.
+        /// The place among the prompts, see [`turn`].
         turn: u64,
     },
     /// So many tokens after this one, which comes next.
@@ -579,9 +587,11 @@ mod tests {
         assert_eq!(plan(&[step(5), step(8)], MIXED), [(0, 5), (1, 8)]);
         assert_eq!(plan(&[prompt(1000)], MIXED), [(0, 256)]);
         assert_eq!(plan(&[prompt(100), prompt(50)], MIXED), [(0, 100), (1, 50)]);
-        // The one that came first is first.
+        // The one that came first is first, unless the other one is much shorter.
+        assert!(turn(7, 1000) < turn(8, 800) && turn(7, 1000) > turn(8, 700));
+        assert!(turn(7, 20_000) < turn(100, 1));
         let [mut late, mut early] = [prompt(1000), prompt(300)];
-        (late.turn, early.turn) = (8, 7);
+        (late.turn, early.turn) = (turn(8, 1000), turn(7, 300));
         assert_eq!(plan(&[late, early], MIXED), [(1, 256)]);
         early.tokens = 44;
         assert_eq!(plan(&[late, early], MIXED), [(1, 44), (0, 208)]);

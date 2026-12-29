@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use bytemuck::{Pod, Zeroable};
 use loki_gguf::{GgmlType, GgufFile, Value};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{join_rotary_pairs, KvCacheType};
@@ -1715,6 +1716,7 @@ impl MuseGlimmerGpuShared {
                 rows: Vec::new(),
                 chances: Vec::new(),
                 prompt: (0, 0),
+                prompt_end: 0,
             })
         })();
         let scope_result = scopes.finish();
@@ -2008,6 +2010,8 @@ pub struct MuseGlimmerGpuRunner {
     chances: Vec<f32>,
     /// When it was the turn of the last prompt, and the position up to which it ran.
     prompt: (u64, usize),
+    /// Where the prompt ends that is being read, as far as somebody said so.
+    prompt_end: usize,
     /// Image rows of the current prompt.
     images: PromptImages,
 }
@@ -2398,6 +2402,12 @@ impl MuseGlimmerGpuRunner {
         })
     }
 
+    /// Tell that a prompt follows up to position `end`, in several parts. Short ones may go
+    /// first if several sequences wait.
+    pub(crate) fn expect_prompt(&mut self, end: usize) {
+        self.prompt_end = end;
+    }
+
     /// Prompt tokens that go through the layers together: 1 if the kernels for that do
     /// not fit the model or its memory.
     pub fn prompt_chunk(&self) -> usize {
@@ -2430,8 +2440,13 @@ impl MuseGlimmerGpuRunner {
         // A few more show that a rest would follow.
         let tokens = &tokens[..asked.min(room.tokens + FEW_TO + 1)];
         let mut x = vec![0.0f32; tokens.len() * n_embd];
-        for (i, row) in x.chunks_exact_mut(n_embd).enumerate() {
-            self.input_row(tokens[i], pos + i, row)?;
+        let input = |(i, row): (usize, &mut [f32])| self.input_row(tokens[i], pos + i, row);
+        if tokens.len() > FEW_TO {
+            // The GPU has nothing to do until they are there.
+            let rows = x.par_chunks_exact_mut(n_embd).enumerate();
+            rows.try_for_each(input)?;
+        } else {
+            x.chunks_exact_mut(n_embd).enumerate().try_for_each(input)?;
         }
         let caches = match &self.prompt_caches {
             Some(caches) => Arc::clone(caches),
@@ -2444,7 +2459,9 @@ impl MuseGlimmerGpuRunner {
                 Arc::clone(self.prompt_caches.insert(caches))
             }
         };
-        if pos == 0 || pos != self.prompt.1 {
+        // Steps of an answer do not count. They would make later prompts look very late.
+        let is_prompt = logits != asked || asked > prompt::FEW;
+        if is_prompt && (pos == 0 || pos != self.prompt.1) {
             self.prompt.0 = shared.prompts.fetch_add(1, Ordering::Relaxed);
         }
         let work = rounds::Work::Pass {
@@ -2455,7 +2472,7 @@ impl MuseGlimmerGpuRunner {
             caches,
             capacity: self.capacity,
             chances: std::mem::take(&mut self.chances),
-            turn: self.prompt.0,
+            turn: rounds::turn(self.prompt.0, self.prompt_end.max(pos + asked) - pos),
         };
         let answer = self.join(pos, room, work);
         let ran = match &answer {
@@ -2467,7 +2484,9 @@ impl MuseGlimmerGpuRunner {
         match answer? {
             rounds::Answer::Pass(count, results) => {
                 self.pos = pos + count;
-                self.prompt.1 = self.pos;
+                if is_prompt {
+                    self.prompt.1 = self.pos;
+                }
                 Ok(Some((count, results)))
             }
             rounds::Answer::Guess { .. } => Err(gpu_err("guesses instead of a pass")),

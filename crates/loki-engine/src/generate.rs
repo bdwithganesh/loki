@@ -1048,6 +1048,10 @@ impl RunnerBackend {
         let copies = self.keeps_checkpoints();
         let piece_tokens = self.prefill_piece();
         let mut checkpoint = start_pos;
+        #[cfg(feature = "gpu")]
+        if let RunnerBackend::MuseGlimmerGpu(runner) = self {
+            runner.expect_prompt(end);
+        }
         while !cancelled() {
             stops.ask(pos);
             let unread = pos - checkpoint;

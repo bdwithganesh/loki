@@ -920,6 +920,32 @@ mod tests {
         }
     }
 
+    /// The place of a prompt among others follows from how many prompts came before it, not
+    /// from what was written meanwhile.
+    #[test]
+    fn steps_of_an_answer_are_no_prompts() {
+        let bytes = crate::fixtures::muse_glimmer_small_gguf_bytes();
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+        let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+        let layers = cfg.n_layer;
+        let Ok(mut runner) = MuseGlimmerGpuRunner::new(gguf, cfg, 128, layers, None) else {
+            eprintln!("skipped: no GPU");
+            return;
+        };
+        let prompt: Vec<u32> = (0..60).map(|i| 6 + i * 13 % 50).collect();
+        runner.prefill_batch(&prompt[..40], 0, true).unwrap();
+        let first = runner.prompt.0;
+        for pos in 40..50 {
+            // Only the first token was right.
+            let look = runner.speculate(&prompt[pos..pos + 4], Need::Greedy);
+            assert_eq!(look.unwrap().greedy.len(), 4);
+            runner.rewind(pos + 1).unwrap();
+        }
+        assert_eq!(runner.prompt.0, first);
+        runner.prefill_batch(&prompt[..30], 50, true).unwrap();
+        assert_eq!(runner.prompt.0, first + 1);
+    }
+
     /// The answer to a prompt, with the bits of all logits.
     fn answer(runner: &mut MuseGlimmerGpuRunner, prompt: &[u32]) -> (Vec<u32>, Vec<u32>) {
         runner.reset();

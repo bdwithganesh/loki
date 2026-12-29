@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 /// How long the last ones may take to come back after their work was done. A sampler is
 /// faster; who takes longer has something else to do.
 const PATIENCE: Duration = Duration::from_millis(4);
+/// They may take longer after long work, up to this part of its time. Whoever reads a prompt
+/// has to prepare the next part of it, and another one would take its place meanwhile.
+const PATIENT_PART: u32 = 16;
 const NAP: Duration = Duration::from_micros(100);
 
 struct Waiting<J> {
@@ -28,6 +31,8 @@ struct State<J, D> {
     /// Whose jobs were done last, and when.
     last: Vec<u64>,
     ended: Instant,
+    /// How long that took.
+    took: Duration,
 }
 
 /// Where threads meet whose jobs `J` have the results `D`.
@@ -48,6 +53,7 @@ impl<J, D> Default for Meeting<J, D> {
             busy: false,
             last: Vec::new(),
             ended: Instant::now(),
+            took: Duration::ZERO,
         };
         Self {
             state: Mutex::new(state),
@@ -63,6 +69,7 @@ struct Turn<'a, J, D> {
     meeting: &'a Meeting<J, D>,
     jobs: Vec<(u64, u64)>,
     results: Vec<D>,
+    began: Instant,
 }
 
 impl<J, D> Drop for Turn<'_, J, D> {
@@ -76,6 +83,7 @@ impl<J, D> Drop for Turn<'_, J, D> {
             state.last = self.jobs.iter().map(|&(_, who)| who).collect();
         }
         state.ended = Instant::now();
+        state.took = state.ended - self.began;
         state.busy = false;
         drop(state);
         self.meeting.changed.notify_all();
@@ -117,8 +125,9 @@ impl<J, D> Meeting<J, D> {
                 meeting: self,
                 jobs: Vec::new(),
                 results: Vec::new(),
+                began: Instant::now(),
             };
-            let until = state.ended + PATIENCE;
+            let until = state.ended + PATIENCE.max(state.took / PATIENT_PART);
             let missing = |state: &State<J, D>| {
                 let here = |who| state.waiting.iter().any(|waiting| waiting.who == who);
                 !state.last.iter().all(|&who| here(who))
@@ -144,6 +153,7 @@ impl<J, D> Meeting<J, D> {
                 .fetch_max(jobs.len(), std::sync::atomic::Ordering::Relaxed);
             turn.jobs.reverse();
             jobs.reverse();
+            turn.began = Instant::now();
             turn.results = run(jobs);
             drop(turn);
             state = self.lock();
@@ -220,6 +230,35 @@ mod tests {
         });
         let together = together.into_inner();
         assert!(together >= 35, "{together} of 50 turns were for all");
+    }
+
+    /// Who does long work in several parts is not overtaken between two of them.
+    #[test]
+    fn long_work_is_not_interrupted() {
+        let meeting = Meeting::default();
+        let order = Mutex::new(Vec::new());
+        let join = |who: u64| {
+            let first = |jobs: &[&u64]| {
+                let least = (0..jobs.len()).min_by_key(|&at| jobs[at]);
+                vec![(least.unwrap(), ())]
+            };
+            meeting.join(who, who, first, |work| {
+                order.lock().unwrap().push(work[0].0);
+                std::thread::sleep(Duration::from_millis(320));
+                vec![(); work.len()]
+            });
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..3 {
+                    join(0);
+                    std::thread::sleep(Duration::from_millis(6));
+                }
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            scope.spawn(|| join(1));
+        });
+        assert_eq!(order.into_inner().unwrap(), [0, 0, 0, 1]);
     }
 
     #[test]
