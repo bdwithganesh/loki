@@ -589,6 +589,14 @@ impl ModelConfig {
         if n_layer == 0 {
             return Err(invalid(&format!("{arch}.block_count"), "must be positive"));
         }
+        // Each layer has tensors of its own. A damaged number would ask for more memory than
+        // there is before the first missing one is noticed.
+        if n_layer > gguf.tensors().len() {
+            return Err(invalid(
+                &format!("{arch}.block_count"),
+                "is more than the file has tensors",
+            ));
+        }
         let n_head = req_usize(gguf, &arch, "attention.head_count")?;
         if n_head == 0 {
             return Err(invalid(
@@ -843,6 +851,32 @@ impl ModelConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A damaged number of layers gives an error at once instead of asking for memory.
+    #[test]
+    fn more_layers_than_tensors_are_an_error() {
+        let read = |layers: u32| {
+            let mut file = loki_gguf::GgufBuilder::new();
+            file.add_metadata("general.architecture", Value::String("llama".into()));
+            file.add_metadata("llama.embedding_length", Value::U32(16));
+            file.add_metadata("llama.block_count", Value::U32(layers));
+            let values = [0.0; 16];
+            file.add_f32_tensor(
+                "output_norm.weight",
+                &[16],
+                loki_gguf::GgmlType::F32,
+                &values,
+            )
+            .unwrap();
+            let file = GgufFile::from_bytes(file.build().unwrap()).unwrap();
+            ModelConfig::from_gguf(&file).unwrap_err().to_string()
+        };
+        assert!(read(0).contains("must be positive"));
+        assert!(!read(1).contains("block_count"));
+        for layers in [2, 1 << 20, u32::MAX] {
+            assert!(read(layers).contains("more than the file has tensors"));
+        }
+    }
 
     #[test]
     fn device_parsing_and_display() {
