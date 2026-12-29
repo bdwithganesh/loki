@@ -245,14 +245,15 @@ fn plan(wishes: &[Wish<'_>], room: Room) -> Vec<(usize, usize)> {
     let (mut left, mut few) = (all, ROWS - taken);
     for i in prompts {
         let tokens = chunk(wishes[i].tokens, left);
-        let is_few = tokens <= FEW_TO;
+        // One row for the logits, unless each token has one.
+        let rows = if tokens <= FEW_TO { tokens } else { 1 };
         // The rest of a pass is too little for a part of a long prompt.
         let least = if left == all { FEW_TO + 1 } else { WORTH };
         let too_little = tokens < wishes[i].tokens.min(least);
-        if plan.len() == SEQUENCES || too_little || is_few && tokens > few {
+        if plan.len() == SEQUENCES || too_little || tokens > left || rows > few {
             break;
         }
-        few -= if is_few { tokens } else { 1 };
+        few -= rows;
         left -= tokens;
         plan.push((i, tokens));
     }
@@ -619,14 +620,19 @@ mod tests {
     /// Whatever waits, a pass has room for it and takes the oldest job.
     #[test]
     fn plans_keep_the_limits() {
-        for seed in 0..2000 {
-            let numbers = crate::on_demand::tests::noise(seed + 1, 21);
+        for seed in 0..20_000 {
+            let numbers = crate::on_demand::tests::noise(seed + 1, 31);
             let number = |i: usize, most: usize| (numbers[i].abs() * most as f32) as usize;
             let wishes: Vec<Wish<'_>> = (0..1 + number(0, 9))
-                .map(|i| match number(2 * i + 1, 3) {
-                    0 => prompt(1 + number(2 * i + 2, 30)),
-                    1 => prompt(1 + number(2 * i + 2, 600)),
-                    _ => step(1 + number(2 * i + 2, FEW)),
+                .map(|i| match number(3 * i + 1, 4) {
+                    0 => prompt(1 + number(3 * i + 2, 30)),
+                    1 => prompt(1 + number(3 * i + 2, 600)),
+                    // More of the prompt follows, so nobody needs logits yet.
+                    2 => Wish {
+                        logits: 0,
+                        ..prompt(1 + number(3 * i + 2, [4, 300][number(3 * i + 3, 2)]))
+                    },
+                    _ => step(1 + number(3 * i + 2, FEW)),
                 })
                 .collect();
             for (tokens, mixed) in [(256, true), (64, true), (256, false)] {

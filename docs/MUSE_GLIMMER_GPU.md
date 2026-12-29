@@ -71,6 +71,11 @@ Tokens per second on the RTX 4080, 600 tokens each, for tasks about programs and
 - Four agents that came at the same time with prompts of 1,900 to 2,500 tokens got their first token after
   4, 7, 10 and 14 seconds. Their second turn began within a second, also while other prompts were read.
   With 6,000 to 7,400 tokens it was 9, 19, 30 and 42 seconds, and up to 2.3 for the second turn.
+- Clients that leave in the middle do not disturb the others. In a run of 150 seconds 567 left, and the
+  131 answers written next to them were those that the model gives alone.
+- With less video memory, the last layers are computed on the processor, which is much slower. Four short
+  answers at a time took turns at 24 tokens per second together with a budget of 10,000 MiB, at 8 with
+  6,000 and at 4 with 3,000, instead of 286 with the whole model on the GPU. The answers were the same.
 
 The code is in `muse_glimmer/gpu/rounds.rs` and `meeting.rs`.
 
