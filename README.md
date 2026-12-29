@@ -207,8 +207,8 @@ what it has read, so the next message starts within a fraction of a second.
 | Qwen4-35B-A3B Q4_K_M | 39 GB | GPU + RAM | 1,157 | 162 |
 
 This text is a story, which is hard to guess ahead. Over seven kinds of text, code and JSON among them,
-Qwen4 writes 180 tokens per second on average and Muse-Glimmer 131. Four agents that think hard get 317
-together from Muse-Glimmer. Its numbers are those of the current source; version 0.1.0 is slower with it.
+Qwen4 writes 180 tokens per second on average and Muse-Glimmer 131. Four agents that think hard get about
+300 together from Muse-Glimmer. Its numbers are those of the current source; version 0.1.0 is slower with it.
 
 </details>
 
@@ -355,8 +355,8 @@ an RTX 4080. [`docs/LOW_MEMORY.md`](docs/LOW_MEMORY.md) has settings for compute
 <summary><b>Can several agents work at the same time?</b></summary>
 
 Yes. With `--slots 20` an 8B model on a 16 GB card wrote 437 tokens per second for twenty agents
-together, and 107 for one alone. Muse-Glimmer 30B wrote 317 for four agents with the effort `xhigh`, and
-124 for one. Models with experts take turns.
+together, and 107 for one alone. Muse-Glimmer 30B wrote about 300 for four agents with the effort `xhigh`, and
+120 for one. Models with experts take turns.
 </details>
 
 <details>

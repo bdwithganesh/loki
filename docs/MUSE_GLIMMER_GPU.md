@@ -55,13 +55,14 @@ share their passes, up to eight of them. Each one hands over its tokens, and one
 all; the draft model does the same with its guesses. What a conversation gets does not depend on the
 others: with `temperature` 0 four agents give the same answers together as alone.
 
-Tokens per second on the RTX 4080, 600 tokens each, for tasks about programs and one calculation:
+Tokens per second on the RTX 4080, 600 tokens each, for tasks about programs and one calculation. With
+`temperature` 0.7 it is the range of four runs:
 
 | Agents | Effort `xhigh`, `temperature` 0.7 | Effort `xhigh`, `temperature` 0 |
 |---:|---:|---:|
-| 1 | 124 | 101 |
-| 4, together | 317 | 290 |
-| 4, each | 79–91 | 73–94 |
+| 1 | 121–124 | 101 |
+| 4, together | 288–318 | 290 |
+| 4, each | 72–93 | 73–94 |
 
 - `loki serve` takes six conversations on 16 GB with this file; others wait. Eight that were started
   at the same time, with the effort `low`, wrote 358 tokens per second together.

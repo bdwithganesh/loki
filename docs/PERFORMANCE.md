@@ -17,8 +17,8 @@ The rates on the server are means over seven kinds of text of 300 tokens each:
 Without the draft model Muse-Glimmer reaches 39 on average, and with it but without the matrix units
 of the GPU 75.
 
-Several agents share the passes of Muse-Glimmer. Four that think with the effort `xhigh` wrote 317
-tokens per second together (`temperature` 0.7), and one alone 124. See
+Several agents share the passes of Muse-Glimmer. Four that think with the effort `xhigh` wrote 288
+to 318 tokens per second together in four runs (`temperature` 0.7), and one alone 121 to 124. See
 [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md).
 
 ## Measure it yourself
