@@ -137,8 +137,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let mut dst_stages = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
         let vk_barriers = &mut self.temp.buffer_barriers;
         vk_barriers.clear();
+        // LOKI: see `ALONGSIDE`. Barriers for anything but writes of shaders stay.
+        let alongside = std::mem::take(&mut self.alongside);
+        let written = crate::BufferUses::STORAGE_READ_WRITE;
 
         for bar in barriers {
+            if alongside && bar.usage == (written..written) {
+                continue;
+            }
             let (src_stage, src_access) = conv::map_buffer_usage_to_barrier(bar.usage.start);
             src_stages |= src_stage;
             let (dst_stage, dst_access) = conv::map_buffer_usage_to_barrier(bar.usage.end);
@@ -859,6 +865,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn insert_debug_marker(&mut self, label: &str) {
+        if label == super::ALONGSIDE {
+            self.alongside = true;
+            return;
+        }
         if let Some(ext) = self.device.debug_messenger() {
             let cstr = self.temp.make_c_str(label);
             let vk_label = vk::DebugUtilsLabelEXT::builder().label_name(cstr).build();

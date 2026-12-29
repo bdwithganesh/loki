@@ -16,6 +16,46 @@ fn indexing_features() -> wgt::Features {
         | wgt::Features::PARTIALLY_BOUND_BINDING_ARRAY
 }
 
+/// LOKI: `VK_KHR_cooperative_matrix`, which `ash` does not know yet.
+///
+/// The extension is enabled together with `Features::SPIRV_SHADER_PASSTHROUGH`, since only
+/// shaders that do not go through `naga` can use it.
+const COOPERATIVE_MATRIX: &CStr =
+    match CStr::from_bytes_with_nul(b"VK_KHR_cooperative_matrix\0") {
+        Ok(name) => name,
+        Err(_) => unreachable!(),
+    };
+
+/// `VkPhysicalDeviceCooperativeMatrixFeaturesKHR`
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CooperativeMatrixFeatures {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    cooperative_matrix: vk::Bool32,
+    robust_buffer_access: vk::Bool32,
+}
+
+unsafe impl vk::ExtendsDeviceCreateInfo for CooperativeMatrixFeatures {}
+
+/// `VkCooperativeMatrixPropertiesKHR`: a product of `m x k` times `k x n` values. Types and
+/// scope are numbers of `VkComponentTypeKHR` and `VkScopeKHR`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CooperativeMatrixProperties {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    pub m_size: u32,
+    pub n_size: u32,
+    pub k_size: u32,
+    pub a_type: i32,
+    pub b_type: i32,
+    pub c_type: i32,
+    pub result_type: i32,
+    pub saturating_accumulation: vk::Bool32,
+    pub scope: i32,
+}
+
 /// Features supported by a [`vk::PhysicalDevice`] and its extensions.
 ///
 /// This is used in two phases:
@@ -107,6 +147,12 @@ pub struct PhysicalDeviceFeatures {
 
     /// Features provided by `VK_EXT_subgroup_size_control`, promoted to Vulkan 1.3.
     subgroup_size_control: Option<vk::PhysicalDeviceSubgroupSizeControlFeatures>,
+
+    /// `VK_KHR_cooperative_matrix` and the memory model that its shaders need.
+    cooperative_matrix: Option<(
+        CooperativeMatrixFeatures,
+        vk::PhysicalDeviceVulkanMemoryModelFeatures,
+    )>,
 }
 
 // This is safe because the structs have `p_next: *mut c_void`, which we null out/never read.
@@ -156,6 +202,10 @@ impl PhysicalDeviceFeatures {
         }
         if let Some(ref mut feature) = self.subgroup_size_control {
             info = info.push_next(feature);
+        }
+        if let Some((ref mut matrices, ref mut memory_model)) = self.cooperative_matrix {
+            info = info.push_next(matrices);
+            info = info.push_next(memory_model);
         }
         info
     }
@@ -452,6 +502,22 @@ impl PhysicalDeviceFeatures {
                         .subgroup_size_control(true)
                         .build(),
                 )
+            } else {
+                None
+            },
+            cooperative_matrix: if enabled_extensions.contains(&COOPERATIVE_MATRIX) {
+                Some((
+                    CooperativeMatrixFeatures {
+                        // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR
+                        s_type: vk::StructureType::from_raw(1_000_506_000),
+                        p_next: std::ptr::null_mut(),
+                        cooperative_matrix: vk::TRUE,
+                        robust_buffer_access: vk::FALSE,
+                    },
+                    vk::PhysicalDeviceVulkanMemoryModelFeatures::builder()
+                        .vulkan_memory_model(true)
+                        .build(),
+                ))
             } else {
                 None
             },
@@ -986,6 +1052,14 @@ impl PhysicalDeviceProperties {
         // Require `VK_EXT_conservative_rasterization` if the associated feature was requested
         if requested_features.contains(wgt::Features::CONSERVATIVE_RASTERIZATION) {
             extensions.push(vk::ExtConservativeRasterizationFn::name());
+        }
+
+        if requested_features.contains(wgt::Features::SPIRV_SHADER_PASSTHROUGH)
+            && requested_features.contains(wgt::Features::SHADER_F16)
+            && self.device_api_version >= vk::API_VERSION_1_2
+            && self.supports_extension(COOPERATIVE_MATRIX)
+        {
+            extensions.push(COOPERATIVE_MATRIX);
         }
 
         // Require `VK_KHR_portability_subset` on macOS/iOS
@@ -1528,6 +1602,77 @@ impl super::Adapter {
 
     pub fn shared_instance(&self) -> &super::InstanceShared {
         &self.instance
+    }
+
+    /// LOKI: the products of matrices for which the device has instructions, and how many
+    /// invocations a subgroup has. Nothing if it does not support them in compute shaders.
+    pub fn cooperative_matrices(&self) -> (Vec<CooperativeMatrixProperties>, u32) {
+        type GetProperties = unsafe extern "system" fn(
+            vk::PhysicalDevice,
+            *mut u32,
+            *mut CooperativeMatrixProperties,
+        ) -> vk::Result;
+        let nothing = (Vec::new(), 0);
+        if self.phd_capabilities.device_api_version < vk::API_VERSION_1_2
+            || !self.phd_capabilities.supports_extension(COOPERATIVE_MATRIX)
+        {
+            return nothing;
+        }
+        let instance = &self.instance.raw;
+        let mut matrices = CooperativeMatrixFeatures {
+            s_type: vk::StructureType::from_raw(1_000_506_000),
+            p_next: std::ptr::null_mut(),
+            cooperative_matrix: vk::FALSE,
+            robust_buffer_access: vk::FALSE,
+        };
+        let mut memory_model = vk::PhysicalDeviceVulkanMemoryModelFeatures::builder().build();
+        memory_model.p_next = <*mut _>::cast(&mut matrices);
+        let mut features = vk::PhysicalDeviceFeatures2::builder().build();
+        features.p_next = <*mut _>::cast(&mut memory_model);
+        unsafe { instance.get_physical_device_features2(self.raw, &mut features) };
+        if matrices.cooperative_matrix == vk::FALSE || memory_model.vulkan_memory_model == vk::FALSE
+        {
+            return nothing;
+        }
+        let mut subgroups = vk::PhysicalDeviceSubgroupProperties::builder().build();
+        let mut properties = vk::PhysicalDeviceProperties2::builder().build();
+        properties.p_next = <*mut _>::cast(&mut subgroups);
+        unsafe { instance.get_physical_device_properties2(self.raw, &mut properties) };
+
+        let name = b"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR\0";
+        let get = unsafe {
+            let entry = &self.instance.entry;
+            entry.get_instance_proc_addr(instance.handle(), name.as_ptr().cast())
+        };
+        let Some(get) = get else {
+            return nothing;
+        };
+        let get: GetProperties = unsafe { std::mem::transmute(get) };
+        let mut count = 0;
+        if unsafe { get(self.raw, &mut count, std::ptr::null_mut()) } != vk::Result::SUCCESS {
+            return nothing;
+        }
+        let empty = CooperativeMatrixProperties {
+            // VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR
+            s_type: vk::StructureType::from_raw(1_000_506_001),
+            p_next: std::ptr::null_mut(),
+            m_size: 0,
+            n_size: 0,
+            k_size: 0,
+            a_type: 0,
+            b_type: 0,
+            c_type: 0,
+            result_type: 0,
+            saturating_accumulation: 0,
+            scope: 0,
+        };
+        let mut list = vec![empty; count as usize];
+        let result = unsafe { get(self.raw, &mut count, list.as_mut_ptr()) };
+        if result != vk::Result::SUCCESS {
+            return nothing;
+        }
+        list.truncate(count as usize);
+        (list, subgroups.subgroup_size)
     }
 
     pub fn required_device_extensions(&self, features: wgt::Features) -> Vec<&'static CStr> {

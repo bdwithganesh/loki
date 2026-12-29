@@ -126,6 +126,8 @@ pub(crate) fn weight_kind(ty: GgmlType) -> Option<&'static str> {
         GgmlType::IQ2_XS => "iq2_xs",
         GgmlType::IQ2_S => "iq2_s",
         GgmlType::IQ1_M => "iq1_m",
+        GgmlType::IQ1_S => "iq1_s",
+        GgmlType::Q2_0 => "q2_0",
         _ => return None,
     })
 }

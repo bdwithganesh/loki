@@ -1,0 +1,105 @@
+#version 460
+// Makes the vectors for `product.comp`: half floats, times a power of two that keeps the
+// largest of a token close to 1000. Its counterpart goes into the results. A workgroup does
+// all of it for a token, together with what gives the vector:
+//
+//   NORM     normalised a * gains b, like `norm` in `layer_steps.wgsl`
+//   SIGMOID  a * sigmoid(b), like `sigmoid_gate`
+//   SILU     silu(a) * b, like `silu_gate`
+//   COPY     a
+//
+// Grid: (1, tokens).
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+// `StepParams` of `gpu_layers.rs`.
+layout(set = 0, binding = 0, std140) uniform Params {
+    uint a;
+    uint b;
+    // The half floats, in units of 16 bytes: for every 16 tokens and four columns, eight
+    // pairs of tokens (t, t + 8) with four halves each.
+    uint x;
+    // vec4s of a vector.
+    uint n;
+    uint vectors;
+    // What to multiply the results of each token with, in vec4s.
+    uint scales;
+    // Where the first token goes.
+    uint first;
+    float eps;
+    uint a_step;
+    uint b_step;
+    uint out_step;
+    float cap;
+} P;
+layout(set = 0, binding = 1, std430) readonly buffer Vectors { vec4 act[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Halves { uvec2 X[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Scales { float scale_of[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Constants { vec4 aux[]; };
+
+// Like in `decode.glsl`.
+const float BOOST = 64.0;
+
+const uint LANES = 256;
+// The largest value and the sum of squares.
+shared vec2 found[LANES];
+
+vec4 value(uint i) {
+    const vec4 a = act[P.a + gl_WorkGroupID.y * P.a_step + i];
+#if defined(COPY)
+    return a;
+#elif defined(NORM)
+    return a * aux[P.b + i];
+#else
+    const vec4 b = act[P.b + gl_WorkGroupID.y * P.b_step + i];
+#ifdef SIGMOID
+    return a / (vec4(1.0) + exp(-b));
+#else
+    return a / (vec4(1.0) + exp(-a)) * b;
+#endif
+#endif
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationIndex;
+    const uint token = P.first + gl_WorkGroupID.y;
+    vec2 mine = vec2(0.0);
+    for (uint i = lane; i < P.n; i += LANES) {
+        const vec4 v = abs(value(i));
+        mine.x = max(mine.x, max(max(v.x, v.y), max(v.z, v.w)));
+#ifdef NORM
+        const vec4 a = act[P.a + gl_WorkGroupID.y * P.a_step + i];
+        mine.y += dot(a, a);
+#endif
+    }
+    found[lane] = mine;
+    barrier();
+    [[unroll]] for (uint stride = LANES / 4; stride > 0; stride >>= 2) {
+        if (lane < stride) {
+            const vec2 a = found[lane];
+            const vec2 b = found[lane + stride];
+            const vec2 c = found[lane + 2 * stride];
+            const vec2 d = found[lane + 3 * stride];
+            found[lane] = vec2(max(max(a.x, b.x), max(c.x, d.x)), a.y + b.y + c.y + d.y);
+        }
+        barrier();
+    }
+    float norm = 1.0;
+#ifdef NORM
+    norm = inversesqrt(found[0].y / float(P.n * 4) + P.eps);
+#endif
+    // The exponent of the largest value becomes that of 512.
+    const uint exponent = (floatBitsToUint(found[0].x * norm) >> 23) & 255;
+    const uint up = 127 + 9 + 127 - clamp(exponent, 37, 235);
+    const float scale = uintBitsToFloat(up << 23);
+    if (lane == 0) {
+        scale_of[P.scales * 4 + token] = uintBitsToFloat((254 - up) << 23) / BOOST;
+    }
+    const uint block = P.x + token / 16 * P.n * 8;
+    for (uint i = lane; i < P.n; i += LANES) {
+        const vec4 v = value(i) * norm * scale;
+        X[(block + i * 8 + token % 8) * 2 + token % 16 / 8] =
+            uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    }
+}

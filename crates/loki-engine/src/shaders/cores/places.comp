@@ -1,0 +1,32 @@
+#version 460
+// Shows which elements of the matrices of `product.comp` belong to which lane: gives their
+// numbers, after the 256 numbers in half floats that it begins with, and a product.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 1, std430) writeonly buffer Results { float Y[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Numbers { float16_t X[]; };
+
+void main() {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopMatLoad(a, X, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, X, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    // For each lane: the elements of `a`, then those of `b`.
+    const uint at = 128 + (gl_SubgroupID * 32 + gl_SubgroupInvocationID) * 16;
+    for (uint i = 0; i < 8; i++) {
+        Y[at + i] = i < a.length() ? float(a[i]) : -1.0;
+        Y[at + 8 + i] = i < b.length() ? float(b[i]) : -1.0;
+    }
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sum =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.5);
+    sum = coopMatMulAdd(a, b, sum);
+    if (gl_SubgroupID == 7) {
+        coopMatStore(sum, Y, 128 + 256 * 16, 16, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

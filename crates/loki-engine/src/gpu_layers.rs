@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use loki_gguf::GgmlType;
 
 use crate::gpu_attention::{self, AttendParams};
+use crate::gpu_cores::{Cores, Halves, Input};
 use crate::gpu_gemm::{self, DenseParams, Division, FEW_TOKENS};
 use crate::EngineError;
 
@@ -18,6 +19,8 @@ pub(crate) const FEW: usize = FEW_TOKENS;
 pub(crate) const FEW_TO: usize = 2 * FEW;
 /// Most parts of the positions of a token in [`SharedAttention`].
 const SPLITS: usize = 64;
+/// Most tokens of a pass whose attention is that for a few, with those of all sequences.
+pub(crate) const ROWS: usize = 32;
 /// Size of the binding for the parameters of a step.
 pub(crate) const UNIFORM_BYTES: u64 = 128;
 
@@ -207,13 +210,12 @@ impl SharedAttention {
         SPLITS * heads * (head + 4)
     }
 
-    /// Up to [`FEW_TO`] tokens with `heads` queries. Their keys and values are in the
-    /// cache already.
-    pub(crate) fn encode<'a>(
+    /// The first of two steps for up to [`FEW_TO`] tokens of a sequence, whose keys and
+    /// values are in the cache already.
+    pub(crate) fn share<'a>(
         &'a self,
         steps: &mut Steps<'a, '_>,
         cache: &'a wgpu::BindGroup,
-        heads: usize,
         params: AttendParams,
     ) -> Result<(), EngineError> {
         let part = gpu_attention::shared_part(params.span as usize, SPLITS) as u32;
@@ -228,13 +230,21 @@ impl SharedAttention {
             parts,
             params.tokens.div_ceil(*batch as u32),
         );
-        steps.dispatch(share, cache, &params, grid)?;
-        steps.dispatch(
-            &self.merge,
-            cache,
-            &params,
-            (heads as u32, params.tokens, 1),
-        )
+        steps.dispatch(share, cache, &params, grid)
+    }
+
+    /// The second step, with `heads` queries. It takes what the first one has left.
+    pub(crate) fn merge<'a>(
+        &'a self,
+        steps: &mut Steps<'a, '_>,
+        cache: &'a wgpu::BindGroup,
+        heads: usize,
+        params: AttendParams,
+    ) -> Result<(), EngineError> {
+        let part = gpu_attention::shared_part(params.span as usize, SPLITS) as u32;
+        let params = AttendParams { part, ..params };
+        let grid = (heads as u32, params.tokens, 1);
+        steps.dispatch(&self.merge, cache, &params, grid)
     }
 }
 
@@ -411,18 +421,29 @@ impl Matrix {
 pub(crate) struct Products {
     layout: wgpu::PipelineLayout,
     kernels: HashMap<(GgmlType, Division), wgpu::ComputePipeline>,
+    /// Does all of them if the GPU has units for that, with the place for its vectors.
+    cores: Option<(Cores, Halves)>,
 }
 
 impl Products {
-    pub(crate) fn new(layout: wgpu::PipelineLayout) -> Self {
+    pub(crate) fn new(layout: wgpu::PipelineLayout, cores: Option<(Cores, Halves)>) -> Self {
         Self {
             layout,
             kernels: HashMap::new(),
+            cores,
         }
+    }
+
+    /// Whether matrix units of the GPU do the products.
+    pub(crate) fn on_cores(&self) -> bool {
+        self.cores.is_some()
     }
 
     /// Make the kernel for a matrix times so many tokens, unless it exists.
     pub(crate) fn prepare(&mut self, device: &wgpu::Device, matrix: &Matrix, tokens: usize) {
+        if let Some((cores, _)) = &mut self.cores {
+            return cores.prepare(device, matrix, tokens);
+        }
         let division = matrix.division(tokens).expect("checked before the pass");
         let layout = &self.layout;
         let make = || {
@@ -438,12 +459,45 @@ impl Products {
 
 /// Records the steps of a pass for `tokens`.
 pub(crate) struct Steps<'a, 'p> {
-    pub(crate) pass: wgpu::ComputePass<'a>,
-    pub(crate) params: &'p mut ParamWriter,
+    pass: wgpu::ComputePass<'a>,
+    params: &'p mut ParamWriter,
     pub(crate) tokens: usize,
+    /// Within [`Self::together`], whether there was a dispatch already.
+    together: Option<bool>,
 }
 
-impl<'a> Steps<'a, '_> {
+/// See `wgpu_hal::vulkan::ALONGSIDE`. Other systems do not know the marker.
+#[cfg(any(windows, target_os = "linux"))]
+const ALONGSIDE: &str = wgpu::hal::vulkan::ALONGSIDE;
+#[cfg(not(any(windows, target_os = "linux")))]
+const ALONGSIDE: &str = "loki-alongside";
+
+impl<'a, 'p> Steps<'a, 'p> {
+    pub(crate) fn new(
+        encoder: &'a mut wgpu::CommandEncoder,
+        params: &'p mut ParamWriter,
+        tokens: usize,
+    ) -> Self {
+        Self {
+            pass: encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default()),
+            params,
+            tokens,
+            together: None,
+        }
+    }
+
+    /// The dispatches of `steps` need nothing of each other and write to different places,
+    /// so the GPU may run them side by side.
+    pub(crate) fn together(
+        &mut self,
+        steps: impl FnOnce(&mut Self) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.together = Some(false);
+        let result = steps(self);
+        self.together = None;
+        result
+    }
+
     pub(crate) fn dispatch<T: Pod>(
         &mut self,
         kernel: &'a wgpu::ComputePipeline,
@@ -452,6 +506,11 @@ impl<'a> Steps<'a, '_> {
         (x, y, z): (u32, u32, u32),
     ) -> Result<(), EngineError> {
         let params = self.params.push(params)?;
+        if let Some(begun) = &mut self.together {
+            if std::mem::replace(begun, true) {
+                self.pass.insert_debug_marker(ALONGSIDE);
+            }
+        }
         self.pass.set_pipeline(kernel);
         self.pass.set_bind_group(0, bindings, &[params]);
         self.pass.dispatch_workgroups(x, y, z);
@@ -470,7 +529,42 @@ impl<'a> Steps<'a, '_> {
         self.dispatch(kernel, bindings, params, grid)
     }
 
-    /// A matrix times the vectors at `from`. Its weights are in `bindings`.
+    /// A step whose results are the vectors of the products that follow: `kernel` of
+    /// `layer_steps.wgsl` with `groups` workgroups per token, or its counterpart. The first
+    /// token becomes that at `first` of the products.
+    pub(crate) fn input(
+        &mut self,
+        products: &'a Products,
+        input: Input,
+        (kernel, groups): (&'a wgpu::ComputePipeline, usize),
+        bindings: &'a wgpu::BindGroup,
+        params: &StepParams,
+        first: usize,
+    ) -> Result<(), EngineError> {
+        if let Some((cores, halves)) = &products.cores {
+            return cores.input(self, bindings, input, params, *halves, first);
+        }
+        let out = params.out + first as u32 * params.out_step;
+        self.run(kernel, bindings, &StepParams { out, ..*params }, groups)
+    }
+
+    /// Make `floats` at `from` the vectors of the products that follow, for every token.
+    pub(crate) fn vectors(
+        &mut self,
+        products: &'a Products,
+        bindings: &'a wgpu::BindGroup,
+        from: Region,
+        floats: usize,
+    ) -> Result<(), EngineError> {
+        let Some((cores, halves)) = &products.cores else {
+            return Ok(());
+        };
+        let same = gated(from, from, from, floats);
+        cores.input(self, bindings, Input::Same, &same, *halves, 0)
+    }
+
+    /// A matrix times the vectors at `from`, which the last [`Self::input`] has made. Its
+    /// weights are in `bindings`.
     pub(crate) fn multiply(
         &mut self,
         products: &'a Products,
@@ -478,6 +572,9 @@ impl<'a> Steps<'a, '_> {
         from: Region,
         to: Region,
     ) -> Result<(), EngineError> {
+        if let Some((cores, halves)) = &products.cores {
+            return cores.multiply(self, (matrix, bindings), *halves, to);
+        }
         let division = matrix.division(self.tokens);
         let kernel = division.and_then(|division| {
             let kernel = products.kernels.get(&(matrix.ty, division))?;
@@ -507,7 +604,22 @@ pub(crate) fn read_floats(
     buffer: &wgpu::Buffer,
     floats: usize,
 ) -> Result<Vec<f32>, EngineError> {
-    let slice = buffer.slice(0..(floats * 4) as u64);
+    let mut parts = read_parts(device, buffer, &[floats])?;
+    Ok(parts.pop().unwrap_or_default())
+}
+
+/// Copies parts with so many floats, one after the other, of a buffer that the GPU has
+/// filled.
+pub(crate) fn read_parts(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    floats: &[usize],
+) -> Result<Vec<Vec<f32>>, EngineError> {
+    let total: usize = floats.iter().sum();
+    if total == 0 {
+        return Ok(vec![Vec::new(); floats.len()]);
+    }
+    let slice = buffer.slice(0..(total * 4) as u64);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
@@ -516,7 +628,15 @@ pub(crate) fn read_floats(
     rx.recv()
         .map_err(|_| error("the callback of a copy was dropped"))?
         .map_err(|err| error(format!("reading results failed: {err}")))?;
-    let out = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range()).to_vec();
+    let mapped = slice.get_mapped_range();
+    let mut rest = bytemuck::cast_slice::<u8, f32>(&mapped);
+    let part = |&floats: &usize| {
+        let (part, after) = rest.split_at(floats);
+        rest = after;
+        part.to_vec()
+    };
+    let parts = floats.iter().map(part).collect();
+    drop(mapped);
     buffer.unmap();
-    Ok(out)
+    Ok(parts)
 }

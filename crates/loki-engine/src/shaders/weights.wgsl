@@ -160,6 +160,12 @@ fn rows_iq2_xs(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
 fn rows_iq1_m(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
     return vec4<u32>(at) + row * ((cols >> 8u) * 14u);
 }
+fn rows_iq1_s(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(2u * at) + row * ((cols >> 8u) * 25u);
+}
+fn rows_q2_0(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
+    return vec4<u32>(2u * at) + row * ((cols >> 6u) * 9u);
+}
 fn rows_q4_0(at: u32, row: vec4<u32>, cols: u32) -> vec4<u32> {
     return vec4<u32>(2u * at) + row * ((cols >> 5u) * 9u);
 }
@@ -823,4 +829,54 @@ fn four_iq1_m(h: Head, c: u32) -> vec4<f32> {
     let delta = select(0.125, -0.125, (high & 8u) != 0u);
     let values = signed_bytes(TABLES[GRID_IQ1 + entry * 2u + (k & 1u)]) - vec4<f32>(1.5);
     return h.scale * (256.0 * values + vec4<f32>(delta));
+}
+
+// IQ1_S: 50-byte super-blocks. Like IQ1_M, but a half word per segment has the upper bits
+// of its entries, a 3-bit scale and the sign of the offset.
+const SPAN_iq1_s: u32 = 1u;
+fn head_iq1_s(rb: u32, s: u32, start: u32) -> Head {
+    var h: Head;
+    let at = rb + (s >> 3u) * 25u;
+    let j = s & 7u;
+    let high = half(at + 17u + j);
+    h.info = vec4<u32>(pair(at + 1u + j * 2u).x, high, 0u, 0u);
+    h.scale = half_float(at) * f32(2u * ((high >> 12u) & 7u) + 1u);
+    h.add = select(0.125, -0.125, (high & 0x8000u) != 0u);
+    return h;
+}
+fn load_iq1_s(h: ptr<function, Head>, step: u32) {
+    (*h).k = step * 4u;
+}
+fn part_iq1_s(step: u32) -> u32 {
+    return step;
+}
+fn four_iq1_s(h: Head, c: u32) -> vec4<f32> {
+    let k = h.k + c;
+    let l = k >> 1u;
+    let entry = ((h.info.x >> (l * 8u)) & 255u) | (((h.info.y >> (l * 3u)) & 7u) << 8u);
+    let values = signed_bytes(TABLES[GRID_IQ1 + entry * 2u + (k & 1u)]) - vec4<f32>(1.5);
+    return h.scale * (256.0 * values + vec4<f32>(h.add));
+}
+
+// Q2_0: 18-byte blocks of 64 weights (f16 scale, 2 bits each for -1, 0, 1 and 2).
+const SPAN_q2_0: u32 = 2u;
+fn head_q2_0(rb: u32, s: u32, start: u32) -> Head {
+    var h: Head;
+    let at = rb + (s >> 1u) * 9u;
+    h.info = unit(at + 1u);
+    h.scale = 4.0 * half_float(at);
+    h.add = -1.25 * h.scale;
+    return h;
+}
+fn load_q2_0(h: ptr<function, Head>, step: u32) {
+    (*h).k = step;
+}
+fn part_q2_0(step: u32) -> u32 {
+    return step;
+}
+fn four_q2_0(h: Head, c: u32) -> vec4<f32> {
+    let v = h.info[h.k] >> (c * 8u);
+    let f = bitcast<vec4<f32>>(
+        (vec4<u32>(v << 21u, v << 19u, v << 17u, v << 15u) & vec4<u32>(0x600000u)) | ONE);
+    return h.scale * f + vec4<f32>(h.add);
 }

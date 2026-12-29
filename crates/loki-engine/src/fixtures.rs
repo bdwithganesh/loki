@@ -651,11 +651,45 @@ pub fn muse_glimmer_small_gguf_bytes() -> Vec<u8> {
 }
 
 fn muse_gguf_bytes(spec: MuseTinySpec) -> Vec<u8> {
+    muse_gguf_bytes_with(spec, |_| GgmlType::F32)
+}
+
+/// Like [`muse_glimmer_small_gguf_bytes`], with quantized matrices whose sizes suit the
+/// matrix units of a GPU.
+pub fn muse_glimmer_quantized_gguf_bytes() -> Vec<u8> {
+    let spec = MuseTinySpec {
+        n_embd: 256,
+        n_ff: 512,
+        head_dim: 64,
+        context_length: 256,
+        sliding_window: 24,
+        ..muse_main_spec()
+    };
+    muse_gguf_bytes_with(spec, |name| match name {
+        "token_embd.weight" => GgmlType::F32,
+        name if name.contains("ffn_down") => GgmlType::Q8_0,
+        name if name.contains("ffn") => GgmlType::Q4_K,
+        _ => GgmlType::Q8_0,
+    })
+}
+
+/// `ty` gives the type of a matrix.
+fn muse_gguf_bytes_with(spec: MuseTinySpec, ty: impl Fn(&str) -> GgmlType) -> Vec<u8> {
     let mut b = GgufBuilder::new();
     add_muse_tiny_metadata(&mut b, &spec);
     for (name, dims) in muse_tensor_specs(&spec) {
         let values = muse_tensor_values(&name, &dims);
-        add_tensor_f32(&mut b, &name, &dims, &values);
+        let ty = if dims.len() == 2 {
+            ty(&name)
+        } else {
+            GgmlType::F32
+        };
+        if ty == GgmlType::F32 {
+            add_tensor_f32(&mut b, &name, &dims, &values);
+        } else {
+            let bytes = loki_gguf::quant_convert::encode_f32(&values, ty).expect("whole blocks");
+            b.add_tensor(&name, &dims, ty, bytes);
+        }
     }
     b.build().expect("build tiny muse fixture")
 }

@@ -41,6 +41,10 @@ pub(crate) enum Placement {
     Host,
 }
 
+/// Video memory that growing contexts leave free: for the driver, copies of conversations
+/// and what other programs want to draw.
+const SPARE_BYTES: u64 = 768 << 20;
+
 /// Replaces the buffers of one runner by smaller or larger ones.
 pub(crate) struct Resize<'a> {
     device: &'a wgpu::Device,
@@ -54,6 +58,15 @@ impl<'a> Resize<'a> {
             device,
             queue,
             _turn: turn(),
+        }
+    }
+
+    /// Where an attention cache of `bytes` goes for which no memory is reserved: video
+    /// memory, as long as enough of it stays free for others.
+    pub(crate) fn place(&self, bytes: u64) -> Placement {
+        match crate::gpu_memory::left(self.device) {
+            Some(left) if left >= bytes + SPARE_BYTES => Placement::Vram,
+            _ => Placement::Host,
         }
     }
 

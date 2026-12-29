@@ -1,0 +1,125 @@
+#version 460
+// A quantized matrix times the vectors of up to 16 BLOCKS tokens, with the instructions
+// that a GPU has for products of small matrices (VK_KHR_cooperative_matrix).
+//
+// A workgroup takes 16 rows, and each of its subgroups every GROUPS-th chunk of their
+// columns. A lane decodes just those weights whose places in the matrices belong to it, so
+// they never leave its registers. Which places these are is up to the driver: the kernels
+// are made for one answer, and `gpu_cores.rs` asks the GPU with `places.comp` before it
+// uses them. The columns of a matrix may come in any order, as long as the vectors use the
+// same one.
+//
+// So a weight is loaded and decoded once for all tokens, and what is left for each of them
+// costs little. The results of a token do not depend on the others.
+//
+// `build.sh` compiles this for every KIND of weights. Grid: (rows / 16, tokens / 16 BLOCKS).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_control_flow_attributes : require
+#pragma use_vulkan_memory_model
+
+// Subgroups of a workgroup. More would keep more loads on their way, but the first limit of
+// WebGPU is 256 lanes.
+const uint GROUPS = 8;
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std140) uniform Params {
+    uint rows;
+    uint cols;
+    // First word of the weights.
+    uint weights;
+    // The vectors as half floats, in units of 16 bytes: for every 16 tokens and four
+    // columns, eight pairs of tokens (t, t + 8) with four halves each.
+    uint x;
+    // The results, in vec4s: all rows of a token, then those of the next.
+    uint y;
+    uint y_step;
+    uint tokens;
+    // What to multiply the results of each token with, in vec4s.
+    uint scales;
+} P;
+layout(set = 0, binding = 1, std430) buffer Results { vec4 Y[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Vectors { uvec4 X[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Tables { uint TABLES[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Tables2 { uvec2 TABLES2[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Units { uvec4 B0[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Words { uint W0[]; };
+
+#include "decode.glsl"
+
+shared float sums[GROUPS * 256 * BLOCKS];
+
+void main() {
+    const uint group = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint part = lane & 3;
+    // A lane has a quarter of the columns for two rows, or tokens.
+    const uint first = lane >> 2;
+    const uint first_row = gl_WorkGroupID.x * 16;
+    const uint first_block = gl_WorkGroupID.y * BLOCKS;
+    const uint row_step = P.cols / CHUNK * ROW / 2;
+    const uint start0 = 2 * P.weights + min(first_row + first, P.rows - 1) * row_step;
+    const uint start1 = 2 * P.weights + min(first_row + first + 8, P.rows - 1) * row_step;
+    const uint chunks = P.cols / CHUNK;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sum[BLOCKS];
+    [[unroll]] for (uint b = 0; b < BLOCKS; b++) {
+        sum[b] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    // The next bits are on their way while the last ones are used.
+    Raw next0 = fetch(start0, min(group, chunks - 1), part);
+    Raw next1 = fetch(start1, min(group, chunks - 1), part);
+    for (uint chunk = group; chunk < chunks; chunk += GROUPS) {
+        const Raw raw0 = next0;
+        const Raw raw1 = next1;
+        const uint after = min(chunk + GROUPS, chunks - 1);
+        next0 = fetch(start0, after, part);
+        next1 = fetch(start1, after, part);
+        f16vec4 quads0[QUADS];
+        f16vec4 quads1[QUADS];
+        decode(raw0, chunk, part, quads0);
+        decode(raw1, chunk, part, quads1);
+        [[unroll]] for (uint k = 0; k < QUADS; k++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> w;
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                w[i] = quads0[k][i];
+                w[i + 4] = quads1[k][i];
+            }
+            const uint quad = P.x + (chunk * (CHUNK / 4) + place(k, part)) * 8 + first;
+            [[unroll]] for (uint b = 0; b < BLOCKS; b++) {
+                const uvec4 v = X[quad + (first_block + b) * P.cols * 2];
+                const f16vec4 x0 = halves(v.xy);
+                const f16vec4 x1 = halves(v.zw);
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> x;
+                [[unroll]] for (uint i = 0; i < 4; i++) {
+                    x[i] = x0[i];
+                    x[i + 4] = x1[i];
+                }
+                sum[b] = coopMatMulAdd(w, x, sum[b]);
+            }
+        }
+    }
+    [[unroll]] for (uint b = 0; b < BLOCKS; b++) {
+        coopMatStore(sum[b], sums, (group * BLOCKS + b) * 256, 16,
+            gl_CooperativeMatrixLayoutColumnMajor);
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
+        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    // Four rows of a token at a time.
+    for (uint i = gl_LocalInvocationIndex; i < 64 * BLOCKS; i += gl_WorkGroupSize.x) {
+        const uint token = first_block * 16 + i / 4;
+        const uint row = first_row + i % 4 * 4;
+        if (token >= P.tokens || row >= P.rows) {
+            continue;
+        }
+        vec4 total = vec4(0.0);
+        [[unroll]] for (uint g = 0; g < GROUPS; g++) {
+            const uint at = (g * BLOCKS * 64 + i) * 4;
+            total += vec4(sums[at], sums[at + 1], sums[at + 2], sums[at + 3]);
+        }
+        Y[P.y + token * P.y_step + row / 4] = total * Y[P.scales + token / 4][token % 4];
+    }
+}

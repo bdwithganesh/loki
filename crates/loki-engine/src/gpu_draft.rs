@@ -18,11 +18,13 @@ use loki_gguf::{GgufFile, Value};
 use crate::config::join_rotary_pairs;
 use crate::gpu_attention::{self, AttendParams};
 use crate::gpu_context::{Placement, Resize};
+use crate::gpu_cores::{Cores, Halves, Input};
 use crate::gpu_errors::ErrorScope;
 use crate::gpu_gemm;
 use crate::gpu_layers::{
-    bind_group, bind_group_layout, gated, make_pipeline, norm, read_floats, steps_module, Matrix,
-    ParamWriter, Products, Region, Regions, SharedAttention, StepParams, Steps, FEW, UNIFORM_BYTES,
+    bind_group, bind_group_layout, gated, make_pipeline, norm, read_parts, steps_module, Matrix,
+    ParamWriter, Products, Region, Regions, SharedAttention, StepParams, Steps, FEW, ROWS,
+    UNIFORM_BYTES,
 };
 use crate::gpu_memory::WeightBuffer;
 use crate::lookahead::Draft;
@@ -32,8 +34,11 @@ use crate::EngineError;
 pub(crate) const CONTEXT_TOKENS: usize = 256;
 /// What the driver takes for kernels in the first seconds of use, in MiB.
 pub(crate) const DRAFT_RESERVE_MIB: u64 = 144;
-/// Upper bounds for the steps of a pass.
+/// Most sequences of a pass.
+pub(crate) const SEQUENCES: usize = 8;
+/// Upper bounds for the steps of a pass, and for those of each sequence.
 const LAYER_STEPS: usize = 32;
+const SEQUENCE_STEPS: usize = 9;
 const OTHER_STEPS: usize = 8;
 
 fn error(message: impl Into<String>) -> EngineError {
@@ -62,7 +67,7 @@ pub(crate) struct DraftConfig {
     pub(crate) target_layers: Vec<usize>,
     conv_taps: usize,
     conv_group: usize,
-    rank: usize,
+    pub(crate) rank: usize,
     top_k: usize,
     /// Tokens in the tables of pairs.
     n_vocab: usize,
@@ -142,7 +147,7 @@ impl DraftConfig {
     }
 
     /// Rows of the ring with the keys and values of a layer.
-    fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         self.window
     }
 
@@ -281,6 +286,9 @@ struct Places {
     hidden: Region,
     gates: Region,
     parts: Region,
+    /// The vectors that the matrix units of a GPU take, and their scales.
+    halves: Region,
+    scales: Region,
 }
 
 impl Places {
@@ -288,21 +296,24 @@ impl Places {
         let mut regions = Regions::default();
         let part_floats = SharedAttention::part_floats(cfg.head_dim, cfg.n_head);
         let features = cfg.target_layers.len() * cfg.n_embd;
+        let longest = features.max(cfg.n_ff).max(cfg.q_dim());
         let places = Self {
             features: regions.add(features, CONTEXT_TOKENS),
             context: regions.add(cfg.n_embd, CONTEXT_TOKENS),
             context_kv: regions.add(2 * cfg.kv_dim(), CONTEXT_TOKENS),
-            x: regions.add(cfg.n_embd, FEW),
-            h: regions.add(cfg.n_embd, FEW),
-            conv: regions.add(cfg.conv_floats(), FEW),
-            input: regions.add(cfg.n_embd, FEW),
-            qkv: regions.add(cfg.q_dim() + 2 * cfg.kv_dim(), FEW),
-            attn: regions.add(cfg.q_dim(), FEW),
-            ffn: regions.add(2 * cfg.n_ff, FEW),
-            out: regions.add(cfg.n_embd, FEW),
-            hidden: regions.add(cfg.n_embd, FEW),
-            gates: regions.add(cfg.rank, FEW),
-            parts: regions.add(part_floats, FEW),
+            x: regions.add(cfg.n_embd, ROWS),
+            h: regions.add(cfg.n_embd, ROWS),
+            conv: regions.add(cfg.conv_floats(), ROWS),
+            input: regions.add(cfg.n_embd, ROWS),
+            qkv: regions.add(cfg.q_dim() + 2 * cfg.kv_dim(), ROWS),
+            attn: regions.add(cfg.q_dim(), ROWS),
+            ffn: regions.add(2 * cfg.n_ff, ROWS),
+            out: regions.add(cfg.n_embd, ROWS),
+            hidden: regions.add(cfg.n_embd, ROWS),
+            gates: regions.add(cfg.rank, ROWS),
+            parts: regions.add(part_floats, ROWS),
+            halves: regions.add(Halves::floats(longest), Halves::blocks(CONTEXT_TOKENS)),
+            scales: regions.add(CONTEXT_TOKENS, 1),
         };
         (places, regions.bytes())
     }
@@ -558,7 +569,8 @@ impl DraftModel {
         };
         let bytes = constant_floats as u64 * 4;
         let constants = resize.allocate("loki-draft-constants", bytes, Placement::Vram)?;
-        let param_slots = cfg.n_layer * LAYER_STEPS + OTHER_STEPS;
+        let steps = |steps: usize, each: usize| steps + SEQUENCES * each;
+        let param_slots = cfg.n_layer * steps(LAYER_STEPS, SEQUENCE_STEPS) + steps(OTHER_STEPS, 1);
         let align = u64::from(limits.min_uniform_buffer_offset_alignment);
         let param_stride = UNIFORM_BYTES.next_multiple_of(align.max(1));
         let params = device.create_buffer(&wgpu::BufferDescriptor {
@@ -645,6 +657,20 @@ impl DraftModel {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
+        let own = |layer: &Layer| {
+            let attention = [&layer.attn_conv, &layer.qkv, &layer.kv, &layer.attn_output];
+            let ffn = [&layer.ffn_conv, &layer.ffn_in, &layer.ffn_down];
+            let mut all = attention.into_iter().chain(ffn).flatten();
+            all.all(|weights| Cores::fits(&weights.matrix))
+        };
+        let mut others = context_in.iter().chain(&selector);
+        let fits = layers.iter().all(own) && others.all(|weights| Cores::fits(&weights.matrix));
+        let halves = Halves {
+            at: places.halves.at,
+            scales: places.scales.at,
+        };
+        let cores = fits.then(|| Cores::new(device, queue, &layout)).flatten();
+        let cores = cores.map(|cores| (cores, halves));
         let steps = steps_module(device);
         let step = |entry: &str| make_pipeline(device, &pipelines, entry, &steps, entry);
         let group = cfg.n_head / cfg.n_head_kv;
@@ -656,11 +682,11 @@ impl DraftModel {
             convolve: step("convolve"),
             add_convolved: step("add_convolved"),
             attention: SharedAttention::new(device, &pipelines, head, group),
-            products: Products::new(pipelines),
+            products: Products::new(pipelines, cores),
         };
         let gates = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-draft-gates"),
-            size: (FEW * cfg.rank * 4) as u64,
+            size: (ROWS * cfg.rank * 4) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -733,16 +759,16 @@ impl DraftModel {
         ParamWriter::new(Vec::new(), self.param_stride, self.param_slots)
     }
 
-    /// Turn the [`Self::features`] of `tokens` tokens from position `start` on into keys
+    /// Turn the [`Self::features`] of the tokens of `parts`, one after the other, into keys
     /// and values. The command buffer must be submitted before anything else happens here.
     pub(crate) fn encode_context(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        cache: &mut DraftCache,
-        start: usize,
-        tokens: usize,
+        parts: &mut [DraftPart<'_>],
     ) -> Result<(), EngineError> {
-        if tokens > self.cfg.rows().min(CONTEXT_TOKENS) {
+        let tokens = parts.iter().map(|part| part.tokens).sum();
+        let too_long = parts.iter().any(|part| part.tokens > self.cfg.rows());
+        if tokens > CONTEXT_TOKENS || too_long || parts.len() > SEQUENCES {
             return Err(error("too many tokens at a time"));
         }
         let layers = self.layers.iter().flat_map(|layer| &layer.kv);
@@ -753,21 +779,24 @@ impl DraftModel {
             let products = &mut self.kernels.products;
             products.prepare(&self.device, &weights.matrix, tokens);
         }
-        cache.rewind(start);
-        if cache.known.end != start {
-            // The large model got tokens that this one has not seen.
-            cache.known = start..start;
+        for part in &mut *parts {
+            let (start, end) = (part.start, part.start + part.tokens);
+            let cache = &mut *part.cache;
+            cache.rewind(start);
+            if cache.known.end != start {
+                // The large model got tokens that this one has not seen.
+                cache.known = start..start;
+            }
+            cache.known.end = end;
+            cache.write(end, self.cfg.rows());
         }
-        cache.known.end = start + tokens;
-        cache.write(start + tokens, self.cfg.rows());
 
         let (cfg, at, kernels) = (&self.cfg, &self.places, &self.kernels);
+        let parts = &Sequence::all(parts);
         let mut params = self.writer();
-        let mut steps = Steps {
-            pass: encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default()),
-            params: &mut params,
-            tokens,
-        };
+        let mut steps = Steps::new(encoder, &mut params, tokens);
+        let features = cfg.target_layers.len() * cfg.n_embd;
+        steps.vectors(&kernels.products, &self.plain, at.features, features)?;
         multiply(
             &mut steps,
             kernels,
@@ -782,72 +811,96 @@ impl DraftModel {
             cfg.n_embd,
             cfg.rms_eps,
         );
-        steps.run(&kernels.norm, &self.plain, &normed, 1)?;
+        let normal = (&kernels.norm, 1);
+        steps.input(
+            &kernels.products,
+            Input::Norm,
+            normal,
+            &self.plain,
+            &normed,
+            0,
+        )?;
         let (k, v) = (at.context_kv, at.context_kv.after(cfg.kv_dim()));
-        for (layer, cache) in self.layers.iter().zip(&cache.layers) {
+        for (index, layer) in self.layers.iter().enumerate() {
             multiply(&mut steps, kernels, &layer.kv, at.context, k)?;
-            self.place(&mut steps, k, layer.constants.k_norm, cfg.n_head_kv, start)?;
-            self.store(&mut steps, cache, [k, v], start)?;
+            let keys = [(k, layer.constants.k_norm, cfg.n_head_kv)];
+            self.place(&mut steps, &keys, parts)?;
+            self.store(&mut steps, parts, index, [k, v])?;
         }
         drop(steps);
         self.queue.write_buffer(&self.params, 0, &params.data);
         Ok(())
     }
 
-    /// Normalise the queries or keys of `heads` heads and rotate them to their positions.
+    /// Normalise queries or keys, given with their gains and heads, and rotate them to their
+    /// positions.
     fn place<'a>(
         &'a self,
         steps: &mut Steps<'a, '_>,
-        a: Region,
-        gains: u32,
-        heads: usize,
-        start: usize,
+        vectors: &[(Region, u32, usize)],
+        parts: &[Sequence<'a>],
     ) -> Result<(), EngineError> {
         let cfg = &self.cfg;
-        let per_head = StepParams {
+        let per_head = |&(a, gains, heads): &(Region, u32, usize)| StepParams {
             vectors: heads as u32,
             ..norm(a, gains, a, cfg.head_dim, cfg.rms_eps)
         };
-        steps.run(&self.kernels.norm, &self.plain, &per_head, heads)?;
-        let rotation = StepParams {
-            b: self.inv_freq / 4,
-            start: start as u32,
-            ..per_head
-        };
-        let groups = (heads * cfg.head_dim).div_ceil(256);
-        steps.run(&self.kernels.rope, &self.plain, &rotation, groups)
+        steps.together(|steps| {
+            vectors.iter().try_for_each(|vector| {
+                steps.run(&self.kernels.norm, &self.plain, &per_head(vector), vector.2)
+            })
+        })?;
+        each(steps, parts, |steps, part| {
+            vectors.iter().try_for_each(|&(a, gains, heads)| {
+                let rotation = StepParams {
+                    b: self.inv_freq / 4,
+                    start: part.start as u32,
+                    ..per_head(&(a.from_token(part.first), gains, heads))
+                };
+                let groups = (heads * cfg.head_dim).div_ceil(256);
+                steps.run(&self.kernels.rope, &self.plain, &rotation, groups)
+            })
+        })
     }
 
     fn store<'a>(
         &'a self,
         steps: &mut Steps<'a, '_>,
-        cache: &'a wgpu::BindGroup,
+        parts: &[Sequence<'a>],
+        layer: usize,
         [k, v]: [Region; 2],
-        start: usize,
     ) -> Result<(), EngineError> {
         let kv_dim = self.cfg.kv_dim();
-        let store = StepParams {
-            start: start as u32,
-            span: self.cfg.rows() as u32,
-            ..gated(k, v, k, kv_dim)
-        };
-        steps.run(&self.kernels.store, cache, &store, kv_dim.div_ceil(256))
+        each(steps, parts, |steps, part| {
+            let [k, v] = [k, v].map(|a| a.from_token(part.first));
+            let store = StepParams {
+                start: part.start as u32,
+                span: self.cfg.rows() as u32,
+                ..gated(k, v, k, kv_dim)
+            };
+            let cache = &part.layers[layer];
+            steps.run(&self.kernels.store, cache, &store, kv_dim.div_ceil(256))
+        })
     }
 
-    /// Fill in what follows the token at position `start`. `embeddings` has a row for it
-    /// and one of the mask for every guess. Returns where the hidden states of the guesses
-    /// are, for the output matrix of the large model. The command buffer must be submitted
-    /// before anything else happens here.
+    /// Fill in what follows the last token of every sequence. The [`DraftPart::tokens`]
+    /// from [`DraftPart::start`] on are that token and the masks after it, and `embeddings`
+    /// has a row for each of them. Returns where the hidden states of all guesses are, for
+    /// the output matrix of the large model. The command buffer must be submitted before
+    /// anything else happens here.
     pub(crate) fn encode_guesses(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        cache: &mut DraftCache,
+        parts: &mut [DraftPart<'_>],
         embeddings: &[f32],
-        start: usize,
     ) -> Result<(&wgpu::Buffer, Region), EngineError> {
         let n = self.cfg.n_embd;
-        let tokens = embeddings.len() / n;
-        if !(2..=FEW).contains(&tokens) || embeddings.len() % n != 0 {
+        let tokens: usize = parts.iter().map(|part| part.tokens).sum();
+        let right = parts.iter().all(|part| (2..=FEW).contains(&part.tokens))
+            && (1..=SEQUENCES).contains(&parts.len())
+            && tokens <= ROWS
+            && embeddings.len() == tokens * n;
+        if !right {
             return Err(error("wrong number of tokens"));
         }
         for layer in &self.layers {
@@ -858,43 +911,49 @@ impl DraftModel {
                 products.prepare(&self.device, &weights.matrix, tokens);
             }
         }
+        let guesses = tokens - parts.len();
         for weights in &self.selector {
             let products = &mut self.kernels.products;
-            products.prepare(&self.device, &weights.matrix, tokens - 1);
+            products.prepare(&self.device, &weights.matrix, guesses);
         }
-        cache.write(start + tokens, self.cfg.rows());
+        for part in &mut *parts {
+            part.cache.write(part.start + part.tokens, self.cfg.rows());
+        }
         // The last place of a block sees less than the first, if something is missing.
-        let seen = match cache.known.start {
-            0 => self.cfg.seen(),
-            first => (start + 1 - first).min(self.cfg.seen()),
-        };
+        let seen: Vec<usize> = parts
+            .iter()
+            .map(|part| match part.cache.known.start {
+                0 => self.cfg.seen(),
+                first => (part.start + 1 - first).min(self.cfg.seen()),
+            })
+            .collect();
 
         let (cfg, at) = (&self.cfg, &self.places);
+        let parts = &Sequence::all(parts);
         let x = bytemuck::cast_slice(embeddings);
         self.queue.write_buffer(&self.scratch, at.x.byte(), x);
         let mut params = self.writer();
-        let mut steps = Steps {
-            pass: encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default()),
-            params: &mut params,
-            tokens,
-        };
-        for (layer, cache) in self.layers.iter().zip(&cache.layers) {
-            self.encode_layer(&mut steps, layer, cache, start, seen)?;
+        let mut steps = Steps::new(encoder, &mut params, tokens);
+        for (index, layer) in self.layers.iter().enumerate() {
+            self.encode_layer(&mut steps, (index, layer), parts, &seen)?;
         }
-        steps.tokens = tokens - 1;
         let kernels = &self.kernels;
-        let last = norm(
-            at.x.from_token(1),
-            self.output_norm,
-            at.hidden,
-            n,
-            cfg.rms_eps,
-        );
-        steps.run(&kernels.norm, &self.plain, &last, 1)?;
+        steps.together(|steps| {
+            for (skipped, part) in parts.iter().enumerate() {
+                steps.tokens = part.tokens - 1;
+                let x = at.x.from_token(part.first + 1);
+                let hidden = at.hidden.from_token(part.first - skipped);
+                let last = norm(x, self.output_norm, hidden, n, cfg.rms_eps);
+                steps.run(&kernels.norm, &self.plain, &last, 1)?;
+            }
+            Ok(())
+        })?;
+        steps.tokens = guesses;
+        steps.vectors(&kernels.products, &self.plain, at.hidden, n)?;
         multiply(&mut steps, kernels, &self.selector, at.hidden, at.gates)?;
         drop(steps);
         self.queue.write_buffer(&self.params, 0, &params.data);
-        let bytes = ((tokens - 1) * cfg.rank * 4) as u64;
+        let bytes = (guesses * cfg.rank * 4) as u64;
         encoder.copy_buffer_to_buffer(&self.scratch, at.gates.byte(), &self.gates, 0, bytes);
         Ok((&self.scratch, at.hidden))
     }
@@ -902,12 +961,12 @@ impl DraftModel {
     fn encode_layer<'a>(
         &'a self,
         steps: &mut Steps<'a, '_>,
-        layer: &'a Layer,
-        cache: &'a wgpu::BindGroup,
-        start: usize,
-        seen: usize,
+        (index, layer): (usize, &'a Layer),
+        parts: &[Sequence<'a>],
+        seen: &[usize],
     ) -> Result<(), EngineError> {
         let (cfg, at, kernels, plain) = (&self.cfg, &self.places, &self.kernels, &self.plain);
+        let products = &kernels.products;
         let (n, constants) = (cfg.n_embd, &layer.constants);
         let groups = n.div_ceil(256);
         // The convolution before what it surrounds, and the one after it.
@@ -917,66 +976,96 @@ impl DraftModel {
             span: (cfg.conv_group / 4) as u32,
             ..gated(from, at.conv.after(side * cfg.conv_floats() / 2), to, n)
         };
+        // It takes the token before, so every sequence has its own.
+        let convolve = |steps: &mut Steps<'a, '_>, kernel, base, side, from: Region, to: Region| {
+            each(steps, parts, |steps, part| {
+                let [from, to] = [from, to].map(|a| a.from_token(part.first));
+                let params = conv(base, side, from, to);
+                let b = params.b + part.first as u32 * params.b_step;
+                steps.run(kernel, plain, &StepParams { b, ..params }, groups)
+            })
+        };
 
         let input = norm(at.x, constants.attn_norm, at.h, n, cfg.rms_eps);
         steps.run(&kernels.norm, plain, &input, 1)?;
+        steps.vectors(products, plain, at.h, n)?;
         multiply(steps, kernels, &layer.attn_conv, at.h, at.conv)?;
-        let before = conv(constants.attn_conv, 0, at.h, at.input);
-        steps.run(&kernels.convolve, plain, &before, groups)?;
+        let (before, after) = (&kernels.convolve, &kernels.add_convolved);
+        convolve(steps, before, constants.attn_conv, 0, at.h, at.input)?;
+        steps.vectors(products, plain, at.input, n)?;
         multiply(steps, kernels, &layer.qkv, at.input, at.qkv)?;
         let (q, k) = (at.qkv, at.qkv.after(cfg.q_dim()));
-        self.place(steps, q, constants.q_norm, cfg.n_head, start)?;
-        self.place(steps, k, constants.k_norm, cfg.n_head_kv, start)?;
-        self.store(steps, cache, [k, k.after(cfg.kv_dim())], start)?;
-        let attention = AttendParams {
-            q: q.at,
-            out: at.attn.at,
+        let vectors = [
+            (q, constants.q_norm, cfg.n_head),
+            (k, constants.k_norm, cfg.n_head_kv),
+        ];
+        self.place(steps, &vectors, parts)?;
+        self.store(steps, parts, index, [k, k.after(cfg.kv_dim())])?;
+        let attention = |part: &Sequence<'_>, seen: usize| AttendParams {
+            q: q.from_token(part.first).at,
+            out: at.attn.from_token(part.first).at,
             keys: 0,
             values: (cfg.kv_dim() / 4) as u32,
             kv_heads: cfg.n_head_kv as u32,
             kv_step: (cfg.kv_dim() / 2) as u32,
             scale: 1.0 / (cfg.head_dim as f32).sqrt(),
-            parts: at.parts.at,
+            parts: at.parts.from_token(part.first).at,
             span: cfg.rows() as u32,
             window: seen as u32,
-            start: start as u32,
-            tokens: steps.tokens as u32,
+            start: part.start as u32,
+            tokens: part.tokens as u32,
             q_step: q.step,
             out_step: at.attn.step,
             both: u32::from(!cfg.causal),
             ..Default::default()
         };
-        kernels
-            .attention
-            .encode(steps, cache, cfg.n_head, attention)?;
+        steps.together(|steps| {
+            parts.iter().zip(seen).try_for_each(|(part, &seen)| {
+                let params = attention(part, seen);
+                kernels.attention.share(steps, &part.layers[index], params)
+            })
+        })?;
+        steps.together(|steps| {
+            parts.iter().zip(seen).try_for_each(|(part, &seen)| {
+                let (cache, params) = (&part.layers[index], attention(part, seen));
+                kernels.attention.merge(steps, cache, cfg.n_head, params)
+            })
+        })?;
+        steps.vectors(products, plain, at.attn, cfg.q_dim())?;
         multiply(steps, kernels, &layer.attn_output, at.attn, at.out)?;
-        let after = conv(constants.attn_conv, 1, at.out, at.x);
-        steps.run(&kernels.add_convolved, plain, &after, groups)?;
+        convolve(steps, after, constants.attn_conv, 1, at.out, at.x)?;
 
         let input = norm(at.x, constants.ffn_norm, at.h, n, cfg.rms_eps);
         steps.run(&kernels.norm, plain, &input, 1)?;
+        steps.vectors(products, plain, at.h, n)?;
         multiply(steps, kernels, &layer.ffn_conv, at.h, at.conv)?;
-        let before = conv(constants.ffn_conv, 0, at.h, at.input);
-        steps.run(&kernels.convolve, plain, &before, groups)?;
+        convolve(steps, before, constants.ffn_conv, 0, at.h, at.input)?;
+        steps.vectors(products, plain, at.input, n)?;
         multiply(steps, kernels, &layer.ffn_in, at.input, at.ffn)?;
         let gates = gated(at.ffn, at.ffn.after(cfg.n_ff), at.ffn, cfg.n_ff);
-        steps.run(&kernels.silu_gate, plain, &gates, cfg.n_ff.div_ceil(256))?;
+        let gate = (&kernels.silu_gate, cfg.n_ff.div_ceil(256));
+        steps.input(products, Input::Silu, gate, plain, &gates, 0)?;
         multiply(steps, kernels, &layer.ffn_down, at.ffn, at.out)?;
-        let after = conv(constants.ffn_conv, 1, at.out, at.x);
-        steps.run(&kernels.add_convolved, plain, &after, groups)
+        convolve(steps, after, constants.ffn_conv, 1, at.out, at.x)
+    }
+
+    /// The [`Self::gates`] after the pass is done, so many floats for each sequence.
+    pub(crate) fn read_gates(&self, floats: &[usize]) -> Result<Vec<Vec<f32>>, EngineError> {
+        read_parts(&self.device, &self.gates, floats)
     }
 
     /// The guesses after `anchor`, from the `logits` that the output matrix of the large
-    /// model gave for the hidden states of [`Self::encode_guesses`], `n_vocab` for each.
+    /// model gave for the hidden states of [`Self::encode_guesses`], `n_vocab` for each, and
+    /// from their part of [`Self::read_gates`].
     pub(crate) fn choose(
         &self,
         anchor: u32,
         logits: &[f32],
+        gates: &[f32],
         n_vocab: usize,
     ) -> Result<Vec<Draft>, EngineError> {
         let cfg = &self.cfg;
         let guesses = logits.len() / n_vocab;
-        let gates = read_floats(&self.device, &self.gates, guesses * cfg.rank)?;
         let code = |table: &str, token: u32| {
             let row = self.file.tensor_row_f32(table, token as usize);
             row.map_err(|err| error(err.to_string()))
@@ -1027,6 +1116,57 @@ impl DraftModel {
     }
 }
 
+/// Tokens of a sequence in a pass.
+pub(crate) struct DraftPart<'a> {
+    pub(crate) cache: &'a mut DraftCache,
+    /// Position of the first one.
+    pub(crate) start: usize,
+    pub(crate) tokens: usize,
+}
+
+/// The same while the steps are recorded.
+struct Sequence<'a> {
+    layers: &'a [wgpu::BindGroup],
+    start: usize,
+    /// First token among those of the pass.
+    first: usize,
+    tokens: usize,
+}
+
+impl<'a> Sequence<'a> {
+    fn all(parts: &'a [DraftPart<'_>]) -> Vec<Self> {
+        let mut first = 0;
+        let sequence = |part: &'a DraftPart<'_>| {
+            let sequence = Self {
+                layers: &part.cache.layers,
+                start: part.start,
+                first,
+                tokens: part.tokens,
+            };
+            first += part.tokens;
+            sequence
+        };
+        parts.iter().map(sequence).collect()
+    }
+}
+
+/// Steps for one sequence after the other, which do not wait for each other.
+fn each<'a>(
+    steps: &mut Steps<'a, '_>,
+    parts: &[Sequence<'a>],
+    mut step: impl FnMut(&mut Steps<'a, '_>, &Sequence<'a>) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let tokens = steps.tokens;
+    let result = steps.together(|steps| {
+        parts.iter().try_for_each(|part| {
+            steps.tokens = part.tokens;
+            step(steps, part)
+        })
+    });
+    steps.tokens = tokens;
+    result
+}
+
 /// All matrices for the vectors at `from`.
 fn multiply<'a>(
     steps: &mut Steps<'a, '_>,
@@ -1035,11 +1175,12 @@ fn multiply<'a>(
     from: Region,
     to: Region,
 ) -> Result<(), EngineError> {
-    for weights in matrices {
-        let matrix = (&weights.matrix, &*weights.bindings);
-        steps.multiply(&kernels.products, matrix, from, to.after(weights.at))?;
-    }
-    Ok(())
+    steps.together(|steps| {
+        matrices.iter().try_for_each(|weights| {
+            let matrix = (&weights.matrix, &*weights.bindings);
+            steps.multiply(&kernels.products, matrix, from, to.after(weights.at))
+        })
+    })
 }
 
 /// Indices of the `count` largest values.
@@ -1093,16 +1234,18 @@ pub(crate) mod tests {
     const EPS: f32 = 1e-5;
     const THETA: f32 = 10_000.0;
 
-    fn small_model(causal: bool) -> GgufFile {
-        random_model([N, GROUP, VOCAB], [1, 3], causal)
+    fn small_model(causal: bool, ty: GgmlType) -> GgufFile {
+        random_model([N, GROUP, VOCAB, WINDOW], [1, 3], causal, ty)
     }
 
     /// A model of random weights for a large one with these values per token and tokens,
-    /// from which it takes the hidden states before the layers `targets`.
+    /// from which it takes the hidden states before the layers `targets`. It remembers
+    /// `window` positions, and its matrices have the type `ty`.
     pub(crate) fn random_model(
-        [n_embd, group, n_vocab]: [usize; 3],
+        [n_embd, group, n_vocab, window]: [usize; 4],
         targets: [i32; 2],
         causal: bool,
+        ty: GgmlType,
     ) -> GgufFile {
         let mut file = GgufBuilder::new();
         file.add_metadata("general.architecture", Value::String("dflash".into()));
@@ -1113,7 +1256,7 @@ pub(crate) mod tests {
             ("attention.head_count", HEADS),
             ("attention.head_count_kv", KV_HEADS),
             ("attention.key_length", HEAD),
-            ("attention.sliding_window", WINDOW),
+            ("attention.sliding_window", window),
             ("block_size", 8),
             ("conv_kernel_size", TAPS),
             ("conv_group_size", group),
@@ -1142,6 +1285,8 @@ pub(crate) mod tests {
             let mixed = name.contains("ffn_up") || name.contains("attn_v");
             let ty = if mixed && n_embd == N {
                 GgmlType::Q8_0
+            } else if dims.len() == 2 && !name.contains("cessor") {
+                ty
             } else {
                 GgmlType::F32
             };
@@ -1366,14 +1511,21 @@ pub(crate) mod tests {
             eprintln!("no GPU, skipped");
             return;
         };
-        for causal in [false, true] {
-            let file = DraftFile::new(small_model(causal)).unwrap();
-            let source = small_model(causal);
+        for (causal, ty) in [
+            (false, GgmlType::F32),
+            (true, GgmlType::F32),
+            (false, GgmlType::Q8_0),
+            (true, GgmlType::Q8_0),
+        ] {
+            let file = DraftFile::new(small_model(causal, ty)).unwrap();
+            let source = small_model(causal, ty);
+            // Matrix units take half floats.
+            let tolerance = if ty == GgmlType::F32 { 4e-3 } else { 1e-2 };
             let reference = Reference(&source);
             let mut model = DraftModel::new(&device, &queue, file).unwrap();
-            let mut cache = model.new_cache().unwrap();
-            assert!(!model.knows(&cache, 0));
-            let mut context: Vec<Vec<f32>> = Vec::new();
+            let mut caches = [0; 2].map(|_| model.new_cache().unwrap());
+            assert!(!model.knows(&caches[0], 0));
+            let mut contexts: [Vec<Vec<f32>>; 2] = Default::default();
             let mut seed = 1000;
             let mut vectors = |count: usize, floats: usize| -> Vec<Vec<f32>> {
                 seed += 1;
@@ -1384,66 +1536,118 @@ pub(crate) mod tests {
             };
             // The model leaves room for a pass in the ring.
             const SEEN: usize = WINDOW - FEW;
-            // Length to go back to, new tokens in the context, guesses, and what a token
-            // sees. Before the sixth round, the ring has lost the positions before 37.
+            // For two sequences: length to go back to, new tokens in the context, guesses,
+            // and what a token sees. Before the sixth round, the ring of the first one has
+            // lost the positions before 37.
             let rounds = [
-                (0, 30, 4, SEEN),
-                (30, 3, 7, SEEN),
-                (31, 5, 1, SEEN),
-                (36, 40, 4, SEEN),
-                (76, 1, 7, SEEN),
-                (60, 2, 3, 63 - 37),
-                (62, 45, 4, SEEN),
+                [(0, 30, 4, SEEN), (0, 12, 2, SEEN)],
+                [(30, 3, 7, SEEN), (12, 20, 7, SEEN)],
+                [(31, 5, 1, SEEN), (32, 1, 3, SEEN)],
+                [(36, 40, 4, SEEN), (33, 30, 1, SEEN)],
+                [(76, 1, 7, SEEN), (63, 3, 5, SEEN)],
+                [(60, 2, 3, 63 - 37), (66, 45, 7, SEEN)],
+                [(62, 45, 4, SEEN), (111, 2, 2, SEEN)],
             ];
-            for (kept, new, guesses, window) in rounds {
-                context.truncate(kept);
-                let features = vectors(new, 2 * N);
-                let (buffer, at) = model.features(0);
-                for (token, features) in features.iter().enumerate() {
-                    let at = at.from_token(token).byte();
-                    queue.write_buffer(buffer, at, bytemuck::cast_slice(features));
-                }
-                let mut encoder = device.create_command_encoder(&Default::default());
-                model
-                    .encode_context(&mut encoder, &mut cache, kept, new)
-                    .unwrap();
-                queue.submit(Some(encoder.finish()));
-                context.extend(features);
-                assert!(model.knows(&cache, context.len()));
-                assert!(!model.knows(&cache, context.len() + 1));
+            for (round, both) in rounds.into_iter().enumerate() {
+                // Together in either order, or one after the other.
+                let passes: &[&[usize]] = match round % 3 {
+                    0 => &[&[0, 1]],
+                    1 => &[&[1], &[0]],
+                    _ => &[&[1, 0]],
+                };
+                for &pass in passes {
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    let mut token = 0;
+                    for &which in pass {
+                        let (kept, new, ..) = both[which];
+                        let features = vectors(new, 2 * N);
+                        let (buffer, at) = model.features(0);
+                        for features in &features {
+                            let at = at.from_token(token).byte();
+                            queue.write_buffer(buffer, at, bytemuck::cast_slice(features));
+                            token += 1;
+                        }
+                        contexts[which].truncate(kept);
+                        contexts[which].extend(features);
+                    }
+                    let mut parts =
+                        self::parts(&mut caches, pass, |which| (both[which].0, both[which].1));
+                    model.encode_context(&mut encoder, &mut parts).unwrap();
+                    queue.submit(Some(encoder.finish()));
+                    for &which in pass {
+                        let length = contexts[which].len();
+                        assert!(model.knows(&caches[which], length));
+                        assert!(!model.knows(&caches[which], length + 1));
+                    }
 
-                let block = vectors(guesses + 1, N);
-                let want = reference.block(&context, &block, window, causal);
-                let mut encoder = device.create_command_encoder(&Default::default());
-                let start = context.len();
-                let block = block.concat();
-                let guessed = model.encode_guesses(&mut encoder, &mut cache, &block, start);
-                let (buffer, at) = guessed.unwrap();
-                let bytes = (guesses * N * 4) as u64;
-                let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: None,
-                    size: bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                encoder.copy_buffer_to_buffer(buffer, at.byte(), &staging, 0, bytes);
-                queue.submit(Some(encoder.finish()));
-                let got = read_floats(&device, &staging, guesses * N).unwrap();
-                for (token, (got, want)) in got.chunks_exact(N).zip(&want[1..]).enumerate() {
-                    for (got, want) in got.iter().zip(want) {
-                        assert!(
-                            (got - want).abs() < 4e-3,
-                            "causal {causal}, {new} after {kept}, guess {token}: {got}, not {want}"
-                        );
+                    let blocks: Vec<Vec<Vec<f32>>> = pass
+                        .iter()
+                        .map(|&which| vectors(both[which].2 + 1, N))
+                        .collect();
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    let mut parts = self::parts(&mut caches, pass, |which| {
+                        (contexts[which].len(), both[which].2 + 1)
+                    });
+                    let x = blocks.concat().concat();
+                    let guessed = model.encode_guesses(&mut encoder, &mut parts, &x);
+                    let (buffer, at) = guessed.unwrap();
+                    let guesses: Vec<usize> = pass.iter().map(|&which| both[which].2).collect();
+                    let floats: Vec<usize> = guesses.iter().map(|guesses| guesses * N).collect();
+                    let bytes = (floats.iter().sum::<usize>() * 4) as u64;
+                    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size: bytes,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    encoder.copy_buffer_to_buffer(buffer, at.byte(), &staging, 0, bytes);
+                    queue.submit(Some(encoder.finish()));
+                    let got = read_parts(&device, &staging, &floats).unwrap();
+                    let rank = model.cfg.rank;
+                    let gates: Vec<usize> = guesses.iter().map(|guesses| guesses * rank).collect();
+                    let gates = model.read_gates(&gates).unwrap();
+                    for (at, &which) in pass.iter().enumerate() {
+                        let (kept, new, guesses, window) = both[which];
+                        let want = reference.block(&contexts[which], &blocks[at], window, causal);
+                        let rows = got[at].chunks_exact(N).zip(&want[1..]);
+                        for (token, (got, want)) in rows.enumerate() {
+                            for (got, want) in got.iter().zip(want) {
+                                assert!(
+                                    (got - want).abs() < tolerance,
+                                    "causal {causal}, sequence {which}, {new} after {kept}, \
+                                     guess {token}: {got}, not {want}"
+                                );
+                            }
+                        }
+                        let logits: Vec<Vec<f32>> = vectors(guesses, VOCAB);
+                        let drafts = model.choose(7, &logits.concat(), &gates[at], VOCAB);
+                        let drafts = drafts.unwrap();
+                        let tokens: Vec<u32> = drafts.iter().map(|draft| draft.token).collect();
+                        assert_eq!(tokens, reference.walk(7, &want[1..], &logits));
+                        assert!(drafts.iter().all(|d| (0.25..=1.0).contains(&d.probability)));
                     }
                 }
-                let logits: Vec<Vec<f32>> = vectors(guesses, VOCAB);
-                let drafts = model.choose(7, &logits.concat(), VOCAB).unwrap();
-                let tokens: Vec<u32> = drafts.iter().map(|draft| draft.token).collect();
-                assert_eq!(tokens, reference.walk(7, &want[1..], &logits));
-                assert!(drafts.iter().all(|d| (0.25..=1.0).contains(&d.probability)));
             }
         }
+    }
+
+    /// Those of the sequences in `pass`, in that order, with their first position and
+    /// number of tokens.
+    fn parts<'a>(
+        caches: &'a mut [DraftCache; 2],
+        pass: &[usize],
+        tokens: impl Fn(usize) -> (usize, usize),
+    ) -> Vec<DraftPart<'a>> {
+        let mut caches = caches.each_mut().map(Some);
+        let part = |&which: &usize| {
+            let (start, tokens) = tokens(which);
+            DraftPart {
+                cache: caches[which].take().expect("each sequence once"),
+                start,
+                tokens,
+            }
+        };
+        pass.iter().map(part).collect()
     }
 
     #[test]

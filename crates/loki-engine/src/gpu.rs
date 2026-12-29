@@ -105,7 +105,8 @@ pub(crate) fn create_gpu_device(
         &wgpu::DeviceDescriptor {
             label: Some("loki-gpu"),
             // Lets shaders read host-visible buffers in place (optional).
-            required_features: adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS,
+            required_features: adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+                | crate::gpu_cores::features(&adapter),
             required_limits: limits.clone(),
         },
         None,
@@ -7372,6 +7373,9 @@ mod tests {
         let mut checked = 0;
         for file in std::fs::read_dir(shaders).unwrap() {
             let path = file.unwrap().path();
+            if path.extension().is_none_or(|kind| kind != "wgsl") {
+                continue;
+            }
             let source = std::fs::read_to_string(&path).unwrap();
             // Whether each open block belongs to a loop.
             let mut blocks: Vec<bool> = Vec::new();
@@ -7409,6 +7413,9 @@ mod tests {
         let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
         for file in std::fs::read_dir(shaders).unwrap() {
             let path = file.unwrap().path();
+            if path.extension().is_none_or(|kind| kind != "wgsl") {
+                continue;
+            }
             let source = std::fs::read_to_string(&path).unwrap();
             let buffers: Vec<&str> = source
                 .lines()

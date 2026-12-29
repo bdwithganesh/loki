@@ -753,7 +753,15 @@ pub struct CommandEncoder {
     /// If set, the end of the next render/compute pass will write a timestamp at
     /// the given pool & location.
     end_of_pass_timer_query: Option<(vk::QueryPool, u32)>,
+
+    /// LOKI: the next dispatch does not wait for the ones before it, see [`ALONGSIDE`].
+    alongside: bool,
 }
+
+/// LOKI: after this debug marker, the next dispatch of a compute pass does not wait until
+/// shaders have written to the buffers that it uses. It must not need what the dispatches
+/// since the last one that did wait give, nor overwrite what they use.
+pub const ALONGSIDE: &str = "loki-alongside";
 
 impl CommandEncoder {
     /// # Safety

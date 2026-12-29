@@ -28,6 +28,8 @@ pub mod gpu_choice;
 #[cfg(feature = "gpu")]
 mod gpu_context;
 #[cfg(feature = "gpu")]
+mod gpu_cores;
+#[cfg(feature = "gpu")]
 mod gpu_draft;
 #[cfg(feature = "gpu")]
 mod gpu_errors;
@@ -49,6 +51,8 @@ mod kv_page;
 pub mod lookahead;
 mod math_ops;
 mod matmul;
+#[cfg(feature = "gpu")]
+mod meeting;
 mod moe;
 mod moe_cache;
 pub mod moe_perf;

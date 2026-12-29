@@ -49,7 +49,7 @@ fn open_inner(required_limits: Option<wgpu::Limits>) -> Option<HeadlessGpu> {
         let requested = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("loki-headless"),
-                required_features: wgpu::Features::empty(),
+                required_features: crate::gpu_cores::features(&adapter),
                 required_limits: limits,
             },
             None,

@@ -1,8 +1,10 @@
-> This is `wgpu-hal` 0.21.1 with one change for Loki, marked with `LOKI` in the source: waiting
+> This is `wgpu-hal` 0.21.1 with changes for Loki, marked with `LOKI` in the source. Waiting
 > for the GPU ends when the work is done, not after five seconds. `wgpu-core` 0.21.1 ignores that
 > the time ran out, so slow GPUs handed out results that they had not computed yet. Errors of
 > Metal command buffers and removed Direct3D devices are reported as a lost device instead of
-> success. Examples and tests are left out. The licenses are those of the original.
+> success. On Vulkan, shaders in SPIR-V may use `VK_KHR_cooperative_matrix`, and a debug marker
+> lets dispatches that do not need each other run side by side. Examples and tests are left out.
+> The licenses are those of the original.
 
 # `wgpu_hal`: a cross-platform unsafe graphics abstraction
 

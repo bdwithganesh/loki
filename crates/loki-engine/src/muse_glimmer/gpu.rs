@@ -16,7 +16,8 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use bytemuck::{Pod, Zeroable};
 use loki_gguf::{GgmlType, GgufFile, Value};
@@ -28,9 +29,10 @@ use crate::gpu_checkpoint::Checkpoints;
 use crate::gpu_context::{Placement, Resize};
 use crate::gpu_draft::{DraftCache, DraftFile, DraftModel};
 use crate::gpu_errors::{ErrorScope, GpuErrors};
+use crate::gpu_gemm;
 use crate::gpu_layers::{
     bind_group, bind_group_layout, make_pipeline, read_floats, ParamWriter, ATTENTION,
-    ATTENTION_I8, UNIFORM_BYTES,
+    ATTENTION_I8, FEW_TO, UNIFORM_BYTES,
 };
 use crate::gpu_memory::WeightBuffer;
 use crate::keeps::{Both, InVram, Keeps, Marks, Memory, Rows, Vram};
@@ -48,6 +50,7 @@ use crate::sampler::argmax;
 use crate::EngineError;
 
 mod prompt;
+mod rounds;
 
 fn gpu_err(msg: impl Into<String>) -> EngineError {
     EngineError::Inference(format!("muse-glimmer gpu: {}", msg.into()))
@@ -301,22 +304,6 @@ impl MatrixKind {
         }
     }
 
-    fn block_size(self) -> usize {
-        match self {
-            Self::F32 => 1,
-            Self::Iq4Xs | Self::Q5K | Self::Q6K => 256,
-        }
-    }
-
-    fn type_size(self) -> usize {
-        match self {
-            Self::F32 => 4,
-            Self::Iq4Xs => 136,
-            Self::Q5K => 176,
-            Self::Q6K => 210,
-        }
-    }
-
     fn index(self) -> usize {
         self as usize
     }
@@ -329,43 +316,41 @@ impl MatrixKind {
             Self::F32 | Self::Q6K => 8,
         }
     }
+}
 
-    fn row_bytes(self, cols: usize) -> Result<usize, EngineError> {
-        let bs = self.block_size();
-        if cols == 0 || cols % bs != 0 {
-            return Err(gpu_err(format!(
-                "matrix columns {cols} are not a positive multiple of the {:?} block size {bs}",
-                self
-            )));
-        }
-        cols.checked_div(bs)
-            .and_then(|b| b.checked_mul(self.type_size()))
-            .ok_or_else(|| gpu_err("matrix row byte size overflow"))
+/// Bytes of a row of `cols` values of the tensor `name`, if the GPU has kernels for them.
+fn matrix_row_bytes(name: &str, ty: GgmlType, cols: usize) -> Result<usize, EngineError> {
+    if gpu_gemm::kind(ty).is_none() {
+        return Err(EngineError::UnsupportedFeature(format!(
+            "muse-glimmer gpu: tensor '{name}' uses {ty:?}, for which there are no GPU kernels; use --device cpu"
+        )));
     }
-
-    fn blocks_per_row(self, cols: usize) -> usize {
-        if self == Self::F32 {
-            0
-        } else {
-            cols / 256
-        }
+    let block = ty.block_size();
+    if cols == 0 || cols % block != 0 {
+        return Err(gpu_err(format!(
+            "tensor '{name}': matrix columns {cols} are not a positive multiple of the {ty:?} block size {block}"
+        )));
     }
+    (cols / block)
+        .checked_mul(ty.type_size())
+        .ok_or_else(|| gpu_err("matrix row byte size overflow"))
 }
 
 struct GpuMatrix {
     buffer: Arc<WeightBuffer>,
-    kind: MatrixKind,
+    ty: GgmlType,
     rows: usize,
     cols: usize,
     row_bytes: usize,
-    blocks: usize,
     buffer_len: u64,
 }
 
 struct GpuLayer {
-    /// Attention input projections, one matrix per dispatch, each with the
-    /// index in `ATTN_INPUTS` of the first region it writes.
-    attn_in: Vec<(usize, GpuMatrix)>,
+    /// Attention input projections, one matrix per dispatch. Their results follow each
+    /// other.
+    attn_in: Vec<GpuMatrix>,
+    /// Where those of each of `ATTN_INPUTS` begin among them, in floats.
+    attn_at: [usize; 4],
     attn_output: GpuMatrix,
     /// `ffn_gate`, then `ffn_up`; a single matrix when the two are fused.
     ffn_in: Vec<GpuMatrix>,
@@ -384,7 +369,6 @@ impl GpuLayer {
     fn matrices(&self) -> impl Iterator<Item = &GpuMatrix> {
         self.attn_in
             .iter()
-            .map(|(_, m)| m)
             .chain([&self.attn_output])
             .chain(&self.ffn_in)
             .chain([&self.ffn_down])
@@ -395,7 +379,8 @@ struct AuxLayout {
     layers: Vec<LayerAux>,
     output_norm: Option<u32>,
     inv_freq: u32,
-    values: Vec<f32>,
+    /// Floats, but the tables of the IQ types come first.
+    values: Vec<u32>,
     bytes: u64,
 }
 
@@ -447,12 +432,13 @@ fn build_aux(
     cfg: &MuseGlimmerConfig,
     layers: usize,
 ) -> Result<AuxLayout, EngineError> {
-    let mut values: Vec<f32> = Vec::new();
+    let mut values = gpu_gemm::table_words();
+    // Norm gains are read as vec4s.
+    values.resize(values.len().next_multiple_of(4), 0);
     let mut push = |vals: &[f32]| -> u32 {
         let off = values.len() as u32;
-        values.extend_from_slice(vals);
-        // Norm gains are read as vec4s.
-        values.resize(values.len().next_multiple_of(4), 0.0);
+        values.extend(vals.iter().map(|value| value.to_bits()));
+        values.resize(values.len().next_multiple_of(4), 0);
         off
     };
     let hidden = cfg.n_embd;
@@ -529,8 +515,8 @@ fn act_layout(
         u32::try_from(start).map_err(|_| gpu_err("activation scratch offset exceeds u32"))
     };
     // Matrix inputs are read as vec4s, so their regions start on a multiple of
-    // four floats. Fused projections write `v|q|k|gate` (`ATTN_INPUTS`) and
-    // `ffn_gate|ffn_up` as one output, so those regions stay contiguous.
+    // four floats. Fused projections write the four `ATTN_INPUTS`, whose order depends
+    // on the layer, and `ffn_gate|ffn_up` as one output, so those regions stay contiguous.
     let x = take(hidden, 4)?;
     let h = take(hidden, 4)?;
     let v = take(kv_dim, 4)?;
@@ -584,7 +570,8 @@ fn aux_float_count(cfg: &MuseGlimmerConfig, layers: usize) -> u64 {
     let per_layer = 4u64
         .saturating_mul(padded(cfg.n_embd))
         .saturating_add(2u64.saturating_mul(padded(cfg.head_dim)));
-    let mut total = layers.saturating_mul(per_layer);
+    let tables = padded(gpu_gemm::table_words().len());
+    let mut total = tables.saturating_add(layers.saturating_mul(per_layer));
     if layers as usize == cfg.n_layer {
         total = total.saturating_add(padded(cfg.n_embd));
     }
@@ -673,33 +660,24 @@ fn planner_tensor_raw_len(gguf: &GgufFile, name: &str) -> Result<u64, EngineErro
     Ok(info.byte_len)
 }
 
-/// True when `try_fuse_matrices` would concatenate these tensors into one GPU
-/// buffer (same supported storage type and column count).
+/// Whether [`try_fuse_matrices`] puts these tensors into one GPU buffer: they have the
+/// same type and columns.
 fn planner_fusable(gguf: &GgufFile, names: &[&str]) -> Result<bool, EngineError> {
-    let mut base: Option<(MatrixKind, u64)> = None;
-    for name in names {
-        let info = gguf
-            .tensor(name)
-            .ok_or_else(|| EngineError::MissingTensor((*name).to_string()))?;
-        let Some(kind) = MatrixKind::from_type(info.ty) else {
-            return Ok(false);
-        };
-        let cols = info.dims.first().copied().unwrap_or(0);
-        match base {
-            None => base = Some((kind, cols)),
-            Some((base_kind, base_cols)) => {
-                if base_kind != kind || base_cols != cols {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-    Ok(base.is_some())
+    let shape = |name: &&str| {
+        let info = gguf.tensor(name);
+        let info = info.ok_or_else(|| EngineError::MissingTensor((*name).to_string()))?;
+        Ok((info.ty, info.dims.first().copied()))
+    };
+    let shapes: Result<Vec<_>, EngineError> = names.iter().map(shape).collect();
+    let shapes = shapes?;
+    let supported = |ty| gpu_gemm::kind(ty).is_some();
+    Ok(shapes
+        .iter()
+        .all(|shape| shape == &shapes[0] && supported(shape.0)))
 }
 
-/// Attention input projections in the order of their activation regions. All
-/// four read the same normalized hidden state, so neighbours of one storage
-/// type run as a single dispatch over concatenated rows.
+/// Attention input projections. All four read the same normalized hidden state, so those
+/// of one storage type run as a single dispatch over concatenated rows.
 const ATTN_INPUTS: [&str; 4] = [
     "attn_v.weight",
     "attn_q.weight",
@@ -707,20 +685,25 @@ const ATTN_INPUTS: [&str; 4] = [
     "attn_gate.weight",
 ];
 
-/// The run of `ATTN_INPUTS` that is fused for the layer with tensor name
-/// prefix `prefix` (longest candidate first), or an empty range.
-fn attn_fusion(gguf: &GgufFile, prefix: &str) -> Result<std::ops::Range<usize>, EngineError> {
-    for run in [0..4, 1..4, 0..3] {
-        let names: Vec<String> = ATTN_INPUTS[run.clone()]
-            .iter()
-            .map(|suffix| format!("{prefix}{suffix}"))
-            .collect();
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        if planner_fusable(gguf, &names)? {
-            return Ok(run);
+/// Which of `ATTN_INPUTS` share a matrix in the layer with the tensor name prefix
+/// `prefix`, in the order of their results.
+fn attn_groups(gguf: &GgufFile, prefix: &str) -> Result<Vec<Vec<usize>>, EngineError> {
+    let names = ATTN_INPUTS.map(|suffix| format!("{prefix}{suffix}"));
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let mut together = None;
+        for group in &mut groups {
+            if planner_fusable(gguf, &[&names[group[0]], name])? {
+                together = Some(group);
+                break;
+            }
+        }
+        match together {
+            Some(group) => group.push(i),
+            None => groups.push(vec![i]),
         }
     }
-    Ok(0..0)
+    Ok(groups)
 }
 
 /// Check every storage buffer the planner's `layers` selection will upload:
@@ -743,18 +726,15 @@ fn matrix_buffers_fit(
         let p = format!("blk.{layer}.");
         let gate = format!("{p}ffn_gate.weight");
         let up = format!("{p}ffn_up.weight");
-        let fused = attn_fusion(gguf, &p)?;
-        let mut fused_raw = 0u64;
-        for (i, suffix) in ATTN_INPUTS.iter().enumerate() {
-            let name = format!("{p}{suffix}");
-            if fused.contains(&i) {
-                fused_raw = fused_raw.saturating_add(planner_tensor_raw_len(gguf, &name)?);
-            } else if !tensor_fits(&name)? {
+        for group in attn_groups(gguf, &p)? {
+            let mut raw = 0u64;
+            for i in group {
+                let name = format!("{p}{}", ATTN_INPUTS[i]);
+                raw = raw.saturating_add(planner_tensor_raw_len(gguf, &name)?);
+            }
+            if gpu_matrix_buffer_bytes(raw) > buffer_limit {
                 return Ok(false);
             }
-        }
-        if gpu_matrix_buffer_bytes(fused_raw) > buffer_limit {
-            return Ok(false);
         }
         for suffix in ["attn_output.weight", "ffn_down.weight"] {
             if !tensor_fits(&format!("{p}{suffix}"))? {
@@ -1065,12 +1045,6 @@ fn load_matrix(
     let info = gguf
         .tensor(name)
         .ok_or_else(|| EngineError::MissingTensor(name.to_string()))?;
-    let kind = MatrixKind::from_type(info.ty).ok_or_else(|| {
-        EngineError::UnsupportedFeature(format!(
-            "muse-glimmer gpu: tensor '{name}' uses {:?}; the GPU runner supports F32, IQ4_XS, Q5_K and Q6_K",
-            info.ty
-        ))
-    })?;
     let cols = info.dims.first().copied().unwrap_or(0) as usize;
     let rows = if info.dims.len() >= 2 {
         info.dims[1] as usize
@@ -1082,9 +1056,7 @@ fn load_matrix(
             "tensor '{name}' has shape {cols}x{rows}, expected {expect_cols}x{expect_rows}"
         )));
     }
-    let row_bytes = kind
-        .row_bytes(cols)
-        .map_err(|e| gpu_err(format!("tensor '{name}': {}", e)))?;
+    let row_bytes = matrix_row_bytes(name, info.ty, cols)?;
     let expected = rows
         .checked_mul(row_bytes)
         .ok_or_else(|| gpu_err(format!("tensor '{name}' byte size overflow")))?;
@@ -1107,11 +1079,10 @@ fn load_matrix(
     uploads.write(&buffer, 0, &bytes);
     Ok(GpuMatrix {
         buffer,
-        kind,
+        ty: info.ty,
         rows,
         cols,
         row_bytes,
-        blocks: kind.blocks_per_row(cols),
         buffer_len,
     })
 }
@@ -1148,7 +1119,7 @@ fn try_fuse_matrices(
     gguf: &GgufFile,
     specs: &[(&str, usize, usize)],
 ) -> Result<Option<GpuMatrix>, EngineError> {
-    let mut common_kind: Option<MatrixKind> = None;
+    let mut common: Option<GgmlType> = None;
     let mut cols = 0usize;
     let mut rows = 0usize;
     let mut raw_len = 0usize;
@@ -1156,12 +1127,6 @@ fn try_fuse_matrices(
         let info = gguf
             .tensor(name)
             .ok_or_else(|| EngineError::MissingTensor((*name).to_string()))?;
-        let kind = MatrixKind::from_type(info.ty).ok_or_else(|| {
-            EngineError::UnsupportedFeature(format!(
-                "muse-glimmer gpu: tensor '{name}' uses {:?}; the GPU runner supports F32, IQ4_XS, Q5_K and Q6_K",
-                info.ty
-            ))
-        })?;
         let tcols = info.dims.first().copied().unwrap_or(0) as usize;
         let trows = if info.dims.len() >= 2 {
             info.dims[1] as usize
@@ -1173,13 +1138,14 @@ fn try_fuse_matrices(
                 "tensor '{name}' has shape {tcols}x{trows}, expected {expect_cols}x{expect_rows}"
             )));
         }
-        match common_kind {
+        matrix_row_bytes(name, info.ty, tcols)?;
+        match common {
             None => {
-                common_kind = Some(kind);
+                common = Some(info.ty);
                 cols = tcols;
             }
-            Some(k) => {
-                if k != kind || cols != tcols {
+            Some(ty) => {
+                if ty != info.ty || cols != tcols {
                     return Ok(None);
                 }
             }
@@ -1192,8 +1158,8 @@ fn try_fuse_matrices(
             .checked_add(bytes.len())
             .ok_or_else(|| gpu_err("fused matrix byte overflow"))?;
     }
-    let kind = common_kind.ok_or_else(|| gpu_err("empty fused matrix list"))?;
-    let row_bytes = kind.row_bytes(cols)?;
+    let ty = common.ok_or_else(|| gpu_err("empty fused matrix list"))?;
+    let row_bytes = matrix_row_bytes(specs[0].0, ty, cols)?;
     let expected = rows
         .checked_mul(row_bytes)
         .ok_or_else(|| gpu_err("fused matrix byte size overflow"))?;
@@ -1221,11 +1187,10 @@ fn try_fuse_matrices(
     }
     Ok(Some(GpuMatrix {
         buffer,
-        kind,
+        ty,
         rows,
         cols,
         row_bytes,
-        blocks: kind.blocks_per_row(cols),
         buffer_len,
     }))
 }
@@ -1241,6 +1206,8 @@ pub struct MuseGlimmerGpuShared {
     gpu_layers: usize,
     budget_mib: u64,
     adapter_label: String,
+    /// The GPU has memory of its own.
+    discrete: bool,
     api: String,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -1260,10 +1227,14 @@ pub struct MuseGlimmerGpuShared {
     weight_bytes: u64,
     kv_bytes_gpu_per_slot: usize,
     full_gpu: bool,
-    /// For the prompts of all slots, one chunk at a time.
+    /// For the passes of all slots.
     prompt: Mutex<OnDemand<prompt::PromptPass>>,
+    room: OnceLock<Option<rounds::Room>>,
     /// Guesses what follows. Locked after `prompt`.
-    draft: OnceLock<Mutex<DraftModel>>,
+    draft: OnceLock<RwLock<DraftModel>>,
+    rounds: rounds::Rounds,
+    runners: AtomicU64,
+    prompts: AtomicU64,
 }
 
 impl MuseGlimmerGpuShared {
@@ -1354,6 +1325,7 @@ impl MuseGlimmerGpuShared {
             adapter_info.name, adapter_info.backend, adapter_info.device_type
         );
         let api = adapter_info.backend.clone();
+        let discrete = adapter_info.device_type == "DiscreteGpu";
 
         // Catch wgpu validation/OOM errors as clean EngineErrors instead of
         // letting an uncaptured error panic on VRAM exhaustion.
@@ -1422,23 +1394,18 @@ impl MuseGlimmerGpuShared {
                 let la = &aux_layout.layers[layer];
                 let attn_rows = [kv_dim, q_dim, kv_dim, q_dim];
                 let attn_names = ATTN_INPUTS.map(|suffix| format!("{p}{suffix}"));
-                let fused = attn_fusion(&gguf, &p)?;
-                let mut attn_in = Vec::with_capacity(ATTN_INPUTS.len());
-                if !fused.is_empty() {
-                    let specs: Vec<(&str, usize, usize)> = fused
-                        .clone()
-                        .map(|i| (attn_names[i].as_str(), hidden, attn_rows[i]))
-                        .collect();
+                let (mut attn_in, mut attn_at) = (Vec::new(), [0; 4]);
+                let mut floats = 0;
+                for group in attn_groups(&gguf, &p)? {
+                    let mut specs: Vec<(&str, usize, usize)> = Vec::new();
+                    for i in group {
+                        specs.push((attn_names[i].as_str(), hidden, attn_rows[i]));
+                        attn_at[i] = floats;
+                        floats += attn_rows[i];
+                    }
                     let matrix = try_fuse_matrices(&device, &mut uploads, &gguf, &specs)?
                         .ok_or_else(|| gpu_err("attention inputs planned as fused differ"))?;
-                    attn_in.push((fused.start, matrix));
-                }
-                for (i, name) in attn_names.iter().enumerate() {
-                    if !fused.contains(&i) {
-                        let matrix =
-                            load_matrix(&device, &mut uploads, &gguf, name, hidden, attn_rows[i])?;
-                        attn_in.push((i, matrix));
-                    }
+                    attn_in.push(matrix);
                 }
                 let attn_output = load_matrix(
                     &device,
@@ -1473,6 +1440,7 @@ impl MuseGlimmerGpuShared {
                 let sliding = cfg.sliding[layer];
                 let layer = GpuLayer {
                     attn_in,
+                    attn_at,
                     attn_output,
                     ffn_in,
                     ffn_down,
@@ -1508,6 +1476,7 @@ impl MuseGlimmerGpuShared {
                 gpu_layers: layers,
                 budget_mib,
                 adapter_label,
+                discrete,
                 api,
                 device,
                 queue,
@@ -1528,7 +1497,11 @@ impl MuseGlimmerGpuShared {
                 kv_bytes_gpu_per_slot,
                 full_gpu,
                 prompt: Mutex::default(),
+                room: OnceLock::new(),
                 draft: OnceLock::new(),
+                rounds: rounds::Rounds::default(),
+                runners: AtomicU64::new(0),
+                prompts: AtomicU64::new(0),
             })
         };
         let result = build();
@@ -1553,7 +1526,7 @@ impl MuseGlimmerGpuShared {
             SlotState::byte_size_range(&self.cfg, self.capacity, self.gpu_layers, self.cfg.n_layer);
         let kv_total = kv_gpu.saturating_add(kv_cpu);
         let mut gpu_ops = vec![
-            "dense_gemv_iq4_xs_q5_k_q6_k_f32".to_string(),
+            "dense_products_f32_and_quantized".to_string(),
             "rmsnorm_centered_and_weightless".to_string(),
             "per_head_qk_norm".to_string(),
             "interleaved_rope_sliding_layers_only".to_string(),
@@ -1713,6 +1686,7 @@ impl MuseGlimmerGpuShared {
             let groups = self.bind_groups(&uniform, &act, &kv_layers);
             Ok(MuseGlimmerGpuRunner {
                 shared: Arc::clone(self),
+                number: self.runners.fetch_add(1, Ordering::Relaxed),
                 capacity: self.capacity,
                 pos: 0,
                 high_water: 0,
@@ -1732,6 +1706,8 @@ impl MuseGlimmerGpuShared {
                 prompt_caches: None,
                 draft: None,
                 rows: Vec::new(),
+                chances: Vec::new(),
+                prompt: (0, 0),
             })
         })();
         let scope_result = scopes.finish();
@@ -1768,20 +1744,32 @@ fn encode_gemv<'a>(
     in_off: u32,
     out_off: u32,
 ) -> Result<(), EngineError> {
+    let Some(kind) = MatrixKind::from_type(mat.ty) else {
+        return Err(gpu_err(format!(
+            "this GPU cannot use the kernels for {:?}: they need {} bytes of workgroup memory; use --device cpu",
+            mat.ty,
+            gpu_gemm::WORKGROUP_BYTES
+        )));
+    };
+    let blocks = if kind == MatrixKind::F32 {
+        0
+    } else {
+        mat.cols / 256
+    };
     let params = GemvParams {
         rows: mat.rows as u32,
         cols: mat.cols as u32,
         in_off,
         out_off,
         row_bytes: mat.row_bytes as u32,
-        blocks: mat.blocks as u32,
+        blocks: blocks as u32,
         _p0: 0,
         _p1: 0,
     };
     let off = writer.push(&params)?;
-    pass.set_pipeline(&shared.pipelines.gemv[mat.kind.index()]);
+    pass.set_pipeline(&shared.pipelines.gemv[kind.index()]);
     pass.set_bind_group(0, bg, &[off]);
-    let groups = mat.rows.div_ceil(mat.kind.rows_per_workgroup());
+    let groups = mat.rows.div_ceil(kind.rows_per_workgroup());
     let gx = groups.min(65535).max(1) as u32;
     let gy = groups.div_ceil(65535).max(1) as u32;
     pass.dispatch_workgroups(gx, gy, 1);
@@ -1983,6 +1971,8 @@ struct BindGroups {
 /// Full-GPU Muse-Glimmer runner (all layers + output head on the GPU).
 pub struct MuseGlimmerGpuRunner {
     shared: Arc<MuseGlimmerGpuShared>,
+    /// Tells the sequences of a model apart.
+    number: u64,
     capacity: usize,
     pos: usize,
     high_water: usize,
@@ -2002,11 +1992,15 @@ pub struct MuseGlimmerGpuRunner {
     logits: Vec<f32>,
     groups: BindGroups,
     /// `kv_layers` for the kernels of [`prompt`].
-    prompt_caches: Option<Vec<wgpu::BindGroup>>,
+    prompt_caches: Option<Arc<Vec<wgpu::BindGroup>>>,
     /// What the draft model knows of the sequence, if there is one.
     draft: Option<DraftCache>,
     /// Logits after each token of the last [`SpeculativeRunner::speculate`].
     rows: Vec<f32>,
+    /// How likely the guesses in the next one are reached and right.
+    chances: Vec<f32>,
+    /// When it was the turn of the last prompt, and the position up to which it ran.
+    prompt: (u64, usize),
     /// Image rows of the current prompt.
     images: PromptImages,
 }
@@ -2215,7 +2209,8 @@ impl MuseGlimmerGpuRunner {
     }
 
     /// Make room for `capacity` positions, keeping the current sequence. More
-    /// positions than reserved at load time live in host memory.
+    /// positions than reserved at load time live in host memory if there is no video
+    /// memory to spare.
     pub fn resize(&mut self, capacity: usize) -> Result<(), EngineError> {
         if capacity == self.capacity || capacity < self.pos {
             return Ok(());
@@ -2224,11 +2219,6 @@ impl MuseGlimmerGpuRunner {
         let cfg = &shared.cfg;
         let old = self.capacity;
         let act_layout = act_layout(cfg, capacity, shared.full_gpu)?;
-        let placement = if capacity <= shared.capacity {
-            Placement::Vram
-        } else {
-            Placement::Host
-        };
         let resize = Resize::begin(&shared.device, &shared.queue);
         let act = resize.allocate("muse-act", act_layout.bytes, Placement::Vram)?;
         // While shrinking, some layers may already be small.
@@ -2242,12 +2232,15 @@ impl MuseGlimmerGpuRunner {
                 continue;
             }
             // A ring of another length has not wrapped around yet.
-            let placement = if cfg.sliding[layer] {
-                Placement::Vram
-            } else {
-                placement
-            };
             let bytes = rows as u64 * row_bytes;
+            let reserved = cfg.sliding[layer] || capacity <= shared.capacity;
+            let placement = if reserved {
+                Placement::Vram
+            } else if shared.discrete {
+                resize.place(bytes)
+            } else {
+                Placement::Host
+            };
             let keep = self.pos as u64 * row_bytes;
             result = resize.replace(kv, "muse-kv-layer", bytes, keep, placement);
             if result.is_err() {
@@ -2399,18 +2392,18 @@ impl MuseGlimmerGpuRunner {
     /// Prompt tokens that go through the layers together: 1 if the kernels for that do
     /// not fit the model or its memory.
     pub fn prompt_chunk(&self) -> usize {
-        let pass = &self.shared.prompt;
-        match &*pass.lock().unwrap_or_else(PoisonError::into_inner) {
-            OnDemand::Unused => prompt::TOKENS,
-            OnDemand::Ready(pass) => pass.tokens,
-            OnDemand::Failed => 1,
+        match self.shared.room.get() {
+            None => prompt::TOKENS,
+            Some(room) => room.map_or(1, |room| room.tokens),
         }
     }
 
     /// Run the first of `tokens` through the layers together and return how many. With
     /// them come the logits after the last `logits` of `tokens`, if all of them ran, or
-    /// all hidden states if there are layers on the processor. `None` if the kernels for
-    /// that cannot be used.
+    /// all hidden states if there are layers on the processor. If `logits` is the number
+    /// of tokens, all that ran get some. `None` if the kernels for that cannot be used.
+    ///
+    /// Other sequences may take part in the pass.
     fn pass(
         &mut self,
         tokens: &[u32],
@@ -2418,88 +2411,105 @@ impl MuseGlimmerGpuRunner {
         logits: usize,
     ) -> Result<Option<(usize, Vec<f32>)>, EngineError> {
         let shared = Arc::clone(&self.shared);
-        let mut pass = shared.prompt.lock().unwrap_or_else(PoisonError::into_inner);
-        let new = |tokens| prompt::PromptPass::new(&shared, tokens);
-        let Some(pass) = pass.get(prompt::FEWEST_TOKENS, prompt::TOKENS, new) else {
+        let Some(room) = shared.room() else {
             return Ok(None);
         };
-        let count = tokens.len().min(pass.tokens);
-        let all = shared.full_gpu && count == tokens.len();
-        let logits = if all { logits } else { 0 };
         let n_embd = shared.cfg.n_embd;
-        let mut x = vec![0.0f32; count * n_embd];
+        let wanted = tokens.len();
+        // A few more show that a rest would follow.
+        let tokens = &tokens[..wanted.min(room.tokens + FEW_TO + 1)];
+        let mut x = vec![0.0f32; tokens.len() * n_embd];
         for (i, row) in x.chunks_exact_mut(n_embd).enumerate() {
             self.input_row(tokens[i], pos + i, row)?;
         }
-        if self.prompt_caches.is_none() {
-            self.prompt_caches = Some(pass.cache_bindings(&shared, &self.kv_layers));
+        let caches = match &self.prompt_caches {
+            Some(caches) => Arc::clone(caches),
+            None => {
+                let pass = shared.prompt.lock().unwrap_or_else(PoisonError::into_inner);
+                let OnDemand::Ready(pass) = &*pass else {
+                    return Ok(None);
+                };
+                let caches = Arc::new(pass.cache_bindings(&shared, &self.kv_layers));
+                Arc::clone(self.prompt_caches.insert(caches))
+            }
+        };
+        if pos == 0 || pos != self.prompt.1 {
+            self.prompt.0 = shared.prompts.fetch_add(1, Ordering::Relaxed);
         }
-        let caches = self.prompt_caches.as_deref().unwrap_or_default();
-        let scopes = ErrorScope::new(&shared.device);
-        let model = shared.draft.get().map(Mutex::lock);
-        let mut model = model.map(|model| model.unwrap_or_else(PoisonError::into_inner));
-        let draft = model.as_deref_mut().zip(self.draft.as_mut());
-        let result = pass.run(&shared, caches, self.capacity, &x, pos, logits, draft);
-        drop(model);
-        let scopes = scopes.finish();
-        // Some layers may already have overwritten old positions.
-        self.high_water = self.high_water.max(pos + count);
-        scopes.map_err(|errors| {
-            let message = |what: &str, err: &wgpu::Error| {
-                format!("{what} in a Muse-Glimmer pass at position {pos}: {err}")
-            };
-            scope_failure(
-                errors,
-                |err| message("out of memory", err),
-                |err| message("wgpu validation error", err),
-            )
-        })?;
-        result?;
-        let results = if shared.full_gpu {
-            logits * shared.cfg.n_vocab
-        } else {
-            x.len()
+        let work = rounds::Work::Pass {
+            x,
+            tokens: tokens.len(),
+            logits: if tokens.len() == wanted { logits } else { 0 },
+            caches,
+            capacity: self.capacity,
+            chances: std::mem::take(&mut self.chances),
+            turn: self.prompt.0,
         };
-        let results = if results > 0 {
-            pass.results(&shared, results)?
-        } else {
-            Vec::new()
+        let answer = self.join(pos, room, work);
+        let ran = match &answer {
+            Ok(rounds::Answer::Pass(count, _)) => *count,
+            // Some layers may already have overwritten old positions.
+            _ => tokens.len(),
         };
-        self.pos = pos + count;
-        Ok(Some((count, results)))
+        self.high_water = self.high_water.max(pos + ran);
+        match answer? {
+            rounds::Answer::Pass(count, results) => {
+                self.pos = pos + count;
+                self.prompt.1 = self.pos;
+                Ok(Some((count, results)))
+            }
+            rounds::Answer::Guess { .. } => Err(gpu_err("guesses instead of a pass")),
+        }
+    }
+
+    fn join(
+        &mut self,
+        start: usize,
+        room: rounds::Room,
+        work: rounds::Work,
+    ) -> Result<rounds::Answer, EngineError> {
+        let draft = self.draft.take();
+        let had_draft = draft.is_some();
+        let job = rounds::Job { start, draft, work };
+        let done = self.shared.join(self.number, room, job);
+        match done {
+            Ok(done) => {
+                self.draft = done.draft;
+                done.result
+            }
+            Err(err) => {
+                // It got lost with the pass.
+                if let Some(model) = self.shared.draft.get().filter(|_| had_draft) {
+                    let model = model.read().unwrap_or_else(PoisonError::into_inner);
+                    self.draft = Some(model.new_cache()?);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Guesses of the draft model for up to `count` tokens after `anchor`, the token that
     /// comes next. None if there is no such model, or it does not know the text.
     fn guess(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError> {
         let shared = Arc::clone(&self.shared);
-        let mut pass = shared.prompt.lock().unwrap_or_else(PoisonError::into_inner);
-        let (OnDemand::Ready(pass), Some(model), Some(cache)) =
-            (&mut *pass, shared.draft.get(), &mut self.draft)
+        let (Some(Some(room)), Some(model), true) =
+            (shared.room.get(), shared.draft.get(), self.draft.is_some())
         else {
             return Ok(Vec::new());
         };
-        let mut model = model.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = count.min(model.most_guesses());
-        if count == 0 || !model.knows(cache, self.pos) {
+        let count = count.min(prompt::FEW - 1);
+        if count == 0 {
             return Ok(Vec::new());
         }
-        let row = |token: u32| {
-            shared
-                .gguf
-                .tensor_row_f32("token_embd.weight", token as usize)
+        let work = rounds::Work::Guess { anchor, count };
+        let rounds::Answer::Guess { logits, gates } = self.join(self.pos, *room, work)? else {
+            return Err(gpu_err("a pass instead of guesses"));
         };
-        let mut x = row(anchor)?;
-        x.extend(row(model.cfg.mask_token)?.repeat(count));
-        let scopes = ErrorScope::new(&shared.device);
-        let result = pass.guess(&shared, (&mut *model, cache), &x, self.pos);
-        scopes
-            .finish()
-            .map_err(|errors| gpu_err(errors.to_string()))?;
-        result?;
-        let n_vocab = shared.cfg.n_vocab;
-        let logits = pass.results(&shared, count * n_vocab)?;
-        model.choose(anchor, &logits, n_vocab)
+        if logits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let model = model.read().unwrap_or_else(PoisonError::into_inner);
+        model.choose(anchor, &logits, &gates, shared.cfg.n_vocab)
     }
 
     /// Normalised embedding of the token at `pos`, or the row of its image.
@@ -2683,13 +2693,20 @@ impl MuseGlimmerGpuRunner {
                             true,
                             cfg.rms_eps,
                         )?;
-                        let attn_regions = [act.v, act.q, act.k, act.gate];
+                        let act = ActLayout {
+                            v: act.v + lw.attn_at[0] as u32,
+                            q: act.v + lw.attn_at[1] as u32,
+                            k: act.v + lw.attn_at[2] as u32,
+                            gate: act.v + lw.attn_at[3] as u32,
+                            ..act
+                        };
+                        let mut to = self.act_layout.v;
                         let mut gems = groups.gemv[layer].iter();
                         let mut next_bg = || {
                             gems.next()
                                 .ok_or_else(|| gpu_err("missing layer matrix bind group"))
                         };
-                        for (first, matrix) in &lw.attn_in {
+                        for matrix in &lw.attn_in {
                             encode_gemv(
                                 &mut pass,
                                 &shared,
@@ -2697,8 +2714,9 @@ impl MuseGlimmerGpuRunner {
                                 next_bg()?,
                                 matrix,
                                 act.h,
-                                attn_regions[*first],
+                                to,
                             )?;
+                            to += matrix.rows as u32;
                         }
                         encode_qk_norm(
                             &mut pass,
@@ -3072,12 +3090,24 @@ impl MuseGlimmerGpuRunner {
         let later = prompt::estimated_bytes(&shared.cfg, true);
         file.has_room(&shared.device, runners.len(), later)?;
         let model = DraftModel::new(&shared.device, &shared.queue, file)?;
+        let room = shared.room();
+        let room = room.ok_or_else(|| gpu_err("there are no kernels for a draft model"))?;
+        if model.cfg.rows() < room.tokens {
+            return Err(gpu_err("the window of the draft model is too short"));
+        }
         let caches: Result<Vec<_>, _> = runners.iter().map(|_| model.new_cache()).collect();
         for (runner, cache) in runners.iter_mut().zip(caches?) {
             runner.draft = Some(cache);
         }
-        let _ = shared.draft.set(Mutex::new(model));
+        let _ = shared.draft.set(RwLock::new(model));
         Ok(())
+    }
+}
+
+impl MuseGlimmerGpuRunner {
+    /// Whether matrix units of the GPU do the products.
+    fn on_cores(&self) -> bool {
+        matches!(self.shared.room.get(), Some(Some(room)) if room.mixed)
     }
 }
 
@@ -3104,16 +3134,28 @@ impl SpeculativeRunner for MuseGlimmerGpuRunner {
 
     // Measured on an RTX 4080 with a draft model of 0.8 GiB.
     fn draft_time(&self, count: usize) -> f32 {
-        0.13 + 0.03 * count as f32
+        if self.on_cores() {
+            0.16 + 0.01 * count as f32
+        } else {
+            0.13 + 0.03 * count as f32
+        }
     }
 
     fn pass_time(&self, tokens: usize) -> f32 {
         let extra = tokens.saturating_sub(1) as f32;
-        1.0 + 0.08 * extra + 0.008 * extra * extra
+        if self.on_cores() {
+            1.0 + 0.012 * extra
+        } else {
+            1.0 + 0.08 * extra + 0.008 * extra * extra
+        }
     }
 
     fn draft(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError> {
         self.guess(anchor, count)
+    }
+
+    fn expect(&mut self, chances: &[f32]) {
+        self.chances = chances.to_vec();
     }
 
     fn speculate(&mut self, tokens: &[u32], need_logits: bool) -> Result<Speculation, EngineError> {

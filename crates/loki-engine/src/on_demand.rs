@@ -54,7 +54,7 @@ pub(crate) mod tests {
     ];
 
     /// Types that only the kernels of the standard models use.
-    pub(crate) const MORE_TYPES: [GgmlType; 7] = [
+    pub(crate) const MORE_TYPES: [GgmlType; 9] = [
         GgmlType::Q4_0,
         GgmlType::Q4_1,
         GgmlType::Q5_0,
@@ -62,6 +62,8 @@ pub(crate) mod tests {
         GgmlType::IQ4_NL,
         GgmlType::IQ3_S,
         GgmlType::IQ2_S,
+        GgmlType::IQ1_S,
+        GgmlType::Q2_0,
     ];
 
     pub(crate) fn noise(seed: u64, len: usize) -> Vec<f32> {

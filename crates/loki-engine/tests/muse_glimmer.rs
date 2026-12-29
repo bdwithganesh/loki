@@ -1815,7 +1815,8 @@ fn prompt_chunks_match_single_tokens() {
                         let size = rows[pos].iter().fold(0.0f32, |m, v| m.max(v.abs()));
                         let difference = max_abs_diff(got, &rows[pos]);
                         let name = $name;
-                        assert!(difference <= 2e-3 * size, "{name} at {pos}: {difference}");
+                        // Matrix units of a GPU take half floats.
+                        assert!(difference <= 4e-3 * size, "{name} at {pos}: {difference}");
                     };
                     for (start, end) in [(0, 390), (390, 393), (393, 397), (397, 860), (860, 990)] {
                         if end > 400 {
@@ -2084,8 +2085,8 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
         last_gpu = got;
     }
     eprintln!("muse quantized GPU vs CPU max abs logit diff: {max_diff:e}");
-    // The GPU keeps its attention cache in half floats.
-    assert!(max_diff < 2e-3, "quantized GPU vs CPU max diff {max_diff}");
+    // The GPU keeps its attention cache in half floats, and its matrix units take them.
+    assert!(max_diff < 4e-3, "quantized GPU vs CPU max diff {max_diff}");
     gpu.reset();
     let batch = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
     // Tokens that go through the layers together add up in another order.
@@ -2114,7 +2115,7 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
                 .expect("quantized hybrid runner");
         let got = hybrid.prefill_batch(&tokens, 0, true).unwrap().unwrap();
         let d = max_abs_diff(&got, cpu_steps.last().unwrap());
-        assert!(d < 2e-3, "quantized hybrid split {split} max abs diff {d}");
+        assert!(d < 4e-3, "quantized hybrid split {split} max abs diff {d}");
         assert_eq!(
             argmax(&got),
             argmax(cpu_steps.last().unwrap()),
@@ -2595,19 +2596,19 @@ fn gpu_synthetic_budget_layer_and_type_validation() {
             .expect("invalid hybrid split must error");
         assert!(err.to_string().contains("must be in 1.."), "{err}");
     }
-    // Unsupported dense storage type (Q8_0 is valid for CPU but not for the
+    // Unsupported dense storage type (F16 is valid for CPU but not for the
     // GPU kernels): needs an adapter to reach the matrix upload stage.
     let bytes = quant_gguf_bytes_with(&spec, GgmlType::IQ4_XS, GgmlType::Q6_K, |name, layer| {
         if name == "blk.0.attn_q.weight" {
-            GgmlType::Q8_0
+            GgmlType::F16
         } else {
             default_quant_type(name, layer)
         }
     });
-    let q8_gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
-    let q8_cfg = MuseGlimmerConfig::from_gguf(&q8_gguf).unwrap();
-    match MuseGlimmerGpuRunner::new(q8_gguf, q8_cfg, 16, 1, None) {
-        Ok(_) => panic!("Q8_0 GPU tensor must be rejected"),
+    let f16_gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+    let f16_cfg = MuseGlimmerConfig::from_gguf(&f16_gguf).unwrap();
+    match MuseGlimmerGpuRunner::new(f16_gguf, f16_cfg, 16, 1, None) {
+        Ok(_) => panic!("F16 GPU tensor must be rejected"),
         Err(e) if is_gpu_unavailable(&e) => {
             eprintln!("skipping GPU unsupported-type check: {e}");
         }
@@ -2616,7 +2617,7 @@ fn gpu_synthetic_budget_layer_and_type_validation() {
                 matches!(e, EngineError::UnsupportedFeature(_)),
                 "expected UnsupportedFeature, got {e:?}"
             );
-            assert!(e.to_string().contains("Q8_0"), "{e}");
+            assert!(e.to_string().contains("F16"), "{e}");
         }
     }
 }

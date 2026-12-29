@@ -18,6 +18,10 @@ crates/loki-serve/src/page/* text eol=lf
 
 # Shaders are embedded with include_str! and put together from sections.
 *.wgsl text eol=lf
+*.comp text eol=lf
+*.glsl text eol=lf
+*.cksum text eol=lf
+*.spv binary
 
 # A copy of a library, see its README.
 vendor/** linguist-vendored text eol=lf

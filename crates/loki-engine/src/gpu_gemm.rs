@@ -4,6 +4,7 @@
 //! decoding them. With many tokens that is done once for 16 of them, which makes
 //! a product several times cheaper per token.
 
+use half::f16;
 use loki_gguf::quant_tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
 };
@@ -170,7 +171,11 @@ const FEW_GROUP_ROWS: usize = 8;
 fn dense_few(kind: &str, tokens: usize, bindings: &str) -> String {
     let quads = FEW_GROUP_ROWS / 4;
     // An invocation begins where the weights of these types begin with a unit.
-    let steps = if ["q2k", "q3k"].contains(&kind) { 4 } else { 2 };
+    let steps = if ["q2k", "q3k", "q2_0"].contains(&kind) {
+        4
+    } else {
+        2
+    };
     let weights = weights_in(&[(String::new(), "B0".to_string())]);
     let mut out = format!(
         "{weights}\n{DENSE_PARAMS}{bindings}\n\
@@ -331,7 +336,8 @@ pub(crate) fn with_products(
     out + entries
 }
 
-/// Grids of the IQ types, in the order that `weights.wgsl` expects in `TABLES`.
+/// Grids of the IQ types, in the order that `weights.wgsl` expects in `TABLES`, and what
+/// other kernels want to find there.
 pub(crate) fn table_words() -> Vec<u32> {
     let pairs = |grid: &[u64]| -> Vec<u32> {
         let words = grid.iter().flat_map(|&v| [v as u32, (v >> 32) as u32]);
@@ -343,8 +349,17 @@ pub(crate) fn table_words() -> Vec<u32> {
     words.extend(pairs(&IQ1S_GRID));
     words.extend(IQ3S_GRID);
     words.extend(pairs(&IQ2S_GRID));
+    // For `shaders/cores/decode.glsl`: values of the IQ4 types for each pair of nibbles, as
+    // half floats.
+    let value = |nibble: usize| u32::from(f16::from_f32(IQ4_VALUES[nibble]).to_bits());
+    words.extend((0..256).map(|v| value(v & 15) | value(v >> 4) << 16));
     words
 }
+
+const IQ4_VALUES: [f32; 16] = [
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0,
+    89.0, 113.0,
+];
 
 #[cfg(test)]
 mod tests {
@@ -546,7 +561,6 @@ mod tests {
     #[test]
     #[ignore = "a measurement, needs a fast GPU"]
     fn dense_speed() {
-        use GgmlType as T;
         let tokens = std::env::var("TOKENS").map_or(256, |n| n.parse().unwrap());
         let gpu = crate::gpu_headless::open().unwrap();
         let (device, queue) = (gpu.device, gpu.queue);
@@ -585,15 +599,12 @@ mod tests {
         for shape in shapes.split(',') {
             let (rows, cols) = shape.split_once('x').unwrap();
             let (rows, cols): (usize, usize) = (rows.parse().unwrap(), cols.parse().unwrap());
-            let types = [
-                T::Q4_K,
-                T::IQ4_XS,
-                T::Q5_K,
-                T::Q6_K,
-                T::Q8_0,
-                T::Q3_K,
-                T::IQ2_XXS,
-            ];
+            let wanted = std::env::var("TYPES").unwrap_or("Q4_K,IQ4_XS,Q5_K,Q6_K,Q8_0".into());
+            let types = TYPES.into_iter().chain(MORE_TYPES);
+            let types = types.filter(|ty| {
+                let name = format!("{ty:?}");
+                wanted == "all" || wanted.split(',').any(|wanted| wanted == name)
+            });
             for ty in types {
                 let row_bytes = cols / ty.block_size() * ty.type_size();
                 // No pattern that the GPU could compress.
@@ -648,8 +659,9 @@ mod tests {
                 });
                 let mut line = format!("{ty:?} {rows} x {cols}:");
                 let blocks = Groups::ALL.map(Division::Blocks);
+                let blocks = blocks.into_iter().filter(|_| std::env::var("FEW").is_err());
                 let few = Division::few(ty, (rows, cols), row_bytes, tokens);
-                for division in blocks.into_iter().chain(few) {
+                for division in blocks.chain(few) {
                     let source = division.source(kind(ty).unwrap(), &bindings);
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: None,

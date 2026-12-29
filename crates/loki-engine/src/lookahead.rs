@@ -66,6 +66,8 @@ pub trait SpeculativeRunner {
     /// Predict up to `count` tokens after `anchor`, the next token of the
     /// sequence, which has not been forwarded yet.
     fn draft(&mut self, anchor: u32, count: usize) -> Result<Vec<Draft>, EngineError>;
+    /// How likely each guess among the tokens of the next `speculate` is reached and right.
+    fn expect(&mut self, _chances: &[f32]) {}
     /// Forward `tokens` from `position()` on, or as many as one pass can hold, and
     /// predict what follows each of them. `rewind` can then drop all but the first
     /// at no cost.
@@ -139,6 +141,24 @@ impl DraftHabits {
     /// How likely a guess is right that the draft gives this probability.
     fn chance(&self, probability: f32) -> f32 {
         (probability * probability * self.trust).min(1.0)
+    }
+
+    /// How many guesses to ask for, up to `room`: all if they cost next to nothing.
+    fn ask(&self, room: usize, runner: &impl SpeculativeRunner) -> usize {
+        let count = self.count.min(room);
+        let time = |count: usize| runner.draft_time(count) + runner.pass_time(count + 1);
+        if time(room) <= 1.1 * time(count) {
+            room
+        } else {
+            count
+        }
+    }
+
+    /// Only the first `guesses` were in the last pass.
+    fn ran(&mut self, guesses: usize) {
+        if let Some((_, drafts)) = &mut self.last {
+            drafts.truncate(guesses);
+        }
     }
 
     /// How many of `drafts` a pass should take: as many as give the most tokens in the
@@ -350,25 +370,41 @@ impl Lookahead {
             .max_drafts
             .min(runner.capacity().saturating_sub(pos + 1));
         let mut tokens = vec![token];
+        // How likely each guess is right if the ones before it are.
+        let mut chances = Vec::new();
         if runner.has_draft_model() {
-            tokens.extend(self.model_drafts(runner, history, token, room)?);
+            for draft in self.model_drafts(runner, history, token, room)? {
+                tokens.push(draft.token);
+                chances.push(self.habits.chance(draft.probability));
+            }
         } else if room > 0 {
             let draft = match known {
                 Some(draft) => Some(draft),
                 None if runner.can_draft() => runner.draft(token, 1)?.first().copied(),
                 None => None,
             };
-            tokens.extend(draft.map(|draft| draft.token));
+            if let Some(draft) = draft {
+                tokens.push(draft.token);
+                chances.push(draft.probability);
+            }
         }
         let first_copy = tokens.len();
         let copied = self.look_up(history, &tokens[1..], room + 1 - first_copy);
         if let Some((class, copies)) = copied {
             tokens.extend_from_slice(copies);
+            chances.resize(tokens.len() - 1, self.rates[class]);
             self.copied = Some((first_copy, class));
         }
+        let mut reached = 1.0;
+        for chance in &mut chances {
+            reached *= *chance;
+            *chance = reached;
+        }
+        runner.expect(&chances);
 
         self.ahead = runner.speculate(&tokens, self.need_logits)?;
         tokens.truncate(self.ahead.greedy.len());
+        self.habits.ran(tokens.len() - 1);
         self.start = pos;
         self.row = 0;
         self.rounds += 1;
@@ -384,7 +420,7 @@ impl Lookahead {
         history: &[u32],
         token: u32,
         room: usize,
-    ) -> Result<Vec<u32>, EngineError> {
+    ) -> Result<Vec<Draft>, EngineError> {
         if self.habits.pause > 0 {
             self.habits.pause -= 1;
             return Ok(Vec::new());
@@ -392,7 +428,7 @@ impl Lookahead {
         // Text that repeats needs no model.
         let copied = self.look_up(history, &[], room);
         let sure = copied.is_some_and(|(class, _)| self.rates[class] >= LOOKUP_ALONE);
-        let count = self.habits.count.min(room);
+        let count = self.habits.ask(room, runner);
         if sure || count == 0 || !runner.can_draft() {
             return Ok(Vec::new());
         }
@@ -405,7 +441,7 @@ impl Lookahead {
         let time = time + runner.pass_time(1 + drafts.len());
         let sure = drafts.iter().map(|draft| draft.probability).collect();
         self.habits.last = Some((time, sure));
-        Ok(drafts.into_iter().map(|draft| draft.token).collect())
+        Ok(drafts)
     }
 
     /// Whether [`Self::logits`] is available.
