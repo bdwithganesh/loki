@@ -1625,6 +1625,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn damaged_metadata_is_an_error() {
+        let file = synthetic_gguf(&[], None, None);
+        let works = crate::damage::endure(&file, 0, 200, |bytes| {
+            Qwen4ExpConfig::from_gguf(&GgufFile::from_bytes(bytes)?)
+        });
+        println!("{works} of 200 are still a model");
+    }
+
+    #[test]
     fn rejects_missing_required_and_corrupt_geometry_metadata() {
         let gguf = synthetic_gguf(&[], Some("qwen4exp.block_count"), None);
         match Qwen4ExpConfig::from_gguf(&gguf) {

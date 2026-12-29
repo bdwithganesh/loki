@@ -33,6 +33,10 @@ parking_lot = { workspace = true, optional = true }
  ash = { workspace = true, optional = true }
 
 [[test]]
+name = "damaged"
+required-features = ["fixtures"]
+
+[[test]]
 name = "kept"
 required-features = ["fixtures"]
 

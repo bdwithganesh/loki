@@ -503,6 +503,25 @@ fn tiny_towers_match_the_float64_reference() {
     }
 }
 
+#[test]
+fn damaged_towers_are_errors() {
+    let pixels = gen_pixels("pixels", 4 * 6 * 3 * 2 * 4 * 4);
+    let projectors = ["qwen3vl_merger", "glm5v", "mimovl", "muse-glimmer"];
+    for (seed, projector) in projectors.into_iter().enumerate() {
+        let file = tiny_reference_mmproj(projector);
+        let see = |bytes| {
+            let gguf = GgufFile::from_bytes(bytes).map_err(|e| e.to_string())?;
+            let (cfg, layout) = MmprojConfig::from_gguf(&gguf).map_err(|e| e.to_string())?;
+            let tower = VisionTower::from_parts(gguf, cfg, layout).map_err(|e| e.to_string())?;
+            tower
+                .encode_pixels(&pixels, (1, 4, 6))
+                .map_err(|e| e.to_string())
+        };
+        let works = loki_engine::damage::endure(&file, seed as u64, 400, see);
+        println!("{projector}: {works} of 400 still see");
+    }
+}
+
 /// `LOKI_VISION_MMPROJ`, with `LOKI_VISION_GRID` patches (default: 48x64).
 #[cfg(feature = "gpu")]
 #[test]

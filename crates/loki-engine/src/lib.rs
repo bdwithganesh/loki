@@ -10,6 +10,8 @@ mod cpu_attention;
 mod cpu_moe;
 mod cpu_products;
 mod cpu_vector;
+#[cfg(any(test, feature = "fixtures"))]
+pub mod damage;
 pub mod dense_tier;
 pub mod disk_stream;
 pub mod expert_tier;

@@ -1521,6 +1521,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn damaged_files_are_errors() {
+        let gpu = crate::gpu::test_shared_device().ok();
+        let model = small_model(false, GgmlType::Q8_0);
+        let works = crate::damage::endure(&model, 0, 300, |bytes| {
+            let file = DraftFile::new(GgufFile::from_bytes(bytes)?)?;
+            if let Some((_, device, queue)) = &gpu {
+                DraftModel::new(device, queue, file)?.new_cache()?;
+            }
+            Ok::<_, EngineError>(())
+        });
+        println!("{works} of 300 still load");
+    }
+
+    #[test]
     fn guesses_match_the_reference() {
         let Ok((_, device, queue)) = crate::gpu::test_shared_device() else {
             eprintln!("no GPU, skipped");
