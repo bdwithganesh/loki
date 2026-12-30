@@ -43,7 +43,7 @@ tar.gz/pkg/dmg installers.
 
 Notes:
 
-- `<version>` defaults to `[workspace.package] version` in `Cargo.toml` (`0.1.0` today) and a
+- `<version>` defaults to `[workspace.package] version` in `Cargo.toml` (`0.1.1` today) and a
   leading `v` is stripped from explicit overrides/tags.
 - Windows `<triple>` comes from `rustc -vV` (`x86_64-pc-windows-gnu` on the local GNU toolchain,
   `x86_64-pc-windows-msvc` on the GitHub `windows-latest` runner). Override with `-TargetTriple`
@@ -66,7 +66,7 @@ Notes:
 Common:
 
 - Rust 1.89+ and Cargo (`cargo build --release -p loki-cli --locked`). Workspace MSRV and
-  metadata live in `Cargo.toml` (`[workspace.package]`: version `0.1.0`, `rust-version = "1.89"`
+  metadata live in `Cargo.toml` (`[workspace.package]`: version `0.1.1`, `rust-version = "1.89"`
   because x86_64 AVX-512 target features/intrinsics were stabilized in Rust 1.89, license
   `MIT`, repository `https://github.com/bdwithganesh/loki`). Packaging/CI uses stable Rust;
   an MSRV check with Rust 1.89 is recommended when changing dependencies or SIMD code.
@@ -349,7 +349,7 @@ Linux notes:
   on the oldest distro you intend to support if that matters.
 - `loki.spec` installs the prebuilt binary, docs, desktop entry and hicolor icons from the
   staging root; no `Source0` tarball, no build step, no debuginfo package. The changelog entry is
-  a fixed `0.1.0-1` entry; update it when cutting versioned releases.
+  written by hand; add one when cutting versioned releases.
 - The desktop entry runs `loki serve --open` in a terminal; `loki.desktop` and the icon tree are
   also inside the AppDir used by `appimagetool`.
 

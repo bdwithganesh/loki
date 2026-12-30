@@ -1516,7 +1516,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loki"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "loki-agent",
  "loki-engine",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "loki-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "boa_engine",
  "fancy-regex",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "loki-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "loki-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "loki-formats"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "half",
@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "loki-gguf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "half",
  "memmap2",
@@ -1607,11 +1607,11 @@ dependencies = [
 
 [[package]]
 name = "loki-io"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "loki-registry"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "loki-serve"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1644,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "loki-tokenizer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fancy-regex",
  "loki-gguf",

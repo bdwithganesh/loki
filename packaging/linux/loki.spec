@@ -80,5 +80,8 @@ done
 %{_datadir}/icons/hicolor/512x512/apps/loki.png
 
 %changelog
+* Wed Dec 30 2026 Loki Contributors <loki-infer@users.noreply.github.com> - 0.1.1-1
+- Faster Muse-Glimmer 1.5 30B, native installers.
+
 * Sun Dec 20 2026 Loki Contributors <loki-infer@users.noreply.github.com> - 0.1.0-1
 - Initial packaging scaffolding (portable binary, documentation).

@@ -42,10 +42,16 @@ No Python, no CUDA toolkit, no cloud: one program in Rust.
 
 ## Start
 
-Download a prebuilt binary from
-[Releases](https://github.com/bdwithganesh/loki/releases) (Windows x64 ZIP; Linux x64 and ARM64
-`.tar.gz` and `.deb`; macOS Apple Silicon and Intel `.tar.gz`; with `SHA256SUMS`), or install from
-source with [Rust](https://rustup.rs) 1.89 or newer:
+Download a file for your system from [Releases](https://github.com/bdwithganesh/loki/releases):
+
+| | Installer | Without installing |
+|---|---|---|
+| Windows x64 | `.msi` or `-setup.exe` | `.zip` |
+| Linux x64 and ARM64 | `.deb` or `.rpm` | `.AppImage` or `.tar.gz` |
+| macOS, Apple silicon and Intel | `.pkg` or `.dmg` | `.tar.gz` |
+
+The files are not signed, so Windows and macOS warn before they open one. `SHA256SUMS` holds their
+checksums. Or install from source with [Rust](https://rustup.rs) 1.89 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/bdwithganesh/loki loki-cli
@@ -208,7 +214,7 @@ what it has read, so the next message starts within a fraction of a second.
 
 This text is a story, which is hard to guess ahead. Over seven kinds of text, code and JSON among them,
 Qwen4 writes 180 tokens per second on average and Muse-Glimmer 131. Four agents that think hard get about
-300 together from Muse-Glimmer. Its numbers are those of the current source; version 0.1.0 is slower with it.
+300 together from Muse-Glimmer.
 
 </details>
 

@@ -15,22 +15,22 @@ members = [
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/bdwithganesh/loki"
 
 [workspace.dependencies]
-loki-gguf = { path = "crates/loki-gguf", version = "0.1.0" }
-loki-formats = { path = "crates/loki-formats", version = "0.1.0" }
-loki-tokenizer = { path = "crates/loki-tokenizer", version = "0.1.0" }
-loki-engine = { path = "crates/loki-engine", version = "0.1.0" }
-loki-io = { path = "crates/loki-io", version = "0.1.0" }
-loki-registry = { path = "crates/loki-registry", version = "0.1.0" }
-loki-agent = { path = "crates/loki-agent", version = "0.1.0" }
-loki-serve = { path = "crates/loki-serve", version = "0.1.0" }
-loki = { path = "crates/loki", version = "0.1.0" }
+loki-gguf = { path = "crates/loki-gguf", version = "0.1.1" }
+loki-formats = { path = "crates/loki-formats", version = "0.1.1" }
+loki-tokenizer = { path = "crates/loki-tokenizer", version = "0.1.1" }
+loki-engine = { path = "crates/loki-engine", version = "0.1.1" }
+loki-io = { path = "crates/loki-io", version = "0.1.1" }
+loki-registry = { path = "crates/loki-registry", version = "0.1.1" }
+loki-agent = { path = "crates/loki-agent", version = "0.1.1" }
+loki-serve = { path = "crates/loki-serve", version = "0.1.1" }
+loki = { path = "crates/loki", version = "0.1.1" }
 
 anyhow = "1"
 # 0.22 needs Rust 1.91.

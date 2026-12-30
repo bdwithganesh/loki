@@ -1,6 +1,9 @@
 # Changelog
 
-## Not released yet
+## 0.1.1
+
+Muse-Glimmer 1.5 30B writes about twice as fast on the NVIDIA card it was measured on, and there are
+native installers.
 
 ### Muse-Glimmer 1.5 30B
 
@@ -22,7 +25,10 @@
   same random numbers is right more often. **The same `seed` gives another text than in 0.1.0.**
 - `--kv-type int8` for the caches of Qwen4 and Muse-Glimmer on the GPU.
 - A file that claims more blocks than it has tensors is an error instead of a very large allocation.
-- Icons, and scripts for native installers.
+- Native installers beside the archives: MSI and a setup program for Windows, deb, rpm and AppImage for
+  Linux, pkg and dmg for macOS. They are not signed, so Windows and macOS warn when one is opened.
+- Files of models that are damaged were tried in about 40,000 variants. Each was an error or an
+  answer, none stopped the program.
 
 ## 0.1.0
 
